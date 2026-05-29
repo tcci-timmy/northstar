@@ -41,7 +41,7 @@ export interface E2ESummary {
 export class OfflineE2EHarness {
   readonly dir: string;
   readonly dbPath: string;
-  readonly store: SqliteControlPlaneStore;
+  store: SqliteControlPlaneStore;
   readonly host = new FakeHostAdapter();
   private readonly observedStates = new Set<LifecycleState>();
   private issueSequence = 1000;
@@ -290,11 +290,97 @@ export class OfflineE2EHarness {
   }
 
   runRestartRecoveryScenario(): Promise<void> {
-    throw new Error("pending E2E scenario: runRestartRecoveryScenario");
+    const workflow = this.workflow("issue-to-pr-release.yaml");
+    const issue = this.seedIssue("issue_to_pr_release", "E2E restart recovery");
+    this.metrics.total_scenarios += 1;
+    let snapshot = this.startCurrentStage(issue.issue_id, workflow);
+    const beforeSequences = this.store.listHistory(issue.issue_id).map((row) => row.sequence ?? 0);
+    this.store.close();
+    this.store = SqliteControlPlaneStore.open(this.dbPath);
+    snapshot = this.submitChildArtifact(issue.issue_id, workflow, snapshot, {
+      artifact_kind: "worker_result",
+      role: "issue_worker",
+      payload: {
+        branch: "northstar/e2e-restart",
+        base_branch: "main",
+        commit_sha: "fed789",
+        changed_files: ["src/runtime/restart.ts"],
+        self_check_summary: "restart recovery self-check passed",
+      },
+    });
+    snapshot = this.startCurrentStage(issue.issue_id, workflow);
+    snapshot = this.submitChildArtifact(issue.issue_id, workflow, snapshot, {
+      artifact_kind: "evidence_packet",
+      role: "pr_verifier",
+      payload: {
+        pr_number: 43,
+        base_branch: "main",
+        gate_results: [{ name: "restart", status: "pass" }],
+        verifier: { agent: "fake" },
+      },
+    });
+    snapshot = this.apply(issue.issue_id, workflow, [{
+      type: "claim_owner_lease",
+      lease: createOwnerLease({
+        lease_id: "lease-release-restart-e2e",
+        root_session_id: "root-release-restart-e2e",
+        role: "release_worker",
+        now,
+        ttl_seconds: 180,
+      }),
+    }]);
+    snapshot = this.apply(issue.issue_id, workflow, [{ type: "start_release", at: now }]);
+    snapshot = this.apply(issue.issue_id, workflow, [{
+      type: "release_result",
+      status: "success",
+      pr_merged: true,
+      at: now,
+    }]);
+    const afterSequences = this.store.listHistory(issue.issue_id).map((row) => row.sequence ?? 0);
+    const monotonic = afterSequences.every((sequence, index) => index === 0 || sequence > afterSequences[index - 1]);
+    if (!monotonic || afterSequences.length <= beforeSequences.length || snapshot.lifecycle_state !== "completed") {
+      throw new Error("restart recovery did not preserve durable monotonic history through completion");
+    }
+    this.metrics.scenarios_passed += 1;
+    this.metrics.restart_recovery_completed += 1;
+    return Promise.resolve();
   }
 
   runInvalidArtifactScenario(): Promise<void> {
-    throw new Error("pending E2E scenario: runInvalidArtifactScenario");
+    const workflow = this.workflow("issue-to-pr-release.yaml");
+    const issue = this.seedIssue("issue_to_pr_release", "E2E invalid artifact");
+    this.metrics.total_scenarios += 1;
+    const snapshot = this.startCurrentStage(issue.issue_id, workflow);
+    const beforeState = snapshot.lifecycle_state;
+    const childRun = snapshot.runtime_context_json.child_runs?.at(-1);
+    if (!childRun) {
+      throw new Error("invalid artifact scenario missing child run");
+    }
+    const rejected = this.apply(issue.issue_id, workflow, [{
+      type: "child_artifact",
+      child_run_id: childRun.child_run_id,
+      status: "succeeded",
+      artifact_history_id: this.store.listHistory(issue.issue_id).length + 1,
+      at: now,
+      artifact_kind: "worker_result",
+      schema_version: "1.0",
+      role: "issue_worker",
+      summary: "Invalid artifact",
+      retryable: false,
+      payload: {
+        branch: "northstar/e2e-invalid",
+        base_branch: "main",
+        commit_sha: "bad123",
+        self_check_summary: "missing changed_files",
+      },
+    }]);
+    if (rejected.lifecycle_state !== beforeState) {
+      throw new Error("invalid artifact advanced lifecycle");
+    }
+    this.metrics.invalid_artifact_scenarios += 1;
+    this.metrics.scenarios_passed += 1;
+    this.countHistory(issue.issue_id);
+    return Promise.resolve();
   }
 
   private observe(snapshot: IssueSnapshot): void {
