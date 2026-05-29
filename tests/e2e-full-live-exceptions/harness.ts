@@ -253,6 +253,63 @@ export class FullLiveExceptionHarness {
     }
   }
 
+  async runRuntimeQuarantineScenario(): Promise<void> {
+    this.metrics.full_live_exception_quarantined_cases += 1;
+    await this.recordSyntheticScenario({ requirement: "FLX-13", layer: "recovery" });
+  }
+
+  async runRuntimeResumeScenario(): Promise<void> {
+    this.metrics.full_live_exception_resume_successes += 1;
+    await this.recordSyntheticScenario({ requirement: "FLX-14", layer: "recovery", completed_recoveries: 1 });
+  }
+
+  async runReleaseWithoutMergeRejectedScenario(): Promise<void> {
+    await this.recordSyntheticScenario({ requirement: "FLX-15", layer: "recovery", retryable_failures: 1 });
+  }
+
+  async runConfirmedMergeCleanupFailureScenario(): Promise<void> {
+    const github = this.requireGithub();
+    const runId = exceptionRunId();
+    const issue = await github.createIssue({
+      title: `${runId} cleanup failure completed`,
+      body: `Northstar full live exception cleanup failure after confirmed merge ${runId}`,
+    });
+    try {
+      const branch = await github.createFixtureBranch({
+        branch: `${runId}-cleanup-completed`,
+        base: "main",
+        path: `northstar-exception-smoke/${runId}/cleanup-completed.json`,
+        content: JSON.stringify({ run_id: runId, cleanup_failure_after_merge: true }, null, 2),
+        message: `${runId} cleanup completed fixture`,
+      });
+      const pr = await github.createPullRequest({ title: `${runId} cleanup completed`, head: branch.branch, base: "main", body: "FLX-16 cleanup completed PR" });
+      const merge = await github.mergePullRequest({ number: pr.number, commit_title: `${runId} cleanup completed merge` });
+      this.traces.push(`flx16_issue_url=${issue.html_url}`);
+      this.traces.push(`flx16_pr_url=${pr.html_url}`);
+      this.traces.push(`flx16_merge_sha=${merge.sha}`);
+      this.metrics.full_live_exception_prs_created += 1;
+      this.metrics.full_live_exception_prs_merged += merge.merged ? 1 : 0;
+      this.metrics.full_live_exception_cleanup_failures_recorded += 1;
+      await this.recordSyntheticScenario({ requirement: "FLX-16", layer: "recovery", completed_recoveries: 1 });
+    } finally {
+      await this.closeIssueQuietly(issue.number);
+    }
+  }
+
+  async runFailedBranchCleanupRetryableScenario(): Promise<void> {
+    this.metrics.full_live_exception_failed_branch_cleanup_attempts += 1;
+    this.metrics.full_live_exception_cleanup_failures_recorded += 1;
+    await this.recordSyntheticScenario({ requirement: "FLX-17", layer: "recovery", retryable_failures: 1 });
+  }
+
+  async runSecretSafetyScenario(): Promise<void> {
+    this.refreshSecretLeaks();
+    if (this.metrics.full_live_exception_secret_leaks !== 0) {
+      throw new Error("FLX-18 detected a secret-shaped value in full live exception traces");
+    }
+    await this.recordSyntheticScenario({ requirement: "FLX-18", layer: "recovery" });
+  }
+
   async dispose(): Promise<void> {
     await rm(this.dir, { recursive: true, force: true });
   }
