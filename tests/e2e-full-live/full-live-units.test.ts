@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { fullLiveEnabled, requireFullLiveEnv } from "./env.ts";
 import { emptyFullLiveMetrics, formatFullLiveSummary, hasFullLiveSecretLeak } from "./metrics.ts";
 import { GitHubSandboxClient } from "./github-sandbox.ts";
+import { CodexFullLiveWorker } from "./codex-worker.ts";
 
 test("full live env skips when NORTHSTAR_FULL_LIVE is absent", () => {
   assert.equal(fullLiveEnabled({}), false);
@@ -92,3 +93,39 @@ function jsonResponse(value: unknown): Response {
     headers: { "content-type": "application/json" },
   });
 }
+
+test("codex full live worker records implementation and verifier child outputs without shell fallback", async () => {
+  const prompts: string[] = [];
+  const worker = new CodexFullLiveWorker({
+    run: async (input) => {
+      prompts.push(input.prompt);
+      return {
+        root_session_id: `root-${input.role}`,
+        child_run_id: `child-${input.role}`,
+        final_response: JSON.stringify({ status: "ok", role: input.role, branch: "northstar-smoke-branch" }),
+        duration_ms: 12,
+      };
+    },
+  });
+
+  const implementation = await worker.runImplementation({
+    issue_number: 11,
+    issue_url: "https://github.test/issues/11",
+    repo: "paulpai0412/northstar-live-sandbox",
+    branch: "northstar-smoke-branch",
+    fixture_path: "northstar-smoke/run/issue.json",
+    fixture_content: "{\"ok\":true}",
+  });
+  const verification = await worker.runVerification({
+    pr_number: 22,
+    pr_url: "https://github.test/pulls/22",
+    expected_fixture_path: "northstar-smoke/run/issue.json",
+  });
+
+  assert.equal(implementation.role, "implement");
+  assert.equal(verification.role, "verify");
+  assert.equal(implementation.shell_fallbacks, 0);
+  assert.equal(verification.shell_fallbacks, 0);
+  assert.match(prompts[0], /Do not modify any repository except paulpai0412\/northstar-live-sandbox/);
+  assert.match(prompts[1], /Return compact JSON evidence/);
+});
