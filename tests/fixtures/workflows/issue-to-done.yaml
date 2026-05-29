@@ -11,6 +11,11 @@ workflow:
         - tdd
       artifact: worker_result
       timeout_seconds: 7200
+      retry_policy:
+        max_attempts: 2
+        backoff_seconds:
+          - 30
+          - 120
 
     acceptance_checker:
       run_mode: background_child
