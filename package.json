@@ -18,6 +18,8 @@
     "test:e2e:live": "node --disable-warning=ExperimentalWarning tests/e2e-live/index.test.ts",
     "test:live": "node --disable-warning=ExperimentalWarning tests/live/index.test.ts",
     "test:coverage:code": "c8 node --disable-warning=ExperimentalWarning tests/coverage/code-coverage-runner.test.ts",
+    "test:coverage:requirements": "node --disable-warning=ExperimentalWarning tests/coverage/requirement-coverage.test.ts",
+    "test:coverage": "node --disable-warning=ExperimentalWarning tests/coverage/run-coverage-gates.ts",
     "northstar": "node src/cli/entrypoint.ts"
   },
   "c8": {
