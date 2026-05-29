@@ -39,3 +39,17 @@ test("offline E2E summary contract reports quantified acceptance metrics", async
     await harness.cleanup();
   }
 });
+
+test("offline E2E harness seeds local issue packets without network calls", async () => {
+  const harness = await createOfflineE2EHarness();
+  try {
+    const issue = harness.seedIssue("issue_to_done", "E2E seed smoke");
+
+    assert.equal(issue.lifecycle_state, "ready");
+    assert.equal(issue.issue_id, "local:1001");
+    assert.equal(harness.summary().network_calls, 0);
+    assert.equal(harness.store.listHistory("local:1001").at(-1)?.event_type, "intake_packet");
+  } finally {
+    await harness.cleanup();
+  }
+});
