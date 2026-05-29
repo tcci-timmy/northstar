@@ -41,7 +41,12 @@
       "json-summary",
       "lcov"
     ],
-    "reports-dir": "coverage"
+    "reports-dir": "coverage",
+    "check-coverage": true,
+    "lines": 85,
+    "branches": 85,
+    "functions": 85,
+    "statements": 85
   },
   "optionalDependencies": {
     "@openai/codex-sdk": "^0.135.0",
