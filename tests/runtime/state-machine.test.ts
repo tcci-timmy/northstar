@@ -325,3 +325,71 @@ test("expired lease reports invariant violation", () => {
 
   assert.deepEqual(violations, ["active_issue_expired_owner_lease"]);
 });
+
+test("domain workflow advances by canonical child artifacts without coding role chains", () => {
+  const domainWorkflow = loadWorkflow(join(repoRoot, "tests/fixtures/workflows/content-creation-publish.yaml"));
+  const domainLease = createOwnerLease({
+    lease_id: "lease-domain",
+    root_session_id: "root-domain",
+    role: "content_coordinator",
+    now: "2026-05-29T00:00:00.000Z",
+    ttl_seconds: 60,
+  });
+  const snapshot = newIssueSnapshot("content-1", {
+    lifecycle_state: "running",
+    owner_lease: domainLease,
+    stage_cursor: "draft",
+  });
+
+  const result = applyRuntimeEvents(snapshot, domainWorkflow, [
+    { type: "start_stage", child_run_id: "child-draft", session_id: "session-draft", at: "2026-05-29T00:00:01.000Z" },
+    { type: "child_artifact", child_run_id: "child-draft", status: "succeeded", artifact_history_id: 101, at: "2026-05-29T00:00:02.000Z" },
+  ]);
+
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "editorial_review");
+  assert.equal(result.snapshot.lifecycle_state, "verifying");
+  assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.role, "writer");
+});
+
+test("domain workflow records gate, heartbeat, projection, and effect facts through canonical events", () => {
+  const domainWorkflow = loadWorkflow(join(repoRoot, "tests/fixtures/workflows/content-creation-publish.yaml"));
+  const domainLease = createOwnerLease({
+    lease_id: "lease-domain",
+    root_session_id: "root-domain",
+    role: "content_coordinator",
+    now: "2026-05-29T00:00:00.000Z",
+    ttl_seconds: 60,
+  });
+  const snapshot = newIssueSnapshot("content-2", {
+    lifecycle_state: "verifying",
+    owner_lease: domainLease,
+    stage_cursor: "approval",
+  });
+
+  const result = applyRuntimeEvents(snapshot, domainWorkflow, [
+    { type: "heartbeat", lease_id: "lease-domain", at: "2026-05-29T00:00:03.000Z", ttl_seconds: 60 },
+    { type: "gate_result", status: "pass", at: "2026-05-29T00:00:04.000Z" },
+    {
+      type: "projection_result",
+      projection_target: "content_calendar",
+      status: "failed",
+      attempt: 1,
+      last_error: "calendar unavailable",
+      next_retry_at: "2026-05-29T00:05:00.000Z",
+      payload: { workflow_id: "content_creation_publish" },
+    },
+    {
+      type: "effect_result",
+      effect_type: "publish_content",
+      status: "failed",
+      last_error: "cms unavailable",
+      next_retry_at: "2026-05-29T00:05:00.000Z",
+    },
+  ]);
+
+  assert.equal(result.snapshot.runtime_context_json.owner_lease?.heartbeat_seq, 1);
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "publish");
+  assert.equal(result.snapshot.lifecycle_state, "release_pending");
+  assert.match(JSON.stringify(result.history), /content_calendar/);
+  assert.match(JSON.stringify(result.history), /publish_content/);
+});

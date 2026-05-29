@@ -43,11 +43,36 @@ export interface StageDefinition {
   on_fail_terminal?: string;
 }
 
+export interface ArtifactSchemaDefinition {
+  required_fields: string[];
+}
+
+export interface EventMappingDefinition {
+  runtime_event: string;
+  [key: string]: unknown;
+}
+
+export interface EffectDefinition {
+  adapter: string;
+  retryable: boolean;
+  [key: string]: unknown;
+}
+
+export interface ProjectionTargetDefinition {
+  adapter: string;
+  [key: string]: unknown;
+}
+
 export interface WorkflowDefinition {
   id: string;
   version: string;
+  domain?: string;
   roles: Record<string, RoleDefinition>;
   stages: Record<string, StageDefinition>;
+  artifact_schemas?: Record<string, ArtifactSchemaDefinition>;
+  event_mappings?: Record<string, EventMappingDefinition>;
+  effects?: Record<string, EffectDefinition>;
+  projection_targets?: Record<string, ProjectionTargetDefinition>;
 }
 
 export interface WorkflowValidationOptions {
@@ -71,8 +96,13 @@ export function validateWorkflow(value: unknown, options: WorkflowValidationOpti
   const workflow = getRecordValue(value);
   const id = stringValue(workflow.id, "workflow.id");
   const version = stringValue(workflow.version, "workflow.version");
+  const domain = optionalStringValue(workflow.domain, "workflow.domain");
   const roles = getRecordValue(workflow.roles, "workflow.roles");
   const stages = getRecordValue(workflow.stages, "workflow.stages");
+  const artifactSchemas = normalizeArtifactSchemas(workflow.artifact_schemas);
+  const eventMappings = normalizeRecordOfRecords<EventMappingDefinition>(workflow.event_mappings, "workflow.event_mappings");
+  const effects = normalizeRecordOfRecords<EffectDefinition>(workflow.effects, "workflow.effects");
+  const projectionTargets = normalizeRecordOfRecords<ProjectionTargetDefinition>(workflow.projection_targets, "workflow.projection_targets");
 
   if (Object.keys(roles).length === 0) {
     throw workflowValidationError("WORKFLOW_EMPTY_COLLECTION", "workflow.roles", "workflow.roles must not be empty");
@@ -111,7 +141,7 @@ export function validateWorkflow(value: unknown, options: WorkflowValidationOpti
       );
     }
     const artifact = optionalStringValue(roleRecord.artifact, `workflow.roles.${name}.artifact`);
-    if (artifact && !builtInArtifactSchemas.has(artifact)) {
+    if (artifact && !builtInArtifactSchemas.has(artifact) && !artifactSchemas[artifact]) {
       throw workflowValidationError(
         "WORKFLOW_UNKNOWN_ARTIFACT_SCHEMA",
         `workflow.roles.${name}.artifact`,
@@ -167,8 +197,13 @@ export function validateWorkflow(value: unknown, options: WorkflowValidationOpti
   return {
     id,
     version,
+    domain,
     roles: normalizedRoles,
     stages: normalizedStages,
+    artifact_schemas: Object.keys(artifactSchemas).length > 0 ? artifactSchemas : undefined,
+    event_mappings: Object.keys(eventMappings).length > 0 ? eventMappings : undefined,
+    effects: Object.keys(effects).length > 0 ? effects : undefined,
+    projection_targets: Object.keys(projectionTargets).length > 0 ? projectionTargets : undefined,
   };
 }
 
@@ -246,6 +281,33 @@ function numberArrayValue(value: unknown, field: string): number[] {
     throw workflowValidationError("WORKFLOW_FIELD_TYPE", field, `${field} must be an array of numbers`);
   }
   return value;
+}
+
+function normalizeArtifactSchemas(value: unknown): Record<string, ArtifactSchemaDefinition> {
+  if (value === undefined) {
+    return {};
+  }
+  const records = normalizeRecordOfRecords<Record<string, unknown>>(value, "workflow.artifact_schemas");
+  const normalized: Record<string, ArtifactSchemaDefinition> = {};
+  for (const [name, schema] of Object.entries(records)) {
+    normalized[name] = {
+      ...schema,
+      required_fields: stringArrayValue(schema.required_fields, `workflow.artifact_schemas.${name}.required_fields`),
+    };
+  }
+  return normalized;
+}
+
+function normalizeRecordOfRecords<T extends Record<string, unknown>>(value: unknown, field: string): Record<string, T> {
+  if (value === undefined) {
+    return {};
+  }
+  const record = getRecordValue(value, field);
+  const normalized: Record<string, T> = {};
+  for (const [name, item] of Object.entries(record)) {
+    normalized[name] = getRecordValue(item, `${field}.${name}`) as T;
+  }
+  return normalized;
 }
 
 function validateStageTransitions(

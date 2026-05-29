@@ -2,6 +2,7 @@ import "./config/load-config.test.ts";
 import "./cli/cli.test.ts";
 import "./workflow/workflow.test.ts";
 import "./workflow/workflow-validation.test.ts";
+import "./workflow/domain-workflow.test.ts";
 import "./runtime/state-machine.test.ts";
 import "./runtime/store.test.ts";
 import "./runtime/engine-cycle.test.ts";
