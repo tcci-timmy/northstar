@@ -256,14 +256,14 @@ function applyChildArtifact(
       validateArtifactPayload({
         schema_version: event.schema_version ?? "1.0",
         artifact_kind: event.artifact_kind,
-        issue_number: Number(result.snapshot.issue_id),
+        issue_number: artifactIssueNumber(result.snapshot),
         role: event.role ?? childRun?.role,
         status: artifactStatusFromChildEvent(event.status),
         observed_at: event.observed_at ?? event.at,
         summary: event.summary ?? "",
         retryable: event.retryable ?? (event.status === "blocked" || event.status === "failed_retryable"),
         ...(event.payload ?? {}),
-      });
+      }, workflow);
     } catch (error) {
       if (error instanceof ArtifactValidationError) {
         result.history.push(artifactRejectionHistory(result.snapshot.issue_id, {
@@ -495,6 +495,17 @@ function artifactStatusFromChildEvent(status: string) {
 
 function shouldValidateChildArtifact(event: Extract<RuntimeEvent, { type: "child_artifact" }>): boolean {
   return event.artifact_kind !== undefined || event.payload !== undefined;
+}
+
+function artifactIssueNumber(snapshot: IssueSnapshot): number {
+  const packet = snapshot.runtime_context_json.issue_packet;
+  if (typeof packet === "object" && packet !== null && "issue_number" in packet) {
+    const value = Number((packet as { issue_number?: unknown }).issue_number);
+    if (Number.isFinite(value)) {
+      return value;
+    }
+  }
+  return Number(snapshot.issue_id);
 }
 
 function appendHistory(result: StateMachineResult, event_type: string, payload: Record<string, unknown>): void {

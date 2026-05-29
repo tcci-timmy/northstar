@@ -428,3 +428,53 @@ test("domain workflow records gate, heartbeat, projection, and effect facts thro
   assert.match(JSON.stringify(result.history), /content_calendar/);
   assert.match(JSON.stringify(result.history), /publish_content/);
 });
+
+test("validated child artifacts derive issue number from intake packet for prefixed issue ids", () => {
+  const snapshot = newIssueSnapshot("local:1001", {
+    lifecycle_state: "running",
+    owner_lease: createOwnerLease({
+      lease_id: "lease-prefixed-1",
+      root_session_id: "root-prefixed-1",
+      role: "issue_worker",
+      now,
+      ttl_seconds: 180,
+    }),
+    stage_cursor: "implementation",
+    runtime_context_json: {
+      issue_packet: { issue_number: "1001" },
+      child_runs: [{
+        child_run_id: "child-prefixed-1",
+        lease_id: "lease-prefixed-1",
+        root_session_id: "root-prefixed-1",
+        role: "issue_worker",
+        status: "running",
+        session_id: "session-prefixed-1",
+        started_at: now,
+        last_seen_at: now,
+      }],
+      projection_sync: [],
+    },
+  });
+
+  const result = applyRuntimeEvents(snapshot, workflow, [{
+    type: "child_artifact",
+    child_run_id: "child-prefixed-1",
+    status: "succeeded",
+    artifact_history_id: 1,
+    at: now,
+    artifact_kind: "worker_result",
+    schema_version: "1.0",
+    summary: "Implementation complete",
+    retryable: false,
+    payload: {
+      branch: "northstar/e2e",
+      base_branch: "main",
+      commit_sha: "abc123",
+      changed_files: ["src/example.ts"],
+      self_check_summary: "npm test passed",
+    },
+  }]);
+
+  assert.equal(result.snapshot.lifecycle_state, "verifying");
+  assert.equal(result.history.some((entry) => entry.event_type === "artifact_rejected"), false);
+});

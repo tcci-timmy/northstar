@@ -1,4 +1,5 @@
 import type { HistoryEntry } from "../types/control-plane.ts";
+import type { WorkflowDefinition } from "../types/workflow.ts";
 
 export type ArtifactKind = "worker_result" | "evidence_packet" | "release_result";
 export type ArtifactStatus = "success" | "pass" | "blocked" | "failed_retryable" | "failed_terminal";
@@ -40,7 +41,7 @@ const rawLogFields = new Set(["raw_transcript", "raw_browser_trace", "terminal_l
 const allowedKinds = new Set(["worker_result", "evidence_packet", "release_result"]);
 const allowedStatuses = new Set(["success", "pass", "blocked", "failed_retryable", "failed_terminal"]);
 
-export function validateArtifactPayload(value: unknown): NormalizedArtifact {
+export function validateArtifactPayload(value: unknown, workflow?: WorkflowDefinition): NormalizedArtifact {
   const record = objectValue(value, "artifact");
   for (const key of Object.keys(record)) {
     if (rawLogFields.has(key)) {
@@ -49,7 +50,8 @@ export function validateArtifactPayload(value: unknown): NormalizedArtifact {
   }
 
   const artifact_kind = stringValue(record.artifact_kind, "artifact_kind") as ArtifactKind;
-  if (!allowedKinds.has(artifact_kind)) {
+  const customSchema = workflow?.artifact_schemas?.[artifact_kind];
+  if (!allowedKinds.has(artifact_kind) && !customSchema) {
     throw new ArtifactValidationError("ARTIFACT_UNKNOWN_KIND", "artifact_kind", `unknown artifact kind ${artifact_kind}`);
   }
 
@@ -96,6 +98,14 @@ export function validateArtifactPayload(value: unknown): NormalizedArtifact {
       throw new ArtifactValidationError("ARTIFACT_MERGE_NOT_CONFIRMED", "merge_status", "release success requires merge_status=merged");
     }
     requireString(record.merged_sha, "merged_sha");
+  }
+
+  if (customSchema) {
+    for (const field of customSchema.required_fields) {
+      if (record[field] === undefined) {
+        throw new ArtifactValidationError("ARTIFACT_MISSING_FIELD", field, `${field} is required by workflow artifact schema`);
+      }
+    }
   }
 
   return normalized;

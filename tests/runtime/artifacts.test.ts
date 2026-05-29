@@ -5,6 +5,12 @@ import {
   ArtifactValidationError,
   artifactRejectionHistory,
 } from "../../src/runtime/artifacts.ts";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { loadWorkflow } from "../../src/types/workflow.ts";
+
+const testDir = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(testDir, "../..");
 
 const common = {
   schema_version: "1.0",
@@ -101,4 +107,40 @@ test("artifact rejection history is compact and auditable", () => {
   assert.equal(history.event_type, "artifact_rejected");
   assert.equal(history.payload.reason, "ARTIFACT_MISSING_FIELD");
   assert.equal(history.payload.artifact_kind, "worker_result");
+});
+
+test("workflow-defined artifacts validate required custom fields", () => {
+  const workflow = loadWorkflow(join(repoRoot, "tests/fixtures/workflows/content-creation-publish.yaml"));
+
+  const artifact = validateArtifactPayload({
+    schema_version: "1.0",
+    artifact_kind: "draft_article",
+    issue_number: 1001,
+    role: "writer",
+    status: "success",
+    observed_at: "2026-05-29T03:00:00.000Z",
+    summary: "Draft complete",
+    retryable: false,
+    title: "Offline E2E",
+    body_text: "A concise draft body",
+  }, workflow);
+
+  assert.equal(artifact.artifact_kind, "draft_article");
+  assert.equal(artifact.payload.title, "Offline E2E");
+});
+
+test("workflow-defined artifacts reject missing required custom fields", () => {
+  const workflow = loadWorkflow(join(repoRoot, "tests/fixtures/workflows/office-report-delivery.yaml"));
+
+  assert.throws(() => validateArtifactPayload({
+    schema_version: "1.0",
+    artifact_kind: "email_delivery_result",
+    issue_number: 1002,
+    role: "mailer",
+    status: "success",
+    observed_at: "2026-05-29T03:00:00.000Z",
+    summary: "Email sent",
+    retryable: false,
+    recipient_count: 3,
+  }, workflow), /ARTIFACT_MISSING_FIELD at confirmed_delivery/);
 });
