@@ -478,3 +478,23 @@ test("validated child artifacts derive issue number from intake packet for prefi
   assert.equal(result.snapshot.lifecycle_state, "verifying");
   assert.equal(result.history.some((entry) => entry.event_type === "artifact_rejected"), false);
 });
+
+test("verified issue can acquire release owner lease without leaving verified", () => {
+  const snapshot = newIssueSnapshot("release-lease-1", {
+    lifecycle_state: "verified",
+    stage_cursor: "release",
+  });
+  const releaseLease = createOwnerLease({
+    lease_id: "release-lease-1",
+    root_session_id: "release-root-1",
+    role: "release_worker",
+    now,
+    ttl_seconds: 180,
+  });
+
+  const result = applyRuntimeEvents(snapshot, workflow, [{ type: "claim_owner_lease", lease: releaseLease }]);
+
+  assert.equal(result.snapshot.lifecycle_state, "verified");
+  assert.equal(result.snapshot.runtime_context_json.owner_lease?.role, "release_worker");
+  assert.equal(result.history.at(-1)?.event_type, "owner_lease_acquired");
+});

@@ -185,6 +185,13 @@ function claimOwnerLease(result: StateMachineResult, lease: OwnerLease): void {
     return;
   }
 
+  if (snapshot.lifecycle_state === "verified" && lease.role === "release_worker") {
+    snapshot.runtime_context_json.owner_lease = lease;
+    snapshot.current_session_id = lease.root_session_id;
+    appendHistory(result, "owner_lease_acquired", { lease_id: lease.lease_id, role: lease.role });
+    return;
+  }
+
   snapshot.runtime_context_json.owner_lease = lease;
   snapshot.current_session_id = lease.root_session_id;
   snapshot.lifecycle_state = "claimed";

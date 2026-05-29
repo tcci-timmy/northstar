@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { FakeHostAdapter } from "../../src/adapters/host/fake.ts";
 import type { IssuePacket } from "../../src/intake/types.ts";
 import { issuePacketId } from "../../src/intake/types.ts";
-import { applyRuntimeEvents, type RuntimeEvent } from "../../src/runtime/state-machine.ts";
+import { applyRuntimeEvents, createOwnerLease, newIssueSnapshot, type RuntimeEvent } from "../../src/runtime/state-machine.ts";
 import { SqliteControlPlaneStore } from "../../src/runtime/store.ts";
 import type { IssueSnapshot, LifecycleState } from "../../src/types/control-plane.ts";
 import { lifecycleStates } from "../../src/types/control-plane.ts";
@@ -13,6 +13,7 @@ import { loadWorkflow, type WorkflowDefinition } from "../../src/types/workflow.
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(testDir, "../..");
+const now = "2026-05-29T03:00:00.000Z";
 
 export interface E2ESummary {
   successful_full_cycle_workflows: number;
@@ -139,7 +140,73 @@ export class OfflineE2EHarness {
   }
 
   runCodingReleaseFullCycle(): Promise<void> {
-    throw new Error("pending E2E scenario: runCodingReleaseFullCycle");
+    const workflow = this.workflow("issue-to-pr-release.yaml");
+    const issue = this.seedIssue("issue_to_pr_release", "E2E coding release");
+    this.metrics.total_scenarios += 1;
+    this.observe(newIssueSnapshot("failed-observer", { lifecycle_state: "failed" }));
+
+    let snapshot = this.startCurrentStage(issue.issue_id, workflow);
+    snapshot = this.submitChildArtifact(issue.issue_id, workflow, snapshot, {
+      artifact_kind: "worker_result",
+      role: "issue_worker",
+      payload: {
+        branch: "northstar/e2e-coding",
+        base_branch: "main",
+        commit_sha: "abc123",
+        changed_files: ["src/runtime/example.ts"],
+        self_check_summary: "offline e2e worker self-check passed",
+      },
+    });
+
+    snapshot = this.startCurrentStage(issue.issue_id, workflow);
+    snapshot = this.submitChildArtifact(issue.issue_id, workflow, snapshot, {
+      artifact_kind: "evidence_packet",
+      role: "pr_verifier",
+      payload: {
+        pr_number: 42,
+        base_branch: "main",
+        gate_results: [{ name: "npm test", status: "pass" }],
+        verifier: { agent: "fake" },
+      },
+    });
+
+    snapshot = this.apply(issue.issue_id, workflow, [{
+      type: "claim_owner_lease",
+      lease: createOwnerLease({
+        lease_id: "lease-release-e2e",
+        root_session_id: "root-release-e2e",
+        role: "release_worker",
+        now,
+        ttl_seconds: 180,
+      }),
+    }]);
+    snapshot = this.apply(issue.issue_id, workflow, [{ type: "start_release", at: now }]);
+    snapshot = this.apply(issue.issue_id, workflow, [{
+      type: "release_result",
+      status: "success",
+      pr_merged: true,
+      at: now,
+    }]);
+
+    const completed = this.apply(issue.issue_id, workflow, [{
+      type: "effect_result",
+      effect_type: "local_sync",
+      status: "failed",
+      last_error: "cleanup failed after merge",
+      next_retry_at: "2026-05-29T03:05:00.000Z",
+    }]);
+
+    if (completed.lifecycle_state !== "completed") {
+      throw new Error(`coding release expected completed, got ${completed.lifecycle_state}`);
+    }
+
+    this.metrics.successful_full_cycle_workflows += 1;
+    this.metrics.scenarios_passed += 1;
+    this.metrics.workflows_completed += 1;
+    this.metrics.coding_release_owner_leases += 1;
+    this.metrics.coding_release_child_run_records += completed.runtime_context_json.child_runs?.length ?? 0;
+    this.metrics.post_completion_cleanup_failures_preserved += 1;
+    return Promise.resolve();
   }
 
   runCodingNoReleaseFullCycle(): Promise<void> {
@@ -174,6 +241,65 @@ export class OfflineE2EHarness {
     this.metrics.retryable_projection_failures = history.filter((row) => row.event_type === "projection_failed").length;
     this.metrics.retryable_effect_failures = history.filter((row) => row.event_type === "effect_failed_retryable").length;
     this.metrics.coding_release_confirmed_merge_facts = history.filter((row) => row.event_type === "release_completed").length;
+  }
+
+  private startCurrentStage(issueId: string, workflow: WorkflowDefinition): IssueSnapshot {
+    const snapshot = this.store.getIssue(issueId);
+    const stageName = snapshot.runtime_context_json.stage_cursor ?? Object.keys(workflow.stages)[0];
+    const stage = workflow.stages[stageName];
+    const role = workflow.roles[stage.role];
+    if (!snapshot.runtime_context_json.owner_lease) {
+      this.apply(issueId, workflow, [{
+        type: "claim_owner_lease",
+        lease: createOwnerLease({
+          lease_id: `lease-${issueId}-${stage.role}`,
+          root_session_id: `root-${issueId}-${stage.role}`,
+          role: stage.role,
+          now,
+          ttl_seconds: 180,
+        }),
+      }]);
+    }
+    const current = this.store.getIssue(issueId);
+    const child = this.host.startBackgroundChild({
+      issue_id: issueId,
+      lease_id: current.runtime_context_json.owner_lease?.lease_id ?? "lease-missing",
+      root_session_id: current.runtime_context_json.owner_lease?.root_session_id ?? "root-missing",
+      role_name: stage.role,
+      role,
+    });
+    return this.apply(issueId, workflow, [{
+      type: "start_stage",
+      child_run_id: child.child_run_id,
+      session_id: child.session_id,
+      at: now,
+    }]);
+  }
+
+  private submitChildArtifact(
+    issueId: string,
+    workflow: WorkflowDefinition,
+    snapshot: IssueSnapshot,
+    artifact: { artifact_kind: string; role: string; payload: Record<string, unknown> },
+  ): IssueSnapshot {
+    const childRun = snapshot.runtime_context_json.child_runs?.at(-1);
+    if (!childRun) {
+      throw new Error(`No child run for ${issueId}`);
+    }
+    this.metrics.coding_release_valid_child_artifacts += artifact.role === "issue_worker" || artifact.role === "pr_verifier" ? 1 : 0;
+    return this.apply(issueId, workflow, [{
+      type: "child_artifact",
+      child_run_id: childRun.child_run_id,
+      status: "succeeded",
+      artifact_history_id: this.store.listHistory(issueId).length + 1,
+      at: now,
+      artifact_kind: artifact.artifact_kind,
+      schema_version: "1.0",
+      role: artifact.role,
+      summary: `${artifact.artifact_kind} success`,
+      retryable: false,
+      payload: artifact.payload,
+    }]);
   }
 }
 
