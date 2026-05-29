@@ -1,0 +1,194 @@
+import type { HistoryEntry } from "../types/control-plane.ts";
+
+export type ArtifactKind = "worker_result" | "evidence_packet" | "release_result";
+export type ArtifactStatus = "success" | "pass" | "blocked" | "failed_retryable" | "failed_terminal";
+
+export type ArtifactValidationErrorCode =
+  | "ARTIFACT_UNKNOWN_KIND"
+  | "ARTIFACT_MISSING_FIELD"
+  | "ARTIFACT_FIELD_TYPE"
+  | "ARTIFACT_FIELD_TOO_LARGE"
+  | "ARTIFACT_RAW_LOG_REJECTED"
+  | "ARTIFACT_RETRYABLE_MISMATCH"
+  | "ARTIFACT_MERGE_NOT_CONFIRMED";
+
+export class ArtifactValidationError extends Error {
+  readonly code: ArtifactValidationErrorCode;
+  readonly path: string;
+
+  constructor(code: ArtifactValidationErrorCode, path: string, message: string) {
+    super(`${code} at ${path}: ${message}`);
+    this.name = "ArtifactValidationError";
+    this.code = code;
+    this.path = path;
+  }
+}
+
+export interface NormalizedArtifact {
+  schema_version: string;
+  artifact_kind: ArtifactKind;
+  issue_number: number;
+  role: string;
+  status: ArtifactStatus;
+  observed_at: string;
+  summary: string;
+  retryable: boolean;
+  payload: Record<string, unknown>;
+}
+
+const rawLogFields = new Set(["raw_transcript", "raw_browser_trace", "terminal_log", "full_log"]);
+const allowedKinds = new Set(["worker_result", "evidence_packet", "release_result"]);
+const allowedStatuses = new Set(["success", "pass", "blocked", "failed_retryable", "failed_terminal"]);
+
+export function validateArtifactPayload(value: unknown): NormalizedArtifact {
+  const record = objectValue(value, "artifact");
+  for (const key of Object.keys(record)) {
+    if (rawLogFields.has(key)) {
+      throw new ArtifactValidationError("ARTIFACT_RAW_LOG_REJECTED", key, `${key} is not allowed in artifact payloads`);
+    }
+  }
+
+  const artifact_kind = stringValue(record.artifact_kind, "artifact_kind") as ArtifactKind;
+  if (!allowedKinds.has(artifact_kind)) {
+    throw new ArtifactValidationError("ARTIFACT_UNKNOWN_KIND", "artifact_kind", `unknown artifact kind ${artifact_kind}`);
+  }
+
+  const status = stringValue(record.status, "status") as ArtifactStatus;
+  if (!allowedStatuses.has(status)) {
+    throw new ArtifactValidationError("ARTIFACT_FIELD_TYPE", "status", `unknown artifact status ${status}`);
+  }
+
+  const normalized: NormalizedArtifact = {
+    schema_version: stringValue(record.schema_version, "schema_version"),
+    artifact_kind,
+    issue_number: numberValue(record.issue_number, "issue_number"),
+    role: stringValue(record.role, "role"),
+    status,
+    observed_at: isoDateValue(record.observed_at, "observed_at"),
+    summary: compactStringValue(record.summary, "summary", 5000),
+    retryable: booleanValue(record.retryable, "retryable"),
+    payload: record,
+  };
+
+  if ((normalized.status === "blocked" || normalized.status === "failed_retryable") && !normalized.retryable) {
+    throw new ArtifactValidationError("ARTIFACT_RETRYABLE_MISMATCH", "retryable", `${normalized.status} artifacts must be retryable`);
+  }
+
+  if (artifact_kind === "worker_result" && normalized.status === "success") {
+    requireString(record.branch, "branch");
+    requireString(record.base_branch, "base_branch");
+    requireString(record.commit_sha, "commit_sha");
+    requireStringArray(record.changed_files, "changed_files");
+    requireString(record.self_check_summary, "self_check_summary");
+  }
+
+  if (artifact_kind === "evidence_packet" && normalized.status === "pass") {
+    numberValue(record.pr_number, "pr_number");
+    requireString(record.base_branch, "base_branch");
+    requireArray(record.gate_results, "gate_results");
+    objectValue(record.verifier, "verifier");
+  }
+
+  if (artifact_kind === "release_result" && normalized.status === "success") {
+    numberValue(record.pr_number, "pr_number");
+    const mergeStatus = stringValue(record.merge_status, "merge_status");
+    if (mergeStatus !== "merged") {
+      throw new ArtifactValidationError("ARTIFACT_MERGE_NOT_CONFIRMED", "merge_status", "release success requires merge_status=merged");
+    }
+    requireString(record.merged_sha, "merged_sha");
+  }
+
+  return normalized;
+}
+
+export function artifactRejectionHistory(issueId: string, rejection: Record<string, unknown>): HistoryEntry {
+  return {
+    event_type: "artifact_rejected",
+    payload: {
+      issue_id: issueId,
+      artifact_kind: rejection.artifact_kind,
+      role: rejection.role,
+      reason: rejection.reason,
+      path: rejection.path,
+    },
+  };
+}
+
+function objectValue(value: unknown, path: string): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new ArtifactValidationError("ARTIFACT_FIELD_TYPE", path, `${path} must be an object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function stringValue(value: unknown, path: string): string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new ArtifactValidationError(
+      value === undefined ? "ARTIFACT_MISSING_FIELD" : "ARTIFACT_FIELD_TYPE",
+      path,
+      `${path} must be a non-empty string`,
+    );
+  }
+  return value;
+}
+
+function requireString(value: unknown, path: string): void {
+  stringValue(value, path);
+}
+
+function compactStringValue(value: unknown, path: string, maxLength: number): string {
+  const text = stringValue(value, path);
+  if (text.length > maxLength) {
+    throw new ArtifactValidationError("ARTIFACT_FIELD_TOO_LARGE", path, `${path} must be at most ${maxLength} characters`);
+  }
+  return text;
+}
+
+function numberValue(value: unknown, path: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new ArtifactValidationError(
+      value === undefined ? "ARTIFACT_MISSING_FIELD" : "ARTIFACT_FIELD_TYPE",
+      path,
+      `${path} must be a number`,
+    );
+  }
+  return value;
+}
+
+function booleanValue(value: unknown, path: string): boolean {
+  if (typeof value !== "boolean") {
+    throw new ArtifactValidationError(
+      value === undefined ? "ARTIFACT_MISSING_FIELD" : "ARTIFACT_FIELD_TYPE",
+      path,
+      `${path} must be a boolean`,
+    );
+  }
+  return value;
+}
+
+function isoDateValue(value: unknown, path: string): string {
+  const text = stringValue(value, path);
+  if (Number.isNaN(Date.parse(text))) {
+    throw new ArtifactValidationError("ARTIFACT_FIELD_TYPE", path, `${path} must be an ISO timestamp`);
+  }
+  return text;
+}
+
+function requireArray(value: unknown, path: string): unknown[] {
+  if (!Array.isArray(value)) {
+    throw new ArtifactValidationError(
+      value === undefined ? "ARTIFACT_MISSING_FIELD" : "ARTIFACT_FIELD_TYPE",
+      path,
+      `${path} must be an array`,
+    );
+  }
+  return value;
+}
+
+function requireStringArray(value: unknown, path: string): string[] {
+  const array = requireArray(value, path);
+  if (!array.every((item) => typeof item === "string")) {
+    throw new ArtifactValidationError("ARTIFACT_FIELD_TYPE", path, `${path} must be an array of strings`);
+  }
+  return array as string[];
+}
