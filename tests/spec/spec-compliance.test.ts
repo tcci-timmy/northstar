@@ -175,6 +175,25 @@ test("exception e2e coverage matrix maps quantified exception requirements", asy
   }
 });
 
+test("formal coverage tooling matrix maps code and requirement coverage gates", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/formal-coverage-tooling-coverage.md"), "utf8");
+  for (const required of [
+    "Code coverage gate",
+    "Requirement coverage gate",
+    "npm run test:coverage",
+    "npm run test:coverage:code",
+    "npm run test:coverage:requirements",
+    "coverage-summary.json",
+    "requirement_coverage_percent",
+    "tests/coverage/code-coverage-runner.test.ts",
+    "tests/coverage/requirement-coverage.test.ts",
+    "tests/coverage/requirement-coverage.ts",
+    "tests/coverage/run-coverage-gates.ts",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(required)));
+  }
+});
+
 test("daemon e2e coverage matrix maps daemon supervision requirements", async () => {
   const matrix = await readFile(join(repoRoot, "docs/superpowers/daemon-e2e-coverage.md"), "utf8");
   for (const required of [
