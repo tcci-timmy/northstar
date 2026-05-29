@@ -90,12 +90,12 @@ export class OpenCodeFullLiveWorker {
   }
 
   async checkSdkBoundary(): Promise<OpenCodeBoundaryCheck> {
-    const root = await this.runner.startRootSession({ role: "implement", prompt: "Northstar OpenCode SDK boundary root smoke", timeout_ms: 60_000 });
+    const root = await this.runner.startRootSession({ role: "implement", prompt: "Northstar OpenCode SDK boundary root smoke", timeout_ms: 180_000 });
     const child = await this.runner.startBackgroundChild({
       role: "implement",
       root_session_id: root.root_session_id,
-      prompt: "Northstar OpenCode SDK boundary child smoke",
-      timeout_ms: 60_000,
+      prompt: "Northstar OpenCode SDK boundary child smoke. Reply exactly: OK",
+      timeout_ms: 180_000,
     });
     const rootStatus = await this.runner.readRootStatus(root.root_session_id);
     const childStatus = await this.runner.readChildStatus(child.child_run_id);
@@ -274,6 +274,15 @@ function adaptCurrentOpenCodeSdk(createOpencode: (options?: Record<string, unkno
     },
     async readRootStatus(rootSessionId: string) {
       const { client: raw } = await client();
+      if (raw.session?.get) {
+        const result = await raw.session.get({
+          path: { id: rootSessionId },
+          query: { directory: process.cwd() },
+        });
+        const response = result as { data?: { id?: string }; error?: { status?: number } | unknown };
+        if (response.data?.id === rootSessionId) return { status: "live" };
+        if (isNotFoundOpenCodeError(response.error)) return { status: "missing" };
+      }
       if (!raw.session?.status) return { status: "unknown" };
       const result = await raw.session.status({ query: { directory: process.cwd() } });
       const data = unwrapOpenCodeResponse<Record<string, { status?: string }>>(result, "OpenCode SDK status read failed");
@@ -302,6 +311,7 @@ interface LegacyOpenCodeClient {
 interface CurrentOpenCodeClient {
   session?: {
     create?: (options: Record<string, unknown>) => Promise<unknown>;
+    get?: (options: Record<string, unknown>) => Promise<unknown>;
     prompt?: (options: Record<string, unknown>) => Promise<unknown>;
     status?: (options: Record<string, unknown>) => Promise<unknown>;
   };
@@ -330,6 +340,12 @@ function formatOpenCodeError(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === "string") return error;
   return JSON.stringify(error);
+}
+
+function isNotFoundOpenCodeError(error: unknown): boolean {
+  if (!error) return false;
+  const value = error as { status?: number; statusCode?: number; code?: string };
+  return value.status === 404 || value.statusCode === 404 || value.code === "NOT_FOUND";
 }
 
 function killDirectOpenCodeChildren(): void {

@@ -21,6 +21,13 @@ import {
 import { buildOpenCodeFullLiveGateCommands } from "./run-opencode-full-live-gates.ts";
 import { OpenCodeFullLiveWorker } from "./opencode-worker.ts";
 import { assertOpenCodeWorkerReturned, buildOpenCodeFixtureInput } from "./harness.ts";
+import {
+  createOpenCodeEmptyResponseFault,
+  createOpenCodeMalformedArtifact,
+  createOpenCodeTimeoutFault,
+  createOpenCodeVerifierFailure,
+  createOpenCodeLostChildArtifact,
+} from "./faults.ts";
 
 test("package exposes OpenCode full live scripts", async () => {
   const pkg = JSON.parse(await readFile("package.json", "utf8")) as { scripts: Record<string, string> };
@@ -215,4 +222,18 @@ test("OpenCode harness rejects empty or secret-shaped worker responses", () => {
   assert.throws(() => assertOpenCodeWorkerReturned("implementation", ""), /OpenCode implementation child returned an empty response/);
   assert.throws(() => assertOpenCodeWorkerReturned("verification", "gho_secret"), /OpenCode verification child response contained a secret-shaped value/);
   assert.doesNotThrow(() => assertOpenCodeWorkerReturned("verification", "{\"status\":\"pass\"}"));
+});
+
+test("OpenCode deterministic faults return compact redacted evidence", () => {
+  assert.deepEqual(createOpenCodeVerifierFailure("issue-1"), {
+    kind: "verifier_failure",
+    issue_id: "issue-1",
+    retryable: false,
+    terminal: true,
+    summary: "OpenCode verifier rejected deterministic evidence",
+  });
+  assert.equal(createOpenCodeTimeoutFault("child-1").retryable, true);
+  assert.equal(createOpenCodeEmptyResponseFault("child-2").retryable, true);
+  assert.equal(createOpenCodeMalformedArtifact("child-3").artifact_valid, false);
+  assert.equal(createOpenCodeLostChildArtifact("child-4").kind, "lost_child_artifact");
 });

@@ -3,10 +3,21 @@ import { createFullLiveRuntimeDriver } from "../e2e-full-live/runtime-driver.ts"
 import { redactSecrets } from "../../src/runtime/redaction.ts";
 import { OpenCodeFullLiveWorker } from "./opencode-worker.ts";
 import {
+  emptyOpenCodeExceptionMetrics,
   emptyOpenCodeFullLiveMetrics,
   hasOpenCodeSecretLeak,
+  markOpenCodeExceptionRequirementCovered,
+  type OpenCodeExceptionMetrics,
+  type OpenCodeExceptionRequirementId,
   type OpenCodeFullLiveMetrics,
 } from "./metrics.ts";
+import {
+  createOpenCodeEmptyResponseFault,
+  createOpenCodeLostChildArtifact,
+  createOpenCodeMalformedArtifact,
+  createOpenCodeTimeoutFault,
+  createOpenCodeVerifierFailure,
+} from "./faults.ts";
 import type { FullLiveOpenCodeEnv } from "./env.ts";
 
 export interface OpenCodeFixtureInput {
@@ -130,6 +141,152 @@ export class OpenCodeFullLiveHarness {
         await this.cleanupFailedIssue(issue.number, error);
       }
       throw error;
+    } finally {
+      await driver.cleanup();
+      await this.worker.dispose();
+    }
+  }
+
+  async runExceptionScenarios(): Promise<OpenCodeExceptionMetrics> {
+    const started = Date.now();
+    const metrics = emptyOpenCodeExceptionMetrics();
+    const driver = await createFullLiveRuntimeDriver();
+
+    const pass = (...ids: OpenCodeExceptionRequirementId[]) => {
+      metrics.opencode_exception_scenarios_passed += 1;
+      for (const id of ids) markOpenCodeExceptionRequirementCovered(metrics, id);
+    };
+
+    try {
+      const boundary = await this.worker.checkSdkBoundary();
+      this.traces.push(`opencode_exception_root=${boundary.root_session_id}`);
+      this.traces.push(`opencode_exception_child=${boundary.child_run_id}`);
+      metrics.opencode_exception_scenarios_total += 4;
+      if (boundary.root_status !== "live") throw new Error(`OCX-01 expected live root status, got ${boundary.root_status}`);
+      metrics.opencode_exception_sdk_boundary_cases += 1;
+      pass("OCX-01");
+      if (!boundary.child_status) throw new Error("OCX-02 expected readable child status");
+      metrics.opencode_exception_sdk_boundary_cases += 1;
+      pass("OCX-02");
+      if (!boundary.resume_hint_available) throw new Error("OCX-03 expected resume hint");
+      metrics.opencode_exception_sdk_boundary_cases += 1;
+      pass("OCX-03");
+      if (boundary.shell_fallbacks !== 0) throw new Error("OCX-04 expected zero shell fallbacks");
+      metrics.opencode_exception_sdk_boundary_cases += 1;
+      metrics.opencode_exception_shell_fallbacks += boundary.shell_fallbacks;
+      pass("OCX-04");
+
+      metrics.opencode_exception_scenarios_total += 10;
+
+      const timeoutIssue = driver.seedIssue({ issue_number: 901, title: "OpenCode timeout recovery", source_url: "local://opencode-timeout" });
+      driver.startImplementation(timeoutIssue.issue_id);
+      const timeout = createOpenCodeTimeoutFault(`child-impl-${timeoutIssue.issue_id}`);
+      const timeoutResult = driver.recordRetryableChildFailure(timeoutIssue.issue_id, timeout.summary);
+      if (timeoutResult.lifecycle_state !== "running") throw new Error("OCX-08 timeout fault should remain retryable/running");
+      metrics.opencode_exception_fault_injection_cases += 1;
+      metrics.opencode_exception_retryable_failures += 1;
+      pass("OCX-08");
+
+      const emptyIssue = driver.seedIssue({ issue_number: 902, title: "OpenCode empty response recovery", source_url: "local://opencode-empty" });
+      driver.startImplementation(emptyIssue.issue_id);
+      const empty = createOpenCodeEmptyResponseFault(`child-impl-${emptyIssue.issue_id}`);
+      const emptyResult = driver.recordRetryableChildFailure(emptyIssue.issue_id, empty.summary);
+      if (emptyResult.lifecycle_state !== "running") throw new Error("OCX-09 empty response should remain retryable/running");
+      metrics.opencode_exception_fault_injection_cases += 1;
+      metrics.opencode_exception_retryable_failures += 1;
+      pass("OCX-09");
+
+      const malformedIssue = driver.seedIssue({ issue_number: 903, title: "OpenCode malformed artifact", source_url: "local://opencode-malformed" });
+      driver.startImplementation(malformedIssue.issue_id);
+      const malformed = createOpenCodeMalformedArtifact(`child-impl-${malformedIssue.issue_id}`);
+      const malformedResult = driver.recordInvalidWorkerArtifact(malformedIssue.issue_id);
+      if (malformedResult.lifecycle_state !== "running") throw new Error(`${malformed.summary} should not advance lifecycle`);
+      metrics.opencode_exception_fault_injection_cases += 1;
+      pass("OCX-07");
+
+      const lostIssue = driver.seedIssue({ issue_number: 904, title: "OpenCode lost child artifact", source_url: "local://opencode-lost" });
+      driver.startImplementation(lostIssue.issue_id);
+      const lost = createOpenCodeLostChildArtifact("unknown-opencode-child");
+      const lostResult = driver.recordUnknownChildArtifact(lostIssue.issue_id, lost.child_run_id ?? "unknown-opencode-child");
+      if (lostResult.lifecycle_state !== "running") throw new Error("OCX-10 lost child artifact should not fail lifecycle");
+      metrics.opencode_exception_fault_injection_cases += 1;
+      metrics.opencode_exception_retryable_failures += 1;
+      pass("OCX-10");
+
+      const verifierIssue = driver.seedIssue({ issue_number: 905, title: "OpenCode verifier terminal failure", source_url: "local://opencode-verifier-terminal" });
+      driver.startImplementation(verifierIssue.issue_id);
+      driver.submitWorkerResult(verifierIssue.issue_id, {
+        branch: "northstar-opencode-verifier-terminal",
+        commit_sha: "abc905",
+        changed_files: ["northstar-smoke/opencode-exception/verifier-terminal.json"],
+        self_check_summary: "ready for verifier terminal failure",
+      });
+      driver.startVerification(verifierIssue.issue_id);
+      const verifierFailure = createOpenCodeVerifierFailure(verifierIssue.issue_id);
+      const verifierFailed = driver.recordVerificationTerminalFailure(verifierIssue.issue_id);
+      if (verifierFailed.lifecycle_state !== "failed") throw new Error(`${verifierFailure.summary} should fail lifecycle`);
+      metrics.opencode_exception_fault_injection_cases += 1;
+      metrics.opencode_exception_terminal_failures += 1;
+      pass("OCX-05");
+
+      const recoveryIssue = driver.seedIssue({ issue_number: 906, title: "OpenCode verification retry recovery", source_url: "local://opencode-verification-recovery" });
+      driver.startImplementation(recoveryIssue.issue_id);
+      driver.submitWorkerResult(recoveryIssue.issue_id, {
+        branch: "northstar-opencode-verification-recovery",
+        commit_sha: "abc906",
+        changed_files: ["northstar-smoke/opencode-exception/verification-recovery.json"],
+        self_check_summary: "ready for verifier retry failure",
+      });
+      driver.startVerification(recoveryIssue.issue_id);
+      const retryAfterVerify = driver.recordVerificationRetryableFailure(recoveryIssue.issue_id);
+      if (retryAfterVerify.lifecycle_state !== "running") throw new Error("OCX-06 retryable verification failure should return to running");
+      metrics.opencode_exception_retryable_failures += 1;
+      driver.startImplementation(recoveryIssue.issue_id);
+      driver.submitWorkerResult(recoveryIssue.issue_id, {
+        branch: "northstar-opencode-verification-recovery-2",
+        commit_sha: "def906",
+        changed_files: ["northstar-smoke/opencode-exception/verification-recovery.json"],
+        self_check_summary: "recovered implementation",
+      });
+      driver.startVerification(recoveryIssue.issue_id);
+      const verifiedAfterRecovery = driver.submitVerifierEvidence(recoveryIssue.issue_id, {
+        pr_number: 906,
+        gate_results: [{ name: "OpenCode recovery gate", status: "pass" }],
+      });
+      if (verifiedAfterRecovery.lifecycle_state !== "verified") throw new Error("OCX-06 verification recovery should reach verified");
+      metrics.opencode_exception_recovery_completed_cases += 1;
+      pass("OCX-06");
+
+      const quarantineIssue = driver.seedIssue({ issue_number: 907, title: "OpenCode quarantine resume", source_url: "local://opencode-quarantine" });
+      driver.startImplementation(quarantineIssue.issue_id);
+      const quarantined = driver.quarantineInvalidLease(quarantineIssue.issue_id);
+      if (quarantined.lifecycle_state !== "quarantined") throw new Error("OCX-11 invalid lease should quarantine issue");
+      metrics.opencode_exception_quarantined_cases += 1;
+      pass("OCX-11");
+      const resumed = driver.resumeWithNewLease(quarantineIssue.issue_id);
+      if (resumed.lifecycle_state !== "running") throw new Error("OCX-12 new lease should resume quarantined issue");
+      metrics.opencode_exception_resume_successes += 1;
+      pass("OCX-12");
+
+      const implementationRecoveryIssue = driver.seedIssue({ issue_number: 908, title: "OpenCode implementation retry recovery", source_url: "local://opencode-implementation-recovery" });
+      driver.startImplementation(implementationRecoveryIssue.issue_id);
+      driver.recordRetryableChildFailure(implementationRecoveryIssue.issue_id, "OpenCode implementation transient failure");
+      driver.startImplementation(implementationRecoveryIssue.issue_id);
+      const implementationRecovered = driver.submitWorkerResult(implementationRecoveryIssue.issue_id, {
+        branch: "northstar-opencode-implementation-recovery",
+        commit_sha: "abc908",
+        changed_files: ["northstar-smoke/opencode-exception/implementation-recovery.json"],
+        self_check_summary: "implementation recovered",
+      });
+      if (implementationRecovered.lifecycle_state !== "verifying") throw new Error("OCX-13 implementation recovery should advance to verification");
+      metrics.opencode_exception_recovery_completed_cases += 1;
+      pass("OCX-13");
+
+      metrics.opencode_exception_secret_leaks = hasOpenCodeSecretLeak(`${this.traceSummary()} ${JSON.stringify(metrics)}`) ? 1 : 0;
+      if (metrics.opencode_exception_secret_leaks !== 0) throw new Error("OCX-14 exception traces contained secret-shaped values");
+      pass("OCX-14");
+      metrics.opencode_exception_duration_seconds = Math.ceil((Date.now() - started) / 1000);
+      return metrics;
     } finally {
       await driver.cleanup();
       await this.worker.dispose();
