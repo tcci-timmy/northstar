@@ -273,6 +273,119 @@ workflow_overrides:
 
 The engine passes role settings to the host adapter. It must not hard-code skill names or host-specific role syntax.
 
+### Workflow Schema
+
+Version 1 workflow packages are YAML files. A workflow package must declare:
+
+- `id`
+- `version`
+- `roles`
+- `stages`
+- optional `gates`
+- optional `effects`
+- optional `policies`
+
+Each role must declare:
+
+- `run_mode`: `root`, `background_child`, or `manual_gate`
+- `artifact`: artifact kind expected from the role, or empty for roles that do not submit artifacts
+- optional `agent`
+- optional `model`
+- optional `load_skills`
+- optional `timeout_seconds`
+- optional `retry_policy`
+- optional `prompt_template`
+
+Each stage must declare:
+
+- `lifecycle_state`
+- `role`
+- terminal or next-stage transitions for success, blocked, retryable failure, and terminal failure
+
+Workflow validation must reject:
+
+- stages that point to missing roles
+- transitions that point to missing stages or unknown lifecycle states
+- role artifacts that have no artifact schema
+- cycles without an explicit retry policy
+- host-required role fields that are not supported by the selected adapter capabilities
+
+Workflow schema validation should produce machine-readable error codes so `northstar inspect` and code-goal verification can report exact failures.
+
+### Artifact Schemas
+
+Artifacts are normalized workflow facts, not files. Artifact payloads are stored in `issue_history.payload_json`, with optional compact `body_text` only when human-readable context is useful.
+
+Version 1 must define schemas for:
+
+- `worker_result`
+- `evidence_packet`
+- `release_result`
+
+All artifact schemas must include:
+
+- `schema_version`
+- `artifact_kind`
+- `issue_number`
+- `role`
+- `status`
+- `observed_at`
+- `summary`
+- `retryable`
+
+`worker_result` must include implementation branch metadata when status is success:
+
+- `branch`
+- `base_branch`
+- `commit_sha` or equivalent host/git ref
+- compact changed-file list
+- self-check summary
+
+`evidence_packet` must include verifier-owned acceptance fields when status is pass:
+
+- `pr_number` when the workflow has a PR gate
+- `base_branch`
+- gate results
+- verifier actor/session metadata
+
+`release_result` must include release outcome fields:
+
+- `pr_number`
+- merge status
+- merged SHA when merge succeeded
+- local sync result if attempted
+- cleanup result if attempted
+
+Artifact validation failure records an artifact rejection event. It must not be silently treated as a valid blocked/fail result.
+
+## Intake Contract
+
+`northstar intake` converts external work items into issue rows and issue packet facts.
+
+Version 1 intake sources:
+
+- GitHub issues
+- local seeded YAML/JSON issue packets
+
+The intake layer is adapter-driven. The engine receives normalized issue packets with:
+
+- `issue_number` or stable local id
+- `title`
+- `source`
+- `source_url`
+- `branch`
+- `base_branch`
+- `labels`
+- `dependencies`
+- `raw_text`
+- `ready_for_agent`
+
+GitHub intake must not hard-code a default tracker repository. The repository comes from `.northstar.yaml`.
+
+Local seeded intake must work without GitHub credentials and must not call GitHub projection effects unless the workflow explicitly materializes a GitHub-backed issue.
+
+Intake must be idempotent. Re-running intake for the same source item updates the compact issue packet projection without deleting history.
+
 ## State Model
 
 ### Lifecycle State
@@ -385,6 +498,10 @@ Projection attempts should include:
 - `next_retry_at`
 - compact payload
 
+Project stats are projection data, not lifecycle data. Aggregates such as issue counts by lifecycle state, stage duration, retry counts, and projection failure counts may be rendered to GitHub Projects or local reports, but stats failure must not block lifecycle transitions.
+
+Stats projection must read from SQLite snapshots/history and write projection attempt results back to `issue_history`.
+
 ## Release and Local Worktree Sync
 
 Release lifecycle is separate from local projection cleanup.
@@ -438,6 +555,76 @@ Initial clean CLI:
 - `northstar retry-sync`
 
 CLI commands load `.northstar.yaml`, validate config, create an engine command, and call engine APIs.
+
+## Daemon and Watch Mode
+
+The first runtime must support single-shot CLI commands. It should also define a daemon/watch mode for continuous operation:
+
+- `northstar watch`
+
+Watch mode repeatedly runs engine cycles at a configured interval, handles shutdown signals, and records compact lifecycle output.
+
+Watch mode must not keep uncommitted state in memory as the source of truth. On restart, occupancy, leases, pending effects, and retryable projections are reconstructed from SQLite.
+
+The watch loop must enforce:
+
+- one writer process per project runtime DB
+- bounded development capacity
+- bounded release capacity
+- graceful shutdown without starting new effects after shutdown begins
+- compact logs with no raw agent transcripts
+
+## Security and Secrets
+
+Northstar must avoid storing secrets in SQLite history, logs, or config examples.
+
+Rules:
+
+- `.northstar.yaml` may reference credential names or provider profiles, but should not require raw tokens.
+- Host SDK credentials and GitHub tokens are resolved by adapter-specific credential providers.
+- Logs and history must redact token-shaped values.
+- Artifact payloads must reject raw terminal transcripts, raw browser traces, and large logs.
+- Projection errors must be compact and must not include Authorization headers or full command environments.
+- `inspect` must never print secret values.
+
+Credential provider behavior must be testable with fake providers.
+
+## Packaging and Distribution
+
+Northstar should be installable as a Node CLI package. The initial package may be local-only, but the source layout must allow publishing as an npm package later.
+
+Distribution surfaces:
+
+- CLI binary: `northstar`
+- workflow packages under a versioned workflow directory
+- host adapter packages or modules
+- optional host plugin packaging later
+
+The initial implementation must document the supported Node version range and package manager command.
+
+OpenCode/Codex host plugin integration is not required for the first code goal unless explicitly included in that goal. The core CLI and SDK adapter contracts are required.
+
+## Code Goal Usage
+
+This spec is intended to be usable as input to code-goal execution.
+
+Before implementation, create a plan that maps acceptance criteria to milestones. Each milestone must list:
+
+- AC ids covered
+- files/modules expected
+- test commands
+- manual verification, if any
+
+No milestone may claim completion without running its listed verification command.
+
+Suggested first code-goal milestone order:
+
+1. Project skeleton, config, dependency decision record: AC-01, AC-02, dependency gate.
+2. SQLite store and state machine primitives: AC-03, AC-06, AC-07.
+3. Workflow schema and role config: AC-04, AC-05.
+4. Fake host integration and background child flow: AC-08.
+5. Projection, release, worktree, and repair behavior: AC-09 through AC-13.
+6. Inspect and final test gate: AC-14, AC-15.
 
 ## Quantifiable Acceptance Criteria
 
@@ -540,6 +727,48 @@ CLI commands load `.northstar.yaml`, validate config, create an engine command, 
 - `npm test` passes.
 - Test files exist for state machine, store, config, workflow, adapters, repair, and inspect.
 - State machine tests include at least 25 transition/event cases.
+
+### AC-16 Workflow Schema
+
+- Workflow schema validation tests cover at least 15 invalid workflow fixtures.
+- Invalid fixture tests include missing role, missing stage target, unknown lifecycle state, missing artifact schema, unsupported host capability, and retry cycle without retry policy.
+- Validation errors include stable machine-readable error codes.
+
+### AC-17 Artifact Schemas
+
+- `worker_result`, `evidence_packet`, and `release_result` schemas have unit tests for success, blocked, retryable fail, and terminal fail payloads.
+- Invalid artifact payloads are rejected and recorded as artifact rejection history.
+- At least 12 artifact validation cases are tested.
+
+### AC-18 Intake
+
+- GitHub issue intake and local seeded intake each have automated tests.
+- Intake is idempotent: running the same fixture twice produces one current issue row and at least two auditable intake/history facts.
+- Local seeded intake tests run without GitHub credentials or GitHub projection calls.
+
+### AC-19 Daemon Watch
+
+- `northstar watch` has a testable loop abstraction.
+- Watch mode tests cover restart reconstruction from SQLite, shutdown before starting new effects, and one-writer-per-project enforcement.
+- Watch mode does not store runtime truth only in process memory.
+
+### AC-20 Security
+
+- Tests verify `inspect`, logs, history payload helpers, and projection error rendering redact token-shaped values.
+- Runtime rejects artifact payloads containing raw transcript/log fields above configured compact-size limits.
+- Credential provider tests use fake providers and do not require real tokens.
+
+### AC-21 Packaging
+
+- `package.json` defines a `northstar` CLI binary.
+- The supported Node version range is declared.
+- A local install/run test verifies the CLI can load config and print version/help output.
+
+### AC-22 Code Goal Mapping
+
+- A planning document exists that maps all AC ids to implementation milestones.
+- Each milestone lists verification commands.
+- The final milestone requires `npm test` and any documented cross-platform/path test command.
 
 ## Dependency Decision Gate
 
