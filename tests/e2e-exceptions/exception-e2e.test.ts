@@ -1,6 +1,35 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {
+  emptyExceptionE2EMetrics,
+  formatExceptionE2ESummary,
+  markRequirementCovered,
+  hasExceptionE2ESecretLeak,
+} from "./metrics.ts";
 
-test("exception E2E command shell is wired", () => {
-  assert.equal(process.env.NORTHSTAR_LIVE_GITHUB_REPO, undefined);
+test("exception E2E metrics calculate requirement coverage and summary", () => {
+  const metrics = emptyExceptionE2EMetrics();
+  for (const id of ["EX-01", "EX-02", "EX-03", "EX-04", "EX-05", "EX-06", "EX-07", "EX-08", "EX-09", "EX-10", "EX-11", "EX-12"]) {
+    markRequirementCovered(metrics, id);
+  }
+  metrics.exception_e2e_scenarios_total = 8;
+  metrics.exception_e2e_scenarios_passed = 8;
+  metrics.exception_e2e_quarantined_cases = 3;
+  metrics.exception_e2e_failed_cases = 2;
+  metrics.exception_e2e_recovery_cases = 3;
+  metrics.exception_e2e_resume_rejections = 2;
+  metrics.exception_e2e_retryable_failures = 3;
+  metrics.exception_e2e_terminal_failures = 2;
+  metrics.exception_e2e_artifact_rejections = 1;
+  metrics.exception_e2e_repair_admin_actions = 2;
+
+  const summary = formatExceptionE2ESummary(metrics);
+
+  assert.equal(metrics.exception_e2e_requirements_total, 14);
+  assert.equal(metrics.exception_e2e_requirements_covered, 12);
+  assert.equal(metrics.exception_e2e_requirement_coverage_percent, 85);
+  assert.match(summary, /exception_e2e_requirements_total=14/);
+  assert.match(summary, /exception_e2e_scenarios_passed=8\/8/);
+  assert.equal(hasExceptionE2ESecretLeak("Authorization: Bearer gho_abc12345678901234567890"), true);
+  assert.equal(hasExceptionE2ESecretLeak(summary), false);
 });
