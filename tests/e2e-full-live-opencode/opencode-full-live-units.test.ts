@@ -20,6 +20,7 @@ import {
 } from "./metrics.ts";
 import { buildOpenCodeFullLiveGateCommands } from "./run-opencode-full-live-gates.ts";
 import { OpenCodeFullLiveWorker } from "./opencode-worker.ts";
+import { assertOpenCodeWorkerReturned, buildOpenCodeFixtureInput } from "./harness.ts";
 
 test("package exposes OpenCode full live scripts", async () => {
   const pkg = JSON.parse(await readFile("package.json", "utf8")) as { scripts: Record<string, string> };
@@ -201,4 +202,17 @@ test("OpenCode worker rejects missing SDK capabilities with actionable message",
   });
 
   await assert.rejects(() => worker.checkSdkBoundary(), /OpenCode SDK missing sessions\.start/);
+});
+
+test("OpenCode harness builds unique fixture inputs", () => {
+  const input = buildOpenCodeFixtureInput({ run_id: "northstar-opencode-smoke-1", issue_number: 7, sequence: 1 });
+  assert.equal(input.branch, "northstar-opencode-smoke-1-issue-7-1");
+  assert.equal(input.fixture_path, "northstar-smoke/northstar-opencode-smoke-1/opencode-issue-7-1.json");
+  assert.match(input.fixture_content, /"implemented_by": "opencode"/);
+});
+
+test("OpenCode harness rejects empty or secret-shaped worker responses", () => {
+  assert.throws(() => assertOpenCodeWorkerReturned("implementation", ""), /OpenCode implementation child returned an empty response/);
+  assert.throws(() => assertOpenCodeWorkerReturned("verification", "gho_secret"), /OpenCode verification child response contained a secret-shaped value/);
+  assert.doesNotThrow(() => assertOpenCodeWorkerReturned("verification", "{\"status\":\"pass\"}"));
 });

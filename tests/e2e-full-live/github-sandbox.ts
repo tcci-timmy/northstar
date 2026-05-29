@@ -65,6 +65,11 @@ export class GitHubSandboxClient {
     return { branch: input.branch, commit_sha: commit.sha };
   }
 
+  async readBranchCommit(input: { branch: string }): Promise<{ branch: string; commit_sha: string }> {
+    const ref = await this.request<{ object: { sha: string } }>(`/git/ref/heads/${encodeURIComponent(input.branch)}`, "GET");
+    return { branch: input.branch, commit_sha: ref.object.sha };
+  }
+
   private async readBaseRef(base: string): Promise<{ object: { sha: string } }> {
     try {
       return await this.request<{ object: { sha: string } }>(`/git/ref/heads/${encodeURIComponent(base)}`, "GET");

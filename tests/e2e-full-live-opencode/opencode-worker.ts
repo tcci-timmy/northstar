@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { openCodeLoader } from "../../src/adapters/host/sdk-loaders.ts";
 
 export type OpenCodeWorkerRole = "implement" | "verify";
@@ -23,6 +25,7 @@ export interface OpenCodeRunner {
   readRootStatus(rootSessionId: string): Promise<{ status: "live" | "missing" | "unknown" }>;
   readChildStatus(childRunId: string): Promise<{ status: string }>;
   resumeHint(rootSessionId: string): Promise<string>;
+  close?(): Promise<void> | void;
 }
 
 export interface OpenCodeFullLiveWorkerOutput {
@@ -107,6 +110,10 @@ export class OpenCodeFullLiveWorker {
     };
   }
 
+  async dispose(): Promise<void> {
+    await this.runner.close?.();
+  }
+
   private async runChild(role: OpenCodeWorkerRole, prompt: string, timeoutMs: number): Promise<OpenCodeFullLiveWorkerOutput> {
     const root = await this.runner.startRootSession({ role, prompt, timeout_ms: timeoutMs });
     const child = await this.runner.startBackgroundChild({ role, root_session_id: root.root_session_id, prompt, timeout_ms: timeoutMs });
@@ -157,6 +164,12 @@ class SdkOpenCodeRunner implements OpenCodeRunner {
     return await (await this.client()).resumeHint(rootSessionId);
   }
 
+  async close(): Promise<void> {
+    const client = await this.clientPromise;
+    client?.close?.();
+    killDirectOpenCodeChildren();
+  }
+
   private async client(): Promise<AdaptedOpenCodeClient> {
     this.clientPromise ??= openCodeLoader().then((sdk) => adaptOpenCodeSdk(sdk));
     return await this.clientPromise;
@@ -169,6 +182,7 @@ interface AdaptedOpenCodeClient {
   readRootStatus(rootSessionId: string): Promise<{ status: "live" | "missing" | "unknown" }>;
   readChildStatus(childRunId: string): Promise<{ status: string }>;
   resumeHint(rootSessionId: string): Promise<string>;
+  close?(): void;
 }
 
 function adaptOpenCodeSdk(sdk: unknown): AdaptedOpenCodeClient {
@@ -220,18 +234,18 @@ function adaptLegacyOpenCodeSdk(raw: LegacyOpenCodeClient): AdaptedOpenCodeClien
 }
 
 function adaptCurrentOpenCodeSdk(createOpencode: (options?: Record<string, unknown>) => Promise<{ client: unknown; server?: { close(): void } }>): AdaptedOpenCodeClient {
-  let clientPromise: Promise<CurrentOpenCodeClient> | undefined;
+  let clientPromise: Promise<{ client: CurrentOpenCodeClient; close?: () => void }> | undefined;
   const client = async () => {
     clientPromise ??= createOpencode({
       port: 0,
       timeout: 15_000,
-      config: { logLevel: "error" },
-    }).then(({ client: raw }) => raw as CurrentOpenCodeClient);
+      config: { logLevel: "ERROR" },
+    }).then(({ client: raw, server }) => ({ client: raw as CurrentOpenCodeClient, close: () => server?.close() }));
     return await clientPromise;
   };
   return {
     async startRoot(prompt: string) {
-      const raw = await client();
+      const { client: raw } = await client();
       if (!raw.session?.create) throw new Error("OpenCode SDK missing sessions.start");
       const result = await raw.session.create({
         body: { title: prompt.slice(0, 80), agent: "build" },
@@ -242,7 +256,7 @@ function adaptCurrentOpenCodeSdk(createOpencode: (options?: Record<string, unkno
       return { id: data.id };
     },
     async startChild(rootSessionId: string, prompt: string) {
-      const raw = await client();
+      const { client: raw } = await client();
       if (!raw.session?.prompt) throw new Error("OpenCode SDK missing children.start");
       const result = await raw.session.prompt({
         path: { id: rootSessionId },
@@ -259,7 +273,7 @@ function adaptCurrentOpenCodeSdk(createOpencode: (options?: Record<string, unkno
       };
     },
     async readRootStatus(rootSessionId: string) {
-      const raw = await client();
+      const { client: raw } = await client();
       if (!raw.session?.status) return { status: "unknown" };
       const result = await raw.session.status({ query: { directory: process.cwd() } });
       const data = unwrapOpenCodeResponse<Record<string, { status?: string }>>(result, "OpenCode SDK status read failed");
@@ -271,6 +285,9 @@ function adaptCurrentOpenCodeSdk(createOpencode: (options?: Record<string, unkno
     },
     async resumeHint(rootSessionId: string) {
       return `opencode session ${rootSessionId}`;
+    },
+    close() {
+      void clientPromise?.then((active) => active.close?.());
     },
   };
 }
@@ -313,6 +330,23 @@ function formatOpenCodeError(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === "string") return error;
   return JSON.stringify(error);
+}
+
+function killDirectOpenCodeChildren(): void {
+  const result = spawnSync("pgrep", ["-P", String(process.pid)], { encoding: "utf8" });
+  if (result.status !== 0 || !result.stdout.trim()) return;
+  for (const rawPid of result.stdout.trim().split(/\s+/)) {
+    const pid = Number(rawPid);
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    try {
+      const cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ");
+      if (cmdline.includes("opencode") && cmdline.includes("serve")) {
+        process.kill(pid, "SIGKILL");
+      }
+    } catch {
+      // Best-effort cleanup for a test-only live SDK server.
+    }
+  }
 }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
