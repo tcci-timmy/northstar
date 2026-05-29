@@ -11,6 +11,7 @@
   },
   "scripts": {
     "test": "node --disable-warning=ExperimentalWarning tests/index.test.ts",
+    "test:e2e": "node --disable-warning=ExperimentalWarning tests/e2e/index.test.ts",
     "test:live": "node --disable-warning=ExperimentalWarning tests/live/index.test.ts",
     "northstar": "node src/cli/entrypoint.ts"
   },

@@ -1,0 +1,41 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createOfflineE2EHarness } from "./harness.ts";
+
+test("offline E2E summary contract reports quantified acceptance metrics", async (t) => {
+  const harness = await createOfflineE2EHarness();
+  try {
+    await harness.runCodingReleaseFullCycle();
+    await harness.runCodingNoReleaseFullCycle();
+    await harness.runContentCreationFullCycle();
+    await harness.runOfficeReportFullCycle();
+    await harness.runRestartRecoveryScenario();
+    await harness.runInvalidArtifactScenario();
+
+    const summary = harness.summary();
+    t.diagnostic(harness.formatSummary());
+
+    assert.equal(summary.successful_full_cycle_workflows, 4);
+    assert.equal(summary.total_scenarios, 6);
+    assert.equal(summary.scenarios_passed, 6);
+    assert.equal(summary.restart_recovery_completed, 1);
+    assert.equal(summary.invalid_artifact_scenarios, 1);
+    assert.equal(summary.workflows_completed, 4);
+    assert.ok(summary.lifecycle_states_observed >= 8);
+    assert.equal(summary.new_domain_lifecycle_states, 0);
+    assert.equal(summary.network_calls, 0);
+    assert.equal(summary.live_credential_reads, 0);
+    assert.ok(summary.coding_release_owner_leases >= 1);
+    assert.ok(summary.coding_release_child_run_records >= 2);
+    assert.ok(summary.coding_release_valid_child_artifacts >= 2);
+    assert.ok(summary.coding_release_confirmed_merge_facts >= 1);
+    assert.ok(summary.artifact_rejection_history_rows >= 1);
+    assert.ok(summary.retryable_projection_failures >= 1);
+    assert.ok(summary.retryable_effect_failures >= 1);
+    assert.ok(summary.post_completion_cleanup_failures_preserved >= 1);
+    assert.equal(summary.domain_full_cycle_workflows, 2);
+    assert.equal(summary.domain_workflows_with_coding_role_chain, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
