@@ -1,4 +1,5 @@
 import { projectionFailureEvent } from "./projector.ts";
+import { redactSecrets } from "../../runtime/redaction.ts";
 
 export interface GitHubRemoteProjectionAdapterOptions {
   repo: string;
@@ -57,7 +58,7 @@ export class GitHubRemoteProjectionAdapter {
       headers: this.githubHeaders(),
     });
     if (!issueResponse.ok) {
-      const responseText = await issueResponse.text();
+      const responseText = redactSecrets(await issueResponse.text());
       return this.projectionFailure(
         "project",
         `GitHub project issue discovery failed with ${issueResponse.status}: ${responseText}`,
@@ -90,7 +91,7 @@ export class GitHubRemoteProjectionAdapter {
       }),
     });
     if (!graphqlResponse.ok) {
-      const responseText = await graphqlResponse.text();
+      const responseText = redactSecrets(await graphqlResponse.text());
       return this.projectionFailure(
         "project",
         `GitHub project sync failed with ${graphqlResponse.status}: ${responseText}`,
@@ -105,7 +106,7 @@ export class GitHubRemoteProjectionAdapter {
     if (graphqlResult.errors?.length) {
       return this.projectionFailure(
         "project",
-        `GitHub project sync failed: ${graphqlResult.errors.map((error) => error.message ?? "unknown GraphQL error").join("; ")}`,
+        redactSecrets(`GitHub project sync failed: ${graphqlResult.errors.map((error) => error.message ?? "unknown GraphQL error").join("; ")}`),
         { payload: input },
       );
     }
@@ -144,7 +145,7 @@ export class GitHubRemoteProjectionAdapter {
       };
     }
 
-    const responseText = await response.text();
+    const responseText = redactSecrets(await response.text());
     return this.projectionFailure(
       projectionTarget,
       `GitHub ${projectionTarget.replace("_", " ")} sync failed with ${response.status}: ${responseText}`,
@@ -168,7 +169,7 @@ export class GitHubRemoteProjectionAdapter {
   ) {
     return projectionFailureEvent(
       projectionTarget,
-      lastError,
+      redactSecrets(lastError),
       addSeconds(this.now(), this.retryDelaySeconds),
       options,
     );

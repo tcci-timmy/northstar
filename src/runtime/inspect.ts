@@ -1,4 +1,5 @@
 import type { IssueSnapshot } from "../types/control-plane.ts";
+import { redactSecrets } from "./redaction.ts";
 import { inspectInvariantViolations } from "./state-machine.ts";
 
 export function inspectSnapshot(snapshot: IssueSnapshot, now: string): string {
@@ -25,7 +26,10 @@ export function inspectSnapshot(snapshot: IssueSnapshot, now: string): string {
     ...(childRuns.length === 0 ? ["  none"] : []),
     "",
     "Projection Sync",
-    ...projectionSync.map((item) => `  ${String(item.projection_target)}: ${String(item.status)} ${String(item.last_error ?? "")}`.trimEnd()),
+    ...projectionSync.map((item) => {
+      const lastError = String(redactSecrets(item.last_error ?? ""));
+      return `  ${String(item.projection_target)}: ${String(item.status)} ${lastError}`.trimEnd();
+    }),
     ...(projectionSync.length === 0 ? ["  none"] : []),
     "",
     "Invariant Violations",
