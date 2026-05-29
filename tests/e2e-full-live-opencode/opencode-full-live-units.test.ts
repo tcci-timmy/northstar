@@ -139,6 +139,16 @@ test("OpenCode aggregate runner uses argv arrays", () => {
   ]);
 });
 
+test("OpenCode aggregate runner clear-skips without live flag", () => {
+  const specs = buildOpenCodeFullLiveGateCommands("node");
+  assert.equal(specs.length, 2);
+  for (const spec of specs) {
+    assert.equal(spec.command, "node");
+    assert.equal(spec.args.includes("--disable-warning=ExperimentalWarning"), true);
+    assert.equal(spec.args.some((arg) => arg.includes("&&") || arg.includes("||") || arg.includes(";")), false);
+  }
+});
+
 test("OpenCode worker starts root and background children with fake SDK runner", async () => {
   const calls: string[] = [];
   const worker = new OpenCodeFullLiveWorker({
