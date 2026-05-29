@@ -39,7 +39,7 @@ export class GitHubSandboxClient {
     content: string;
     message: string;
   }): Promise<{ branch: string; commit_sha: string }> {
-    const baseRef = await this.request<{ object: { sha: string } }>(`/git/ref/heads/${encodeURIComponent(input.base)}`, "GET");
+    const baseRef = await this.readBaseRef(input.base);
     const baseTree = await this.request<{ sha: string }>(`/git/trees/${baseRef.object.sha}`, "GET");
     const blob = await this.request<{ sha: string }>(`/git/blobs`, "POST", {
       content: Buffer.from(input.content, "utf8").toString("base64"),
@@ -59,6 +59,26 @@ export class GitHubSandboxClient {
       sha: commit.sha,
     });
     return { branch: input.branch, commit_sha: commit.sha };
+  }
+
+  private async readBaseRef(base: string): Promise<{ object: { sha: string } }> {
+    try {
+      return await this.request<{ object: { sha: string } }>(`/git/ref/heads/${encodeURIComponent(base)}`, "GET");
+    } catch (error) {
+      if (!isEmptyRepositoryError(error)) {
+        throw error;
+      }
+      await this.initializeEmptyRepository(base);
+      return await this.request<{ object: { sha: string } }>(`/git/ref/heads/${encodeURIComponent(base)}`, "GET");
+    }
+  }
+
+  private async initializeEmptyRepository(base: string): Promise<void> {
+    await this.request(`/contents/README.md`, "PUT", {
+      message: "Initialize northstar live sandbox",
+      content: Buffer.from("# Northstar live sandbox\n", "utf8").toString("base64"),
+      branch: base,
+    });
   }
 
   async createPullRequest(input: { title: string; head: string; base: string; body: string }): Promise<SandboxPullRequest> {
@@ -106,4 +126,8 @@ export class GitHubSandboxClient {
       "x-github-api-version": "2022-11-28",
     };
   }
+}
+
+function isEmptyRepositoryError(error: unknown): boolean {
+  return error instanceof Error && /failed with 409: .*Git Repository is empty/i.test(error.message);
 }

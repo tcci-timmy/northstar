@@ -97,9 +97,49 @@ test("github sandbox helper creates issue, branch commit, PR, merge, and close v
   assert.equal(calls.some((call) => /authorization/i.test(JSON.stringify(call.body))), false);
 });
 
-function jsonResponse(value: unknown): Response {
+test("github sandbox helper initializes empty sandbox repository before fixture branch", async () => {
+  const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+  let refReads = 0;
+  const fetchImpl: typeof fetch = async (url, init) => {
+    calls.push({ url: String(url), method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    if (String(url).endsWith("/git/ref/heads/main")) {
+      refReads += 1;
+      if (refReads === 1) return jsonResponse({ message: "Git Repository is empty." }, 409);
+      return jsonResponse({ object: { sha: "mainsha" } });
+    }
+    if (String(url).endsWith("/contents/README.md")) return jsonResponse({ commit: { sha: "initcommit" } });
+    if (String(url).endsWith("/git/blobs")) return jsonResponse({ sha: "fixtureblob" });
+    if (String(url).endsWith("/git/trees/mainsha")) return jsonResponse({ sha: "maintree" });
+    if (String(url).endsWith("/git/trees")) return jsonResponse({ sha: "fixturetree" });
+    if (String(url).endsWith("/git/commits")) return jsonResponse({ sha: "fixturecommit" });
+    if (String(url).endsWith("/git/refs")) return jsonResponse({ ref: "refs/heads/main" });
+    return jsonResponse({});
+  };
+  const client = new GitHubSandboxClient({ repo: "paulpai0412/northstar-live-sandbox", token: "gho_fake", fetch: fetchImpl });
+
+  const branch = await client.createFixtureBranch({
+    branch: "northstar-smoke-branch",
+    base: "main",
+    path: "northstar-smoke/run/issue.json",
+    content: JSON.stringify({ ok: true }),
+    message: "northstar smoke fixture",
+  });
+
+  assert.equal(branch.commit_sha, "fixturecommit");
+  const readmeInit = calls.find((call) => call.url.endsWith("/contents/README.md"));
+  assert.deepEqual(readmeInit?.body, {
+    message: "Initialize northstar live sandbox",
+    content: Buffer.from("# Northstar live sandbox\n", "utf8").toString("base64"),
+    branch: "main",
+  });
+  assert.deepEqual(calls.filter((call) => call.url.endsWith("/git/refs")).map((call) => call.body), [
+    { ref: "refs/heads/northstar-smoke-branch", sha: "fixturecommit" },
+  ]);
+});
+
+function jsonResponse(value: unknown, status = 200): Response {
   return new Response(JSON.stringify(value), {
-    status: 200,
+    status,
     headers: { "content-type": "application/json" },
   });
 }
