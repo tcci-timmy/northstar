@@ -11,8 +11,9 @@ import {
   hasFullLiveExceptionSecretLeak,
   markFullLiveExceptionRequirementCovered,
   mergeFullLiveExceptionMetrics,
+  assertFullLiveExceptionThresholds,
 } from "./metrics.ts";
-import { buildFullLiveExceptionGateCommands } from "./run-full-live-exception-gates.ts";
+import { buildFullLiveExceptionGateCommands, parseFullLiveExceptionSummary } from "./run-full-live-exception-gates.ts";
 import { createFaultingGitHubFetch } from "./github-faults.ts";
 import { createCodexFaultRunner } from "./codex-faults.ts";
 import { cleanupFailedBranch, closeSmokeIssueWithComment } from "./cleanup.ts";
@@ -96,12 +97,12 @@ test("full live exception summary detects secret-shaped values", () => {
 });
 
 test("full live exception aggregate runner uses argv arrays for layer commands", () => {
-  const commands = buildFullLiveExceptionGateCommands("npm");
+  const commands = buildFullLiveExceptionGateCommands("node");
 
   assert.deepEqual(commands, [
-    { command: "npm", args: ["run", "test:e2e:full-live:exceptions:github"] },
-    { command: "npm", args: ["run", "test:e2e:full-live:exceptions:codex"] },
-    { command: "npm", args: ["run", "test:e2e:full-live:exceptions:recovery"] },
+    { command: "node", args: ["--disable-warning=ExperimentalWarning", "tests/e2e-full-live-exceptions/github-exceptions.test.ts"] },
+    { command: "node", args: ["--disable-warning=ExperimentalWarning", "tests/e2e-full-live-exceptions/codex-exceptions.test.ts"] },
+    { command: "node", args: ["--disable-warning=ExperimentalWarning", "tests/e2e-full-live-exceptions/recovery-exceptions.test.ts"] },
   ]);
   assert.equal(JSON.stringify(commands).includes("&&"), false);
 });
@@ -166,4 +167,45 @@ test("full live exception harness records covered requirements and compact metri
   } finally {
     await harness.dispose();
   }
+});
+
+test("full live exception thresholds require quantified suite acceptance", () => {
+  const metrics = emptyFullLiveExceptionMetrics();
+  for (const id of [
+    "FLX-01", "FLX-02", "FLX-03", "FLX-04", "FLX-05", "FLX-06",
+    "FLX-07", "FLX-08", "FLX-09", "FLX-10", "FLX-11", "FLX-12",
+    "FLX-13", "FLX-14", "FLX-15", "FLX-16",
+  ] as const) {
+    markFullLiveExceptionRequirementCovered(metrics, id);
+  }
+  metrics.full_live_exception_scenarios_total = 18;
+  metrics.full_live_exception_scenarios_passed = 18;
+  metrics.full_live_exception_live_github_cases = 6;
+  metrics.full_live_exception_live_codex_cases = 3;
+  metrics.full_live_exception_fault_injection_cases = 4;
+  metrics.full_live_exception_recovery_completed_cases = 4;
+  metrics.full_live_exception_prs_created = 4;
+  metrics.full_live_exception_prs_merged = 4;
+  metrics.full_live_exception_real_merge_conflicts = 1;
+  metrics.full_live_exception_retryable_failures = 5;
+  metrics.full_live_exception_quarantined_cases = 1;
+  metrics.full_live_exception_resume_successes = 1;
+  metrics.full_live_exception_terminal_failures = 1;
+  metrics.full_live_exception_cleanup_failures_recorded = 1;
+  metrics.full_live_exception_unclosed_failed_issues = 0;
+  metrics.full_live_exception_failed_branch_cleanup_attempts = 1;
+  metrics.full_live_exception_duration_seconds = 120;
+
+  assert.doesNotThrow(() => assertFullLiveExceptionThresholds(metrics));
+});
+
+test("full live exception aggregate runner parses layer summaries for threshold aggregation", () => {
+  const parsed = parseFullLiveExceptionSummary(
+    "# full_live_exception_requirements_total=18 full_live_exception_scenarios_passed=2/2 full_live_exception_live_github_cases=2 covered_requirements=FLX-01,FLX-02",
+  );
+
+  assert.equal(parsed.full_live_exception_scenarios_total, 2);
+  assert.equal(parsed.full_live_exception_scenarios_passed, 2);
+  assert.equal(parsed.full_live_exception_live_github_cases, 2);
+  assert.deepEqual(parsed.covered_requirements, ["FLX-01", "FLX-02"]);
 });
