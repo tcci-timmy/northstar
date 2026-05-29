@@ -12,6 +12,7 @@ export const CLI_COMMANDS = [
   "repair-runtime",
   "inspect",
   "retry-sync",
+  "watch",
 ];
 
 export interface BuiltCliCommand {

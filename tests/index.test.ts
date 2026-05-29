@@ -6,6 +6,7 @@ import "./workflow/domain-workflow.test.ts";
 import "./runtime/artifacts.test.ts";
 import "./runtime/state-machine.test.ts";
 import "./runtime/security.test.ts";
+import "./runtime/watch.test.ts";
 import "./runtime/store.test.ts";
 import "./runtime/engine-cycle.test.ts";
 import "./runtime/repair-inspect.test.ts";

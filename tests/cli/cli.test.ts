@@ -75,3 +75,9 @@ test("executable entrypoint prints help without loading project config", () => {
   assert.match(output.join("\n"), /northstar init/);
   assert.match(output.join("\n"), /northstar retry-sync/);
 });
+
+test("watch command is part of the CLI surface", () => {
+  const parsed = runNorthstarCli(["watch"]);
+  assert.equal(parsed.command, "watch");
+  assert.match(formatNorthstarHelp(), /northstar watch/);
+});

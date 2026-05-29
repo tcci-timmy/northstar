@@ -1,0 +1,48 @@
+export interface WatchWriterLease {
+  release(): Promise<void>;
+}
+
+export interface WatchCycleResult {
+  activeIssues: number;
+  effectsStarted: number;
+}
+
+export interface WatchLoopOptions {
+  intervalMs: number;
+  maxCycles?: number;
+  acquireWriter(): Promise<WatchWriterLease | undefined>;
+  runCycle(): Promise<WatchCycleResult>;
+  sleep(ms: number): Promise<void>;
+  shouldStop(): boolean;
+}
+
+export interface WatchLoopResult {
+  cycles: number;
+  skipped_reason?: "writer_lock_unavailable";
+}
+
+export function createWatchLoop(options: WatchLoopOptions) {
+  return {
+    async run(): Promise<WatchLoopResult> {
+      const writer = await options.acquireWriter();
+      if (!writer) {
+        return { cycles: 0, skipped_reason: "writer_lock_unavailable" };
+      }
+
+      let cycles = 0;
+      try {
+        while (!options.shouldStop() && (options.maxCycles === undefined || cycles < options.maxCycles)) {
+          await options.runCycle();
+          cycles += 1;
+          if (options.shouldStop() || cycles === options.maxCycles) {
+            break;
+          }
+          await options.sleep(options.intervalMs);
+        }
+        return { cycles };
+      } finally {
+        await writer.release();
+      }
+    },
+  };
+}
