@@ -17,10 +17,35 @@
     "test:e2e:full-live": "node --disable-warning=ExperimentalWarning tests/e2e-full-live/index.test.ts",
     "test:e2e:live": "node --disable-warning=ExperimentalWarning tests/e2e-live/index.test.ts",
     "test:live": "node --disable-warning=ExperimentalWarning tests/live/index.test.ts",
+    "test:coverage:code": "c8 node --disable-warning=ExperimentalWarning tests/coverage/code-coverage-runner.test.ts",
     "northstar": "node src/cli/entrypoint.ts"
+  },
+  "c8": {
+    "all": true,
+    "include": [
+      "src/runtime/**/*.ts",
+      "src/adapters/**/*.ts",
+      "src/cli/**/*.ts",
+      "src/config/**/*.ts",
+      "src/intake/**/*.ts",
+      "src/types/**/*.ts"
+    ],
+    "exclude": [
+      "tests/**",
+      "coverage/**"
+    ],
+    "reporter": [
+      "text",
+      "json-summary",
+      "lcov"
+    ],
+    "reports-dir": "coverage"
   },
   "optionalDependencies": {
     "@openai/codex-sdk": "^0.135.0",
     "@opencode-ai/sdk": "^1.15.12"
+  },
+  "devDependencies": {
+    "c8": "^11.0.0"
   }
 }
