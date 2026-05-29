@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { fullLiveEnabled, requireFullLiveEnv } from "./env.ts";
 import { emptyFullLiveMetrics, formatFullLiveSummary, hasFullLiveSecretLeak } from "./metrics.ts";
+import { GitHubSandboxClient } from "./github-sandbox.ts";
 
 test("full live env skips when NORTHSTAR_FULL_LIVE is absent", () => {
   assert.equal(fullLiveEnabled({}), false);
@@ -40,3 +41,54 @@ test("full live metrics summary includes suite totals and detects secret-shaped 
   assert.equal(hasFullLiveSecretLeak("authorization: bearer gho_abc"), true);
   assert.equal(hasFullLiveSecretLeak(summary), false);
 });
+
+test("github sandbox helper creates issue, branch commit, PR, merge, and close via REST", async () => {
+  const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+  const fetchImpl: typeof fetch = async (url, init) => {
+    calls.push({ url: String(url), method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    if (String(url).endsWith("/issues")) return jsonResponse({ number: 11, html_url: "https://github.test/issues/11", node_id: "I_11" });
+    if (String(url).endsWith("/git/ref/heads/main")) return jsonResponse({ object: { sha: "mainsha" } });
+    if (String(url).endsWith("/git/trees/mainsha")) return jsonResponse({ sha: "treesha" });
+    if (String(url).endsWith("/git/blobs")) return jsonResponse({ sha: "blobsha" });
+    if (String(url).endsWith("/git/trees")) return jsonResponse({ sha: "newtree" });
+    if (String(url).endsWith("/git/commits")) return jsonResponse({ sha: "commitsha" });
+    if (String(url).endsWith("/git/refs")) return jsonResponse({ ref: "refs/heads/northstar-smoke-branch" });
+    if (String(url).includes("/pulls") && init?.method === "POST") return jsonResponse({ number: 22, html_url: "https://github.test/pulls/22", head: { ref: "northstar-smoke-branch" } });
+    if (String(url).endsWith("/pulls/22/files")) return jsonResponse([{ filename: "northstar-smoke/run/issue.json", contents_url: "contents" }]);
+    if (String(url).endsWith("/contents/northstar-smoke%2Frun%2Fissue.json?ref=northstar-smoke-branch")) return jsonResponse({ content: Buffer.from("{\"ok\":true}", "utf8").toString("base64") });
+    if (String(url).endsWith("/pulls/22/merge")) return jsonResponse({ merged: true, sha: "mergesha" });
+    if (String(url).endsWith("/issues/11")) return jsonResponse({ state: "closed" });
+    return jsonResponse({});
+  };
+  const client = new GitHubSandboxClient({ repo: "paulpai0412/northstar-live-sandbox", token: "gho_fake", fetch: fetchImpl });
+
+  const issue = await client.createIssue({ title: "northstar-smoke issue", body: "body" });
+  const branch = await client.createFixtureBranch({
+    branch: "northstar-smoke-branch",
+    base: "main",
+    path: "northstar-smoke/run/issue.json",
+    content: JSON.stringify({ ok: true }),
+    message: "northstar smoke fixture",
+  });
+  const pr = await client.createPullRequest({ title: "northstar smoke", head: branch.branch, base: "main", body: "body" });
+  const files = await client.listPullRequestFiles(pr.number);
+  const content = await client.readFileContent({ path: "northstar-smoke/run/issue.json", ref: branch.branch });
+  const merge = await client.mergePullRequest({ number: pr.number, commit_title: "northstar smoke merge" });
+  const closed = await client.closeIssue(issue.number);
+
+  assert.equal(issue.number, 11);
+  assert.equal(branch.commit_sha, "commitsha");
+  assert.equal(pr.number, 22);
+  assert.equal(files[0].filename, "northstar-smoke/run/issue.json");
+  assert.equal(content, "{\"ok\":true}");
+  assert.equal(merge.sha, "mergesha");
+  assert.equal(closed.state, "closed");
+  assert.equal(calls.some((call) => /authorization/i.test(JSON.stringify(call.body))), false);
+});
+
+function jsonResponse(value: unknown): Response {
+  return new Response(JSON.stringify(value), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}
