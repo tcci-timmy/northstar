@@ -306,6 +306,41 @@ test("child artifact submission records artifact history id on the child run", (
   assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.artifact_history_id, 42);
 });
 
+test("invalid child artifact records artifact rejection without advancing lifecycle", () => {
+  const result = applyRuntimeEvents(
+    newIssueSnapshot("artifact-reject-1", {
+      lifecycle_state: "running",
+      stage_cursor: "implementation",
+      child_runs: [{
+        child_run_id: "child-1",
+        lease_id: "lease-1",
+        root_session_id: "root-1",
+        role: "issue_worker",
+        status: "running",
+        session_id: "session-1",
+        started_at: now,
+        last_seen_at: now,
+      }],
+    }),
+    workflow,
+    [{
+      type: "child_artifact",
+      child_run_id: "child-1",
+      role: "issue_worker",
+      artifact_kind: "worker_result",
+      status: "succeeded",
+      artifact_history_id: 999,
+      at: now,
+      observed_at: now,
+      payload: { artifact_kind: "worker_result", status: "success" },
+    }],
+  );
+
+  assert.equal(result.snapshot.lifecycle_state, "running");
+  assert.equal(result.history.some((entry) => entry.event_type === "artifact_rejected"), true);
+  assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.status, "running");
+});
+
 test("active lifecycle states are stable", () => {
   assert.deepEqual(activeLifecycleStates, ["claimed", "running", "verifying", "release_pending"]);
 });

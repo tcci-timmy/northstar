@@ -9,6 +9,7 @@ import type {
 } from "../types/control-plane.ts";
 import { lifecycleStates } from "../types/control-plane.ts";
 import type { WorkflowDefinition } from "../types/workflow.ts";
+import { ArtifactValidationError, artifactRejectionHistory, validateArtifactPayload } from "./artifacts.ts";
 
 export const activeLifecycleStates = ["claimed", "running", "verifying", "release_pending"];
 
@@ -17,7 +18,20 @@ export type RuntimeEvent =
   | { type: "heartbeat"; lease_id: string; at: string; ttl_seconds: number }
   | { type: "artifact_submitted"; artifact_history_id: number; at: string }
   | { type: "start_stage"; child_run_id: string; session_id: string; at: string }
-  | { type: "child_artifact"; child_run_id: string; status: "succeeded" | "blocked" | "failed_retryable" | "failed_terminal"; artifact_history_id: number; at: string }
+  | {
+      type: "child_artifact";
+      child_run_id: string;
+      status: "succeeded" | "blocked" | "failed_retryable" | "failed_terminal";
+      artifact_history_id: number;
+      at: string;
+      role?: string;
+      artifact_kind?: string;
+      observed_at?: string;
+      summary?: string;
+      retryable?: boolean;
+      schema_version?: string;
+      payload?: Record<string, unknown>;
+    }
   | { type: "projection_result"; projection_target: string; status: "failed"; attempt?: number; last_error: string; next_retry_at: string; payload?: Record<string, unknown> }
   | { type: "release_result"; status: "success"; pr_merged: boolean; at: string }
   | { type: "effect_result"; effect_type: string; status: "failed"; last_error: string; next_retry_at: string }
@@ -237,6 +251,33 @@ function applyChildArtifact(
 ): void {
   const childRuns = result.snapshot.runtime_context_json.child_runs ?? [];
   const childRun = childRuns.find((run) => run.child_run_id === event.child_run_id);
+  if (shouldValidateChildArtifact(event)) {
+    try {
+      validateArtifactPayload({
+        schema_version: event.schema_version ?? "1.0",
+        artifact_kind: event.artifact_kind,
+        issue_number: Number(result.snapshot.issue_id),
+        role: event.role ?? childRun?.role,
+        status: artifactStatusFromChildEvent(event.status),
+        observed_at: event.observed_at ?? event.at,
+        summary: event.summary ?? "",
+        retryable: event.retryable ?? (event.status === "blocked" || event.status === "failed_retryable"),
+        ...(event.payload ?? {}),
+      });
+    } catch (error) {
+      if (error instanceof ArtifactValidationError) {
+        result.history.push(artifactRejectionHistory(result.snapshot.issue_id, {
+          artifact_kind: event.artifact_kind ?? event.payload?.artifact_kind,
+          role: event.role ?? childRun?.role,
+          reason: error.code,
+          path: error.path,
+        }));
+        return;
+      }
+      throw error;
+    }
+  }
+
   if (!childRun) {
     appendHistory(result, "child_run_lost", { child_run_id: event.child_run_id });
   } else {
@@ -443,6 +484,17 @@ function childStatusFromArtifact(status: string) {
     return "blocked";
   }
   return "failed";
+}
+
+function artifactStatusFromChildEvent(status: string) {
+  if (status === "succeeded") {
+    return "success";
+  }
+  return status;
+}
+
+function shouldValidateChildArtifact(event: Extract<RuntimeEvent, { type: "child_artifact" }>): boolean {
+  return event.artifact_kind !== undefined || event.payload !== undefined;
 }
 
 function appendHistory(result: StateMachineResult, event_type: string, payload: Record<string, unknown>): void {
