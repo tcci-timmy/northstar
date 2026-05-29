@@ -95,3 +95,41 @@ test("exception E2E covers child failure, artifact rejection, gate failure, proj
     await harness.dispose();
   }
 });
+
+test("exception E2E summary meets quantitative acceptance thresholds", async (t) => {
+  const originalFetch = globalThis.fetch;
+  let networkCalls = 0;
+  globalThis.fetch = (() => {
+    networkCalls += 1;
+    throw new Error("exception E2E must not call fetch");
+  }) as typeof fetch;
+  const harness = await createExceptionE2EHarness();
+  try {
+    await harness.runQuarantineAndResumeScenarios();
+    await harness.runExecutionExceptionScenarios();
+    const summary = harness.summary();
+    t.diagnostic(formatExceptionE2ESummary(summary));
+
+    assert.equal(summary.exception_e2e_requirements_total, 14);
+    assert.ok(summary.exception_e2e_requirements_covered >= 12);
+    assert.ok(summary.exception_e2e_requirement_coverage_percent >= 85);
+    assert.ok(summary.exception_e2e_scenarios_total >= 8);
+    assert.equal(summary.exception_e2e_scenarios_passed, summary.exception_e2e_scenarios_total);
+    assert.ok(summary.exception_e2e_quarantined_cases >= 3);
+    assert.ok(summary.exception_e2e_failed_cases >= 2);
+    assert.ok(summary.exception_e2e_recovery_cases >= 3);
+    assert.ok(summary.exception_e2e_resume_rejections >= 2);
+    assert.ok(summary.exception_e2e_retryable_failures >= 3);
+    assert.ok(summary.exception_e2e_terminal_failures >= 2);
+    assert.ok(summary.exception_e2e_artifact_rejections >= 1);
+    assert.ok(summary.exception_e2e_repair_admin_actions >= 2);
+    assert.equal(summary.exception_e2e_duplicate_child_runs, 0);
+    assert.equal(summary.exception_e2e_secret_leaks, 0);
+    assert.equal(summary.exception_e2e_network_calls, 0);
+    assert.equal(summary.exception_e2e_live_credential_reads, 0);
+    assert.equal(networkCalls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await harness.dispose();
+  }
+});
