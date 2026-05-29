@@ -6,6 +6,7 @@ import {
   markRequirementCovered,
   hasExceptionE2ESecretLeak,
 } from "./metrics.ts";
+import { createExceptionE2EHarness } from "./harness.ts";
 
 test("exception E2E metrics calculate requirement coverage and summary", () => {
   const metrics = emptyExceptionE2EMetrics();
@@ -32,4 +33,23 @@ test("exception E2E metrics calculate requirement coverage and summary", () => {
   assert.match(summary, /exception_e2e_scenarios_passed=8\/8/);
   assert.equal(hasExceptionE2ESecretLeak("Authorization: Bearer gho_abc12345678901234567890"), true);
   assert.equal(hasExceptionE2ESecretLeak(summary), false);
+});
+
+test("exception E2E harness seeds deterministic offline SQLite issues", async () => {
+  const harness = await createExceptionE2EHarness();
+  try {
+    const issue = harness.seedIssue({
+      issueId: "local:1001",
+      lifecycleState: "running",
+      stageCursor: "implementation",
+    });
+
+    assert.equal(issue.issue_id, "local:1001");
+    assert.equal(issue.lifecycle_state, "running");
+    assert.equal(harness.metrics.exception_e2e_network_calls, 0);
+    assert.equal(harness.metrics.exception_e2e_live_credential_reads, 0);
+    assert.equal(harness.listIssues().length, 1);
+  } finally {
+    await harness.dispose();
+  }
 });
