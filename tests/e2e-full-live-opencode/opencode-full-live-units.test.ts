@@ -19,6 +19,7 @@ import {
   parseOpenCodeFullLiveSummary,
 } from "./metrics.ts";
 import { buildOpenCodeFullLiveGateCommands } from "./run-opencode-full-live-gates.ts";
+import { OpenCodeFullLiveWorker } from "./opencode-worker.ts";
 
 test("package exposes OpenCode full live scripts", async () => {
   const pkg = JSON.parse(await readFile("package.json", "utf8")) as { scripts: Record<string, string> };
@@ -128,4 +129,76 @@ test("OpenCode aggregate runner uses argv arrays", () => {
     { command: "node", args: ["--disable-warning=ExperimentalWarning", "tests/e2e-full-live-opencode/opencode-full-live.test.ts"] },
     { command: "node", args: ["--disable-warning=ExperimentalWarning", "tests/e2e-full-live-opencode/opencode-exceptions.test.ts"] },
   ]);
+});
+
+test("OpenCode worker starts root and background children with fake SDK runner", async () => {
+  const calls: string[] = [];
+  const worker = new OpenCodeFullLiveWorker({
+    startRootSession: async (input) => {
+      calls.push(`root:${input.role}`);
+      return { root_session_id: "opencode-root-1", status: "live" };
+    },
+    startBackgroundChild: async (input) => {
+      calls.push(`child:${input.role}:${input.root_session_id}`);
+      return {
+        child_run_id: `child-${input.role}`,
+        session_id: `session-${input.role}`,
+        status: "completed",
+        final_response: `{"status":"ok","role":"${input.role}"}`,
+      };
+    },
+    readRootStatus: async () => ({ status: "live" }),
+    readChildStatus: async () => ({ status: "completed" }),
+    resumeHint: async () => "resume opencode-root-1",
+  });
+
+  const implementation = await worker.runImplementation({
+    issue_number: 1,
+    issue_url: "https://github.com/paulpai0412/northstar-live-sandbox/issues/1",
+    repo: "paulpai0412/northstar-live-sandbox",
+    branch: "northstar-opencode-smoke-branch",
+    fixture_path: "northstar-smoke/opencode/issue-1.json",
+    fixture_content: "{}",
+  });
+  const verification = await worker.runVerification({
+    pr_number: 2,
+    pr_url: "https://github.com/paulpai0412/northstar-live-sandbox/pull/2",
+    expected_fixture_path: "northstar-smoke/opencode/issue-1.json",
+  });
+
+  assert.equal(implementation.root_session_id, "opencode-root-1");
+  assert.equal(implementation.child_run_id, "child-implement");
+  assert.equal(implementation.shell_fallbacks, 0);
+  assert.equal(verification.child_run_id, "child-verify");
+  assert.deepEqual(calls, ["root:implement", "child:implement:opencode-root-1", "root:verify", "child:verify:opencode-root-1"]);
+});
+
+test("OpenCode worker exposes SDK boundary checks without shell fallback", async () => {
+  const worker = new OpenCodeFullLiveWorker({
+    startRootSession: async () => ({ root_session_id: "root", status: "live" }),
+    startBackgroundChild: async () => ({ child_run_id: "child", session_id: "session", status: "running", final_response: "" }),
+    readRootStatus: async () => ({ status: "live" }),
+    readChildStatus: async () => ({ status: "running" }),
+    resumeHint: async () => "resume root",
+  });
+
+  const boundary = await worker.checkSdkBoundary();
+  assert.equal(boundary.root_status, "live");
+  assert.equal(boundary.child_status, "running");
+  assert.equal(boundary.resume_hint_available, true);
+  assert.equal(boundary.shell_fallbacks, 0);
+});
+
+test("OpenCode worker rejects missing SDK capabilities with actionable message", async () => {
+  const worker = new OpenCodeFullLiveWorker({
+    startRootSession: async () => {
+      throw new Error("OpenCode SDK missing sessions.start");
+    },
+    startBackgroundChild: async () => ({ child_run_id: "child", session_id: "session", status: "running", final_response: "" }),
+    readRootStatus: async () => ({ status: "unknown" }),
+    readChildStatus: async () => ({ status: "unknown" }),
+    resumeHint: async () => "",
+  });
+
+  await assert.rejects(() => worker.checkSdkBoundary(), /OpenCode SDK missing sessions\.start/);
 });
