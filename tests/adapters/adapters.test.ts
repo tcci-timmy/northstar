@@ -58,6 +58,15 @@ test("fake host start request includes configured role agent and skills", () => 
   const roles = resolveWorkflowRoles(workflow, config.workflowOverrides);
   const host = new FakeHostAdapter();
 
+  assert.deepEqual(host.capabilities(), ["root-session", "background-child", "heartbeat"]);
+  assert.deepEqual(host.startRootSession({
+    issue_id: "issue-1",
+    role_name: "issue_worker",
+    role: roles.issue_worker,
+  }), {
+    root_session_id: "fake-root-issue-1-issue_worker",
+  });
+  assert.deepEqual(host.recordHeartbeat("lease-1"), { status: "recorded" });
   const child = host.startBackgroundChild({
     issue_id: "issue-1",
     lease_id: "lease-1",
@@ -70,6 +79,9 @@ test("fake host start request includes configured role agent and skills", () => 
   assert.equal(child.agent, "codex-gpt-5.3");
   assert.deepEqual(child.load_skills, ["tdd", "playwright"]);
   assert.equal(child.status, "running");
+  assert.deepEqual(host.readRootStatus("root-1"), { status: "live" });
+  assert.deepEqual(host.readChildStatus(child.child_run_id), { status: "running" });
+  assert.equal(host.resumeHint("root-1"), "resume root-1");
 });
 
 test("opencode adapter is SDK-first and passes full configured role payload", () => {
@@ -253,6 +265,62 @@ test("github remote adapter syncs Project v2 by discovering issue node id and ad
   assert.match(calls[1].body ?? "", /addProjectV2ItemById/);
   assert.match(calls[1].body ?? "", /PVT_project_1/);
   assert.match(calls[1].body ?? "", /ISSUE_node_7/);
+});
+
+test("github remote adapter skips project sync when project id is absent", async () => {
+  const adapter = new GitHubRemoteProjectionAdapter({
+    repo: "owner/repo",
+    token: "token-1",
+    fetch: async () => {
+      throw new Error("project skip should not call GitHub");
+    },
+  });
+
+  assert.deepEqual(await adapter.syncProject({ issue_number: 7 }), {
+    type: "projection_skipped",
+    projection_target: "project",
+    status: "skipped",
+    reason: "NORTHSTAR_LIVE_GITHUB_PROJECT_ID is not configured",
+    payload: { issue_number: 7 },
+  });
+});
+
+test("github remote adapter converts project discovery HTTP failures into retryable projection events", async () => {
+  const adapter = new GitHubRemoteProjectionAdapter({
+    repo: "owner/repo",
+    token: "token-1",
+    fetch: async () => new Response("missing issue", { status: 404 }),
+    now: () => "2026-05-29T03:00:00.000Z",
+  });
+
+  assert.deepEqual(await adapter.syncProject({ issue_number: 7, project_id: "PVT_project_1" }), {
+    type: "projection_result",
+    projection_target: "project",
+    status: "failed",
+    attempt: 1,
+    last_error: "GitHub project issue discovery failed with 404: missing issue",
+    next_retry_at: "2026-05-29T03:01:00.000Z",
+    payload: { issue_number: 7, project_id: "PVT_project_1" },
+  });
+});
+
+test("github remote adapter converts missing project issue node id into retryable projection events", async () => {
+  const adapter = new GitHubRemoteProjectionAdapter({
+    repo: "owner/repo",
+    token: "token-1",
+    fetch: async () => new Response(JSON.stringify({}), { status: 200 }),
+    now: () => "2026-05-29T03:00:00.000Z",
+  });
+
+  assert.deepEqual(await adapter.syncProject({ issue_number: 7, project_id: "PVT_project_1" }), {
+    type: "projection_result",
+    projection_target: "project",
+    status: "failed",
+    attempt: 1,
+    last_error: "GitHub project issue discovery did not return node_id",
+    next_retry_at: "2026-05-29T03:01:00.000Z",
+    payload: { issue_number: 7, project_id: "PVT_project_1" },
+  });
 });
 
 test("github remote adapter converts remote failures into retryable projection events", async () => {

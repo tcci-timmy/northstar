@@ -13,12 +13,50 @@
     "test": "node --disable-warning=ExperimentalWarning tests/index.test.ts",
     "test:e2e": "node --disable-warning=ExperimentalWarning tests/e2e/index.test.ts",
     "test:e2e:daemon": "node --disable-warning=ExperimentalWarning tests/e2e-daemon/index.test.ts",
+    "test:e2e:exceptions": "node --disable-warning=ExperimentalWarning tests/e2e-exceptions/index.test.ts",
+    "test:e2e:full-live": "node --disable-warning=ExperimentalWarning tests/e2e-full-live/index.test.ts",
+    "test:e2e:full-live:exceptions:github": "node --disable-warning=ExperimentalWarning tests/e2e-full-live-exceptions/github-exceptions.test.ts",
+    "test:e2e:full-live:exceptions:codex": "node --disable-warning=ExperimentalWarning tests/e2e-full-live-exceptions/codex-exceptions.test.ts",
+    "test:e2e:full-live:exceptions:recovery": "node --disable-warning=ExperimentalWarning tests/e2e-full-live-exceptions/recovery-exceptions.test.ts",
+    "test:e2e:full-live:exceptions": "node --disable-warning=ExperimentalWarning tests/e2e-full-live-exceptions/run-full-live-exception-gates.ts",
     "test:e2e:live": "node --disable-warning=ExperimentalWarning tests/e2e-live/index.test.ts",
     "test:live": "node --disable-warning=ExperimentalWarning tests/live/index.test.ts",
+    "test:coverage:code": "c8 node --disable-warning=ExperimentalWarning tests/coverage/code-coverage-runner.test.ts",
+    "test:coverage:requirements": "node --disable-warning=ExperimentalWarning tests/coverage/requirement-coverage.test.ts",
+    "test:coverage": "node --disable-warning=ExperimentalWarning tests/coverage/run-coverage-gates.ts",
     "northstar": "node src/cli/entrypoint.ts"
+  },
+  "c8": {
+    "all": true,
+    "include": [
+      "src/runtime/**/*.ts",
+      "src/adapters/**/*.ts",
+      "src/cli/**/*.ts",
+      "src/config/**/*.ts",
+      "src/intake/**/*.ts",
+      "src/types/**/*.ts"
+    ],
+    "exclude": [
+      "tests/**",
+      "coverage/**"
+    ],
+    "reporter": [
+      "text",
+      "json-summary",
+      "lcov"
+    ],
+    "reports-dir": "coverage",
+    "check-coverage": true,
+    "lines": 85,
+    "branches": 85,
+    "functions": 85,
+    "statements": 85
   },
   "optionalDependencies": {
     "@openai/codex-sdk": "^0.135.0",
     "@opencode-ai/sdk": "^1.15.12"
+  },
+  "devDependencies": {
+    "c8": "^11.0.0"
   }
 }

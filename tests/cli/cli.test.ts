@@ -106,3 +106,14 @@ test("parseWatchOptions returns bounded daemon options", () => {
     logJson: true,
   });
 });
+
+test("parseWatchOptions returns defaults and rejects invalid numeric bounds", () => {
+  assert.deepEqual(parseWatchOptions([]), {
+    configPath: ".northstar.yaml",
+    maxCycles: undefined,
+    intervalMs: 1000,
+    logJson: false,
+  });
+  assert.throws(() => parseWatchOptions(["--max-cycles", "-1"]), /--max-cycles/);
+  assert.throws(() => parseWatchOptions(["--interval-ms", "1.5"]), /--interval-ms/);
+});

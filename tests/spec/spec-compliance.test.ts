@@ -132,6 +132,68 @@ test("live e2e coverage matrix maps live GitHub and SDK requirements", async () 
   }
 });
 
+test("full live workflow e2e coverage matrix maps quantified scenarios", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/full-live-workflow-e2e-coverage.md"), "utf8");
+  for (const required of [
+    "Single issue",
+    "Two issues sequential",
+    "Two issues parallel",
+    "Suite total",
+    "full_live_total_issues_created",
+    "tests/e2e-full-live/single-issue-full-live.test.ts",
+    "tests/e2e-full-live/sequential-issues-full-live.test.ts",
+    "tests/e2e-full-live/parallel-issues-full-live.test.ts",
+    "tests/e2e-full-live/suite-total-full-live.test.ts",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(required)));
+  }
+});
+
+test("exception e2e coverage matrix maps quantified exception requirements", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/exception-e2e-coverage.md"), "utf8");
+  for (const required of [
+    "EX-01",
+    "EX-02",
+    "EX-03",
+    "EX-04",
+    "EX-05",
+    "EX-06",
+    "EX-07",
+    "EX-08",
+    "EX-09",
+    "EX-10",
+    "EX-11",
+    "EX-12",
+    "EX-13",
+    "EX-14",
+    "exception_e2e_requirement_coverage_percent",
+    "tests/e2e-exceptions/exception-e2e.test.ts",
+    "tests/e2e-exceptions/harness.ts",
+    "tests/e2e-exceptions/metrics.ts",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(required)));
+  }
+});
+
+test("formal coverage tooling matrix maps code and requirement coverage gates", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/formal-coverage-tooling-coverage.md"), "utf8");
+  for (const required of [
+    "Code coverage gate",
+    "Requirement coverage gate",
+    "npm run test:coverage",
+    "npm run test:coverage:code",
+    "npm run test:coverage:requirements",
+    "coverage-summary.json",
+    "requirement_coverage_percent",
+    "tests/coverage/code-coverage-runner.test.ts",
+    "tests/coverage/requirement-coverage.test.ts",
+    "tests/coverage/requirement-coverage.ts",
+    "tests/coverage/run-coverage-gates.ts",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(required)));
+  }
+});
+
 test("daemon e2e coverage matrix maps daemon supervision requirements", async () => {
   const matrix = await readFile(join(repoRoot, "docs/superpowers/daemon-e2e-coverage.md"), "utf8");
   for (const required of [
@@ -145,6 +207,38 @@ test("daemon e2e coverage matrix maps daemon supervision requirements", async ()
     "src/cli/watch-command.ts",
     "src/runtime/watch-lock.ts",
     "src/runtime/watch-logger.ts",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(required)));
+  }
+});
+
+test("full live exception e2e coverage matrix maps FLX requirements and quantified metrics", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/full-live-exception-e2e-coverage.md"), "utf8");
+  for (const required of [
+    "FLX-01",
+    "FLX-02",
+    "FLX-03",
+    "FLX-04",
+    "FLX-05",
+    "FLX-06",
+    "FLX-07",
+    "FLX-08",
+    "FLX-09",
+    "FLX-10",
+    "FLX-11",
+    "FLX-12",
+    "FLX-13",
+    "FLX-14",
+    "FLX-15",
+    "FLX-16",
+    "FLX-17",
+    "FLX-18",
+    "EX-01",
+    "EX-14",
+    "full_live_exception_requirement_coverage_percent",
+    "tests/e2e-full-live-exceptions/github-exceptions.test.ts",
+    "tests/e2e-full-live-exceptions/codex-exceptions.test.ts",
+    "tests/e2e-full-live-exceptions/recovery-exceptions.test.ts",
   ]) {
     assert.match(matrix, new RegExp(escapeRegExp(required)));
   }
