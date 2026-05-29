@@ -5,7 +5,7 @@ import { emptyFullLiveMetrics, formatFullLiveSummary, hasFullLiveSecretLeak } fr
 import { GitHubSandboxClient } from "./github-sandbox.ts";
 import { CodexFullLiveWorker } from "./codex-worker.ts";
 import { createFullLiveRuntimeDriver } from "./runtime-driver.ts";
-import { assertFixtureGate, buildParallelMetrics, buildSequentialMetrics } from "./harness.ts";
+import { assertFixtureGate, buildParallelMetrics, buildSequentialMetrics, FullLiveHarness } from "./harness.ts";
 import { buildSuiteMetrics } from "./suite-metrics.ts";
 
 test("full live env skips when NORTHSTAR_FULL_LIVE is absent", () => {
@@ -68,6 +68,7 @@ test("github sandbox helper creates issue, branch commit, PR, merge, and close v
     if (String(url).endsWith("/pulls/22/files")) return jsonResponse([{ filename: "northstar-smoke/run/issue.json", contents_url: "contents" }]);
     if (String(url).endsWith("/contents/northstar-smoke%2Frun%2Fissue.json?ref=northstar-smoke-branch")) return jsonResponse({ content: Buffer.from("{\"ok\":true}", "utf8").toString("base64") });
     if (String(url).endsWith("/pulls/22/merge")) return jsonResponse({ merged: true, sha: "mergesha" });
+    if (String(url).endsWith("/issues/11/comments")) return jsonResponse({ html_url: "https://github.test/issues/11#issuecomment" });
     if (String(url).endsWith("/issues/11")) return jsonResponse({ state: "closed" });
     return jsonResponse({});
   };
@@ -85,6 +86,7 @@ test("github sandbox helper creates issue, branch commit, PR, merge, and close v
   const files = await client.listPullRequestFiles(pr.number);
   const content = await client.readFileContent({ path: "northstar-smoke/run/issue.json", ref: branch.branch });
   const merge = await client.mergePullRequest({ number: pr.number, commit_title: "northstar smoke merge" });
+  const comment = await client.addIssueComment(issue.number, "northstar smoke cleanup");
   const closed = await client.closeIssue(issue.number);
 
   assert.equal(issue.number, 11);
@@ -93,8 +95,47 @@ test("github sandbox helper creates issue, branch commit, PR, merge, and close v
   assert.equal(files[0].filename, "northstar-smoke/run/issue.json");
   assert.equal(content, "{\"ok\":true}");
   assert.equal(merge.sha, "mergesha");
+  assert.equal(comment.html_url, "https://github.test/issues/11#issuecomment");
   assert.equal(closed.state, "closed");
   assert.equal(calls.some((call) => /authorization/i.test(JSON.stringify(call.body))), false);
+});
+
+test("full live harness comments and closes smoke issue when a later step fails", async () => {
+  const cleanupCalls: Array<{ type: "comment" | "close"; number: number; body?: string }> = [];
+  const harness = new FullLiveHarness({ repo: "paulpai0412/northstar-live-sandbox", token: "gho_fake" });
+  (harness as unknown as { github: unknown }).github = {
+    createIssue: async () => ({ number: 44, html_url: "https://github.test/issues/44" }),
+    createFixtureBranch: async () => {
+      throw new Error("branch creation failed with token gho_should_be_redacted");
+    },
+    addIssueComment: async (number: number, body: string) => {
+      cleanupCalls.push({ type: "comment", number, body });
+      return { html_url: "https://github.test/issues/44#issuecomment" };
+    },
+    closeIssue: async (number: number) => {
+      cleanupCalls.push({ type: "close", number });
+      return { state: "closed" };
+    },
+  };
+  (harness as unknown as { codex: unknown }).codex = {
+    runImplementation: async () => ({
+      root_session_id: "root-impl",
+      child_run_id: "child-impl",
+      final_response: JSON.stringify({ status: "ok" }),
+    }),
+  };
+
+  await assert.rejects(
+    () => harness.runSingleIssueScenario(),
+    /branch creation failed/,
+  );
+
+  assert.equal(cleanupCalls.length, 2);
+  assert.equal(cleanupCalls[0].type, "comment");
+  assert.equal(cleanupCalls[0].number, 44);
+  assert.match(cleanupCalls[0].body ?? "", /Full live E2E failed after creating this smoke issue/);
+  assert.doesNotMatch(cleanupCalls[0].body ?? "", /gho_should_be_redacted/);
+  assert.deepEqual(cleanupCalls[1], { type: "close", number: 44 });
 });
 
 test("github sandbox helper initializes empty sandbox repository before fixture branch", async () => {

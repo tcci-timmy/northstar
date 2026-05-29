@@ -3,6 +3,7 @@ import { CodexFullLiveWorker } from "./codex-worker.ts";
 import { createFullLiveRuntimeDriver } from "./runtime-driver.ts";
 import { emptyFullLiveMetrics, hasFullLiveSecretLeak, type FullLiveMetrics } from "./metrics.ts";
 import type { FullLiveEnv } from "./env.ts";
+import { redactSecrets } from "../../src/runtime/redaction.ts";
 
 interface IssueRunResult {
   metrics: FullLiveMetrics;
@@ -89,6 +90,7 @@ export class FullLiveHarness {
     const branchName = `${runId}-${input.scenario}-${input.sequence}-issue-${issue.number}`;
 
     const driver = await createFullLiveRuntimeDriver();
+    let issueClosed = false;
     try {
       const runtimeIssue = driver.seedIssue({ issue_number: issue.number, title: `${runId} ${input.scenario}`, source_url: issue.html_url });
       driver.startImplementation(runtimeIssue.issue_id);
@@ -153,6 +155,7 @@ export class FullLiveHarness {
       metrics.full_live_runtime_issues_completed += completed.lifecycle_state === "completed" ? 1 : 0;
       metrics.full_live_confirmed_merge_facts = driver.confirmedMergeFacts();
       await this.github.closeIssue(issue.number);
+      issueClosed = true;
       metrics.full_live_github_issues_closed += 1;
       metrics.full_live_secret_leaks = hasFullLiveSecretLeak(`${this.traceSummary()} ${JSON.stringify(metrics)}`) ? 1 : 0;
       const completedAt = Date.now();
@@ -169,8 +172,35 @@ export class FullLiveHarness {
         completed: completed.lifecycle_state === "completed",
         merged: merge.merged,
       };
+    } catch (error) {
+      if (!issueClosed) {
+        await this.cleanupFailedIssue(issue.number, error);
+      }
+      throw error;
     } finally {
       await driver.cleanup();
+    }
+  }
+
+  private async cleanupFailedIssue(issueNumber: number, error: unknown): Promise<void> {
+    const reason = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 1000);
+    const body = [
+      "Full live E2E failed after creating this smoke issue.",
+      "",
+      `Reason: ${reason}`,
+      "",
+      "The harness is closing this northstar-smoke issue automatically so failed live attempts do not remain open.",
+    ].join("\n");
+
+    try {
+      await this.github.addIssueComment(issueNumber, body);
+    } catch (commentError) {
+      this.traces.push(`cleanup_comment_failed_issue_${issueNumber}=${redactSecrets(commentError instanceof Error ? commentError.message : String(commentError))}`);
+    }
+    try {
+      await this.github.closeIssue(issueNumber);
+    } catch (closeError) {
+      this.traces.push(`cleanup_close_failed_issue_${issueNumber}=${redactSecrets(closeError instanceof Error ? closeError.message : String(closeError))}`);
     }
   }
 }

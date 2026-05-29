@@ -17,6 +17,10 @@ export interface SandboxPullRequest {
   html_url: string;
 }
 
+export interface SandboxIssueComment {
+  html_url: string;
+}
+
 export class GitHubSandboxClient {
   private readonly repo: string;
   private readonly token: string;
@@ -104,6 +108,10 @@ export class GitHubSandboxClient {
 
   async closeIssue(number: number): Promise<{ state?: string }> {
     return await this.request(`/issues/${number}`, "PATCH", { state: "closed" });
+  }
+
+  async addIssueComment(number: number, body: string): Promise<SandboxIssueComment> {
+    return await this.request(`/issues/${number}/comments`, "POST", { body });
   }
 
   private async request<T = Record<string, unknown>>(path: string, method: string, body?: Record<string, unknown>): Promise<T> {
