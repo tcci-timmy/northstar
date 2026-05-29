@@ -132,6 +132,24 @@ test("live e2e coverage matrix maps live GitHub and SDK requirements", async () 
   }
 });
 
+test("daemon e2e coverage matrix maps daemon supervision requirements", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/daemon-e2e-coverage.md"), "utf8");
+  for (const required of [
+    "Daemon process supervision",
+    "SQLite reconstruction",
+    "SIGTERM handling",
+    "Writer lock collision",
+    "Compact safe logs",
+    "tests/e2e-daemon/daemon-e2e.test.ts",
+    "tests/e2e-daemon/harness.ts",
+    "src/cli/watch-command.ts",
+    "src/runtime/watch-lock.ts",
+    "src/runtime/watch-logger.ts",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(required)));
+  }
+});
+
 test("full coverage matrix maps AC-01 through AC-23", async () => {
   const matrix = await readFile(join(repoRoot, "docs/superpowers/full-ac-coverage.md"), "utf8");
   for (let ac = 1; ac <= 23; ac += 1) {
