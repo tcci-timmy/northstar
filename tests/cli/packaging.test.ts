@@ -13,15 +13,15 @@ test("package exposes northstar binary and supported node range", () => {
   assert.match(pkg.engines.node, />=22\.22\.2/);
 });
 
-test("entrypoint prints version and help through local executable dispatcher", () => {
+test("entrypoint prints version and help through local executable dispatcher", async () => {
   const output: string[] = [];
   const originalLog = console.log;
   console.log = (value?: unknown) => {
     output.push(String(value ?? ""));
   };
   try {
-    assert.equal(main(["--version"]), 0);
-    assert.equal(main(["--help"]), 0);
+    assert.equal(await main(["--version"]), 0);
+    assert.equal(await main(["--help"]), 0);
   } finally {
     console.log = originalLog;
   }

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { buildCliCommand, formatNorthstarHelp, formatNorthstarVersion, formatNorthstarWatchHelp } from "./northstar.ts";
+import { runWatchCommand } from "./watch-command.ts";
 
-export function main(argv: string[] = process.argv.slice(2)): number {
+export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   if (argv.length === 0 || argv[0] === "--help" || argv[0] === "-h" || argv[0] === "help") {
     console.log(formatNorthstarHelp());
     return 0;
@@ -17,6 +18,10 @@ export function main(argv: string[] = process.argv.slice(2)): number {
     return 0;
   }
 
+  if (argv[0] === "watch") {
+    return await runWatchCommand(argv.slice(1));
+  }
+
   const command = buildCliCommand(argv);
   console.log(JSON.stringify(command.engineCommand));
   return 0;
@@ -24,7 +29,7 @@ export function main(argv: string[] = process.argv.slice(2)): number {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   try {
-    process.exitCode = main();
+    process.exitCode = await main();
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

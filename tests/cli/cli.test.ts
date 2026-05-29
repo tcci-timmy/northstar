@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { main } from "../../src/cli/entrypoint.ts";
+import { parseWatchOptions } from "../../src/cli/watch-command.ts";
 import { buildCliCommand, CLI_COMMANDS, formatNorthstarHelp, formatNorthstarWatchHelp, runNorthstarCli } from "../../src/cli/northstar.ts";
 
 const testDir = dirname(fileURLToPath(import.meta.url));
@@ -60,14 +61,14 @@ test("northstar help lists command surface", () => {
   assert.match(formatNorthstarHelp(), /northstar retry-sync/);
 });
 
-test("executable entrypoint prints help without loading project config", () => {
+test("executable entrypoint prints help without loading project config", async () => {
   const output: string[] = [];
   const originalLog = console.log;
   console.log = (value?: unknown) => {
     output.push(String(value ?? ""));
   };
   try {
-    assert.equal(main(["--help"]), 0);
+    assert.equal(await main(["--help"]), 0);
   } finally {
     console.log = originalLog;
   }
@@ -95,4 +96,13 @@ test("watch command parses bounded daemon options", () => {
 
   assert.equal(parsed.command, "watch");
   assert.deepEqual(parsed.args, ["--max-cycles", "5", "--interval-ms", "50", "--log-json"]);
+});
+
+test("parseWatchOptions returns bounded daemon options", () => {
+  assert.deepEqual(parseWatchOptions(["--config", "tmp/.northstar.yaml", "--max-cycles", "5", "--interval-ms", "50", "--log-json"]), {
+    configPath: "tmp/.northstar.yaml",
+    maxCycles: 5,
+    intervalMs: 50,
+    logJson: true,
+  });
 });
