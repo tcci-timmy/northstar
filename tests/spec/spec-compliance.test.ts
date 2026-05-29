@@ -212,6 +212,38 @@ test("daemon e2e coverage matrix maps daemon supervision requirements", async ()
   }
 });
 
+test("full live exception e2e coverage matrix maps FLX requirements and quantified metrics", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/full-live-exception-e2e-coverage.md"), "utf8");
+  for (const required of [
+    "FLX-01",
+    "FLX-02",
+    "FLX-03",
+    "FLX-04",
+    "FLX-05",
+    "FLX-06",
+    "FLX-07",
+    "FLX-08",
+    "FLX-09",
+    "FLX-10",
+    "FLX-11",
+    "FLX-12",
+    "FLX-13",
+    "FLX-14",
+    "FLX-15",
+    "FLX-16",
+    "FLX-17",
+    "FLX-18",
+    "EX-01",
+    "EX-14",
+    "full_live_exception_requirement_coverage_percent",
+    "tests/e2e-full-live-exceptions/github-exceptions.test.ts",
+    "tests/e2e-full-live-exceptions/codex-exceptions.test.ts",
+    "tests/e2e-full-live-exceptions/recovery-exceptions.test.ts",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(required)));
+  }
+});
+
 test("full coverage matrix maps AC-01 through AC-23", async () => {
   const matrix = await readFile(join(repoRoot, "docs/superpowers/full-ac-coverage.md"), "utf8");
   for (let ac = 1; ac <= 23; ac += 1) {
