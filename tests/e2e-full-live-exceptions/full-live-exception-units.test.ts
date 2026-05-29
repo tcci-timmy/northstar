@@ -13,6 +13,10 @@ import {
   mergeFullLiveExceptionMetrics,
 } from "./metrics.ts";
 import { buildFullLiveExceptionGateCommands } from "./run-full-live-exception-gates.ts";
+import { createFaultingGitHubFetch } from "./github-faults.ts";
+import { createCodexFaultRunner } from "./codex-faults.ts";
+import { cleanupFailedBranch, closeSmokeIssueWithComment } from "./cleanup.ts";
+import { createFullLiveExceptionHarness } from "./harness.ts";
 
 test("full live exception env skips when flag is absent", () => {
   assert.equal(fullLiveExceptionsEnabled({}), false);
@@ -100,4 +104,66 @@ test("full live exception aggregate runner uses argv arrays for layer commands",
     { command: "npm", args: ["run", "test:e2e:full-live:exceptions:recovery"] },
   ]);
   assert.equal(JSON.stringify(commands).includes("&&"), false);
+});
+
+test("github fault fetch can fail selected operations with redacted errors", async () => {
+  const fetchImpl = createFaultingGitHubFetch({
+    fail: { method: "POST", pathIncludes: "/pulls", status: 500, message: "server saw gho_secret" },
+  });
+
+  const response = await fetchImpl("https://api.github.com/repos/paulpai0412/northstar-live-sandbox/pulls", { method: "POST" });
+
+  assert.equal(response.ok, false);
+  assert.equal(response.status, 500);
+  assert.doesNotMatch(await response.text(), /gho_secret/);
+});
+
+test("codex fault runner returns timeout, malformed artifact, and empty response faults", async () => {
+  const timeout = createCodexFaultRunner("timeout");
+  const malformed = createCodexFaultRunner("malformed_artifact");
+  const empty = createCodexFaultRunner("empty_response");
+
+  await assert.rejects(() => timeout.run({ role: "implement", prompt: "x", timeout_ms: 1 }), /timed out/);
+  assert.match((await malformed.run({ role: "implement", prompt: "x", timeout_ms: 1 })).final_response, /not-json/);
+  assert.equal((await empty.run({ role: "verify", prompt: "x", timeout_ms: 1 })).final_response, "");
+});
+
+test("cleanup helpers redact errors and report retryable cleanup failures", async () => {
+  const calls: string[] = [];
+  const client = {
+    addIssueComment: async (_number: number, body: string) => {
+      calls.push(body);
+      return { html_url: "https://github.test/comment" };
+    },
+    closeIssue: async (_number: number) => ({ state: "closed" }),
+    deleteBranch: async (_branch: string) => {
+      throw new Error("delete failed for token gho_secret");
+    },
+  };
+
+  const closeResult = await closeSmokeIssueWithComment(client, 42, "failure with token gho_secret");
+  const branchResult = await cleanupFailedBranch(client, "northstar-exception-smoke-branch");
+
+  assert.equal(closeResult.closed, true);
+  assert.equal(branchResult.status, "retryable_failed");
+  assert.doesNotMatch(JSON.stringify(calls), /gho_secret/);
+  assert.doesNotMatch(branchResult.last_error ?? "", /gho_secret/);
+});
+
+test("full live exception harness records covered requirements and compact metrics", async () => {
+  const harness = await createFullLiveExceptionHarness();
+  try {
+    const metrics = await harness.recordSyntheticScenario({
+      requirement: "FLX-01",
+      layer: "github",
+      retryable_failures: 1,
+    });
+
+    assert.ok(metrics.covered_requirements.includes("FLX-01"));
+    assert.equal(metrics.full_live_exception_live_github_cases, 1);
+    assert.equal(metrics.full_live_exception_retryable_failures, 1);
+    assert.equal(metrics.full_live_exception_secret_leaks, 0);
+  } finally {
+    await harness.dispose();
+  }
 });
