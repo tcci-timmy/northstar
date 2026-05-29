@@ -52,6 +52,20 @@ export function formatNorthstarHelp(): string {
   ].join("\n");
 }
 
+export function formatNorthstarWatchHelp(): string {
+  return [
+    "Northstar watch",
+    "",
+    "Usage:",
+    "  northstar watch [--config .northstar.yaml] [--max-cycles NUMBER] [--interval-ms NUMBER] [--log-json]",
+    "",
+    "Options:",
+    "  --max-cycles NUMBER  Stop after this many watch cycles.",
+    "  --interval-ms NUMBER Sleep interval between cycles.",
+    "  --log-json             Emit compact JSON cycle logs.",
+  ].join("\n");
+}
+
 export function formatNorthstarVersion(): string {
   const pkg = JSON.parse(readFileSync(join(import.meta.dirname, "../../package.json"), "utf8"));
   return String(pkg.version);

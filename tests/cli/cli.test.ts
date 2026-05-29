@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { main } from "../../src/cli/entrypoint.ts";
-import { buildCliCommand, CLI_COMMANDS, formatNorthstarHelp, runNorthstarCli } from "../../src/cli/northstar.ts";
+import { buildCliCommand, CLI_COMMANDS, formatNorthstarHelp, formatNorthstarWatchHelp, runNorthstarCli } from "../../src/cli/northstar.ts";
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(testDir, "../..");
@@ -80,4 +80,19 @@ test("watch command is part of the CLI surface", () => {
   const parsed = runNorthstarCli(["watch"]);
   assert.equal(parsed.command, "watch");
   assert.match(formatNorthstarHelp(), /northstar watch/);
+});
+
+test("watch help documents daemon e2e safe bounded flags", () => {
+  const help = formatNorthstarWatchHelp();
+
+  assert.match(help, /--max-cycles/);
+  assert.match(help, /--interval-ms/);
+  assert.match(help, /--log-json/);
+});
+
+test("watch command parses bounded daemon options", () => {
+  const parsed = runNorthstarCli(["watch", "--max-cycles", "5", "--interval-ms", "50", "--log-json"]);
+
+  assert.equal(parsed.command, "watch");
+  assert.deepEqual(parsed.args, ["--max-cycles", "5", "--interval-ms", "50", "--log-json"]);
 });
