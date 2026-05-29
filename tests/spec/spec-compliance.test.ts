@@ -244,6 +244,22 @@ test("full live exception e2e coverage matrix maps FLX requirements and quantifi
   }
 });
 
+test("opencode full live e2e coverage matrix maps happy path and OCX requirements", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/opencode-full-live-e2e-coverage.md"), "utf8");
+  for (const id of ["OCX-01", "OCX-02", "OCX-03", "OCX-04", "OCX-05", "OCX-06", "OCX-07", "OCX-08", "OCX-09", "OCX-10", "OCX-11", "OCX-12", "OCX-13", "OCX-14"]) {
+    assert.match(matrix, new RegExp(`\\| \`${id}\` \\|`), `${id} should be mapped`);
+  }
+  for (const file of [
+    "tests/e2e-full-live-opencode/opencode-full-live.test.ts",
+    "tests/e2e-full-live-opencode/opencode-exceptions.test.ts",
+    "tests/e2e-full-live-opencode/harness.ts",
+    "tests/e2e-full-live-opencode/opencode-worker.ts",
+    "tests/e2e-full-live-opencode/metrics.ts",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(file)), `${file} should be referenced`);
+  }
+});
+
 test("full coverage matrix maps AC-01 through AC-23", async () => {
   const matrix = await readFile(join(repoRoot, "docs/superpowers/full-ac-coverage.md"), "utf8");
   for (let ac = 1; ac <= 23; ac += 1) {
