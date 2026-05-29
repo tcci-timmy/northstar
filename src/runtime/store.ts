@@ -1,6 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
+import type { IssuePacket } from "../intake/types.ts";
+import { issuePacketId } from "../intake/types.ts";
 import type { HistoryEntry, IssueSnapshot } from "../types/control-plane.ts";
-import { isLifecycleState } from "./state-machine.ts";
+import { isLifecycleState, newIssueSnapshot } from "./state-machine.ts";
 
 export class SqliteControlPlaneStore {
   private readonly db: DatabaseSync;
@@ -26,27 +28,7 @@ export class SqliteControlPlaneStore {
   }
 
   createIssue(snapshot: IssueSnapshot): IssueSnapshot & { id: string } {
-    validateSnapshot(snapshot);
-    const now = new Date().toISOString();
-    this.db.prepare(`
-      INSERT INTO issues (
-        id,
-        lifecycle_state,
-        current_session_id,
-        worktree_path,
-        runtime_context_json,
-        snapshot_json,
-        updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      snapshot.issue_id,
-      snapshot.lifecycle_state,
-      snapshot.current_session_id ?? null,
-      snapshot.worktree_path ?? null,
-      JSON.stringify(snapshot.runtime_context_json),
-      JSON.stringify(snapshot),
-      now,
-    );
+    this.insertSnapshot(snapshot);
     return { ...snapshot, id: snapshot.issue_id };
   }
 
@@ -169,6 +151,46 @@ export class SqliteControlPlaneStore {
     }
   }
 
+  upsertIssuePacket(packet: IssuePacket): void {
+    const issueId = issuePacketId(packet);
+    const existingRow = this.db.prepare("SELECT snapshot_json FROM issues WHERE id = ?").get(issueId);
+    const snapshot = existingRow
+      ? JSON.parse(String((existingRow as { snapshot_json: string }).snapshot_json)) as IssueSnapshot
+      : newIssueSnapshot(issueId, { lifecycle_state: packet.ready_for_agent ? "ready" : "quarantined" });
+
+    snapshot.runtime_context_json = {
+      ...snapshot.runtime_context_json,
+      issue_packet: packet,
+    };
+
+    this.db.exec("BEGIN");
+    try {
+      const sequence = this.nextSequence(issueId);
+      this.insertHistory(issueId, sequence, {
+        event_type: "intake_packet",
+        payload: packet,
+      });
+      if (existingRow) {
+        this.updateSnapshot(issueId, snapshot);
+      } else {
+        this.insertSnapshot(snapshot);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  listAllIssuesForTests(): IssueSnapshot[] {
+    return this.db.prepare("SELECT snapshot_json FROM issues ORDER BY id").all()
+      .map((row) => JSON.parse(String((row as { snapshot_json: string }).snapshot_json)) as IssueSnapshot);
+  }
+
+  listHistoryForTests(issueId: string): HistoryEntry[] {
+    return this.listHistory(issueId);
+  }
+
   private initialize(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS issues (
@@ -209,6 +231,29 @@ export class SqliteControlPlaneStore {
       history.created_at ?? new Date().toISOString(),
     );
     return Number(result.lastInsertRowid);
+  }
+
+  private insertSnapshot(snapshot: IssueSnapshot): void {
+    validateSnapshot(snapshot);
+    this.db.prepare(`
+      INSERT INTO issues (
+        id,
+        lifecycle_state,
+        current_session_id,
+        worktree_path,
+        runtime_context_json,
+        snapshot_json,
+        updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      snapshot.issue_id,
+      snapshot.lifecycle_state,
+      snapshot.current_session_id ?? null,
+      snapshot.worktree_path ?? null,
+      JSON.stringify(snapshot.runtime_context_json),
+      JSON.stringify(snapshot),
+      new Date().toISOString(),
+    );
   }
 
   private updateSnapshot(issueId: string, snapshot: IssueSnapshot): void {

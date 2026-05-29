@@ -9,5 +9,6 @@ import "./runtime/security.test.ts";
 import "./runtime/store.test.ts";
 import "./runtime/engine-cycle.test.ts";
 import "./runtime/repair-inspect.test.ts";
+import "./intake/intake.test.ts";
 import "./adapters/adapters.test.ts";
 import "./spec/spec-compliance.test.ts";
