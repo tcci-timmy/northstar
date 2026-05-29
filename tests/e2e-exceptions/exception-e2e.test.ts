@@ -53,3 +53,25 @@ test("exception E2E harness seeds deterministic offline SQLite issues", async ()
     await harness.dispose();
   }
 });
+
+test("exception E2E covers quarantine and resume requirements", async () => {
+  const harness = await createExceptionE2EHarness();
+  try {
+    await harness.runQuarantineAndResumeScenarios();
+    const summary = harness.summary();
+
+    assert.ok(summary.covered_requirements.includes("EX-01"));
+    assert.ok(summary.covered_requirements.includes("EX-02"));
+    assert.ok(summary.covered_requirements.includes("EX-03"));
+    assert.ok(summary.covered_requirements.includes("EX-04"));
+    assert.ok(summary.covered_requirements.includes("EX-05"));
+    assert.ok(summary.covered_requirements.includes("EX-06"));
+    assert.equal(summary.exception_e2e_quarantined_cases, 3);
+    assert.equal(summary.exception_e2e_resume_rejections, 2);
+    assert.ok(summary.exception_e2e_recovery_cases >= 2);
+    assert.ok(summary.exception_e2e_repair_admin_actions >= 2);
+    assert.equal(summary.exception_e2e_secret_leaks, 0);
+  } finally {
+    await harness.dispose();
+  }
+});
