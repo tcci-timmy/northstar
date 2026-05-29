@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { fullLiveEnabled, requireFullLiveEnv } from "./env.ts";
+import { fullLiveEnabled, fullLiveScenarioSelected, requireFullLiveEnv } from "./env.ts";
 import { emptyFullLiveMetrics, formatFullLiveSummary, hasFullLiveSecretLeak } from "./metrics.ts";
 import { GitHubSandboxClient } from "./github-sandbox.ts";
 import { CodexFullLiveWorker } from "./codex-worker.ts";
 import { createFullLiveRuntimeDriver } from "./runtime-driver.ts";
-import { assertFixtureGate } from "./harness.ts";
+import { assertFixtureGate, buildParallelMetrics, buildSequentialMetrics } from "./harness.ts";
+import { buildSuiteMetrics } from "./suite-metrics.ts";
 
 test("full live env skips when NORTHSTAR_FULL_LIVE is absent", () => {
   assert.equal(fullLiveEnabled({}), false);
@@ -27,6 +28,13 @@ test("full live env requires sandbox repository", () => {
     }),
     /NORTHSTAR_LIVE_GITHUB_REPO must be paulpai0412\/northstar-live-sandbox/,
   );
+});
+
+test("full live scenario filter can isolate one live scenario", () => {
+  assert.equal(fullLiveScenarioSelected("single", {}), true);
+  assert.equal(fullLiveScenarioSelected("single", { NORTHSTAR_FULL_LIVE_SCENARIO: "" }), true);
+  assert.equal(fullLiveScenarioSelected("single", { NORTHSTAR_FULL_LIVE_SCENARIO: "single" }), true);
+  assert.equal(fullLiveScenarioSelected("sequential", { NORTHSTAR_FULL_LIVE_SCENARIO: "single" }), false);
 });
 
 test("full live metrics summary includes suite totals and detects secret-shaped values", () => {
@@ -177,4 +185,95 @@ test("fixture gate rejects missing expected fixture path and content mismatch", 
     expected_content: "{\"issue\":11}",
     actual_content: "{\"issue\":12}",
   }), /fixture content mismatch/);
+});
+
+test("sequential metrics require two completed issues with one active worker at a time", () => {
+  const metrics = buildSequentialMetrics([
+    {
+      started_at: 100,
+      completed_at: 200,
+      completed: true,
+      merged: true,
+      fixture_path: "northstar-smoke/run/one.json",
+    },
+    {
+      started_at: 250,
+      completed_at: 400,
+      completed: true,
+      merged: true,
+      fixture_path: "northstar-smoke/run/two.json",
+    },
+  ], 42);
+
+  assert.equal(metrics.full_live_sequential_issues_created, 2);
+  assert.equal(metrics.full_live_sequential_completed, 2);
+  assert.equal(metrics.full_live_sequential_prs_created, 2);
+  assert.equal(metrics.full_live_sequential_prs_merged, 2);
+  assert.equal(metrics.full_live_sequential_ordering_violations, 0);
+  assert.equal(metrics.full_live_sequential_max_active_issue_workers, 1);
+  assert.equal(metrics.full_live_sequential_fixture_files_created, 2);
+  assert.equal(metrics.full_live_sequential_cross_issue_contamination, 0);
+  assert.equal(metrics.full_live_sequential_duration_seconds, 42);
+});
+
+test("parallel metrics require overlapping completed issues and no merge conflicts", () => {
+  const metrics = buildParallelMetrics([
+    {
+      started_at: 100,
+      completed_at: 500,
+      completed: true,
+      merged: true,
+      fixture_path: "northstar-smoke/run/one.json",
+    },
+    {
+      started_at: 200,
+      completed_at: 400,
+      completed: true,
+      merged: true,
+      fixture_path: "northstar-smoke/run/two.json",
+    },
+  ], 51);
+
+  assert.equal(metrics.full_live_parallel_issues_created, 2);
+  assert.equal(metrics.full_live_parallel_completed, 2);
+  assert.equal(metrics.full_live_parallel_prs_created, 2);
+  assert.equal(metrics.full_live_parallel_prs_merged, 2);
+  assert.equal(metrics.full_live_parallel_overlap_seconds, 1);
+  assert.equal(metrics.full_live_parallel_max_active_issue_workers, 2);
+  assert.equal(metrics.full_live_parallel_fixture_files_created, 2);
+  assert.equal(metrics.full_live_parallel_cross_issue_contamination, 0);
+  assert.equal(metrics.full_live_parallel_merge_conflicts, 0);
+  assert.equal(metrics.full_live_parallel_duration_seconds, 51);
+});
+
+test("suite metrics aggregate single, sequential, and parallel live results", () => {
+  const single = emptyFullLiveMetrics();
+  single.full_live_issues_created = 1;
+  single.full_live_runtime_issues_completed = 1;
+  single.full_live_prs_merged = 1;
+  single.full_live_fixture_files_created = 1;
+  single.full_live_secret_leaks = 0;
+
+  const sequential = emptyFullLiveMetrics();
+  sequential.full_live_sequential_issues_created = 2;
+  sequential.full_live_sequential_completed = 2;
+  sequential.full_live_sequential_prs_merged = 2;
+  sequential.full_live_sequential_fixture_files_created = 2;
+
+  const parallel = emptyFullLiveMetrics();
+  parallel.full_live_parallel_issues_created = 2;
+  parallel.full_live_parallel_completed = 2;
+  parallel.full_live_parallel_prs_merged = 2;
+  parallel.full_live_parallel_fixture_files_created = 2;
+  parallel.full_live_parallel_merge_conflicts = 0;
+
+  const metrics = buildSuiteMetrics({ single, sequential, parallel }, 90);
+
+  assert.equal(metrics.full_live_total_issues_created, 5);
+  assert.equal(metrics.full_live_total_completed, 5);
+  assert.equal(metrics.full_live_total_prs_merged, 5);
+  assert.equal(metrics.full_live_total_fixture_files_created, 5);
+  assert.equal(metrics.full_live_total_failed_releases, 0);
+  assert.equal(metrics.full_live_total_secret_leaks, 0);
+  assert.equal(metrics.full_live_total_duration_seconds, 90);
 });

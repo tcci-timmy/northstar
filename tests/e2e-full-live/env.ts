@@ -9,6 +9,14 @@ export function fullLiveEnabled(env: Record<string, string | undefined> = proces
   return env.NORTHSTAR_FULL_LIVE === "1";
 }
 
+export function fullLiveScenarioSelected(
+  scenario: "single" | "sequential" | "parallel",
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  const selected = env.NORTHSTAR_FULL_LIVE_SCENARIO;
+  return selected === undefined || selected === "" || selected === scenario;
+}
+
 export function requireFullLiveEnv(env: Record<string, string | undefined> = process.env): FullLiveEnv {
   const missing = ["GITHUB_TOKEN", "NORTHSTAR_LIVE_GITHUB_REPO"].filter((key) => !env[key]);
   if (missing.length > 0) {

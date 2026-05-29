@@ -132,6 +132,23 @@ test("live e2e coverage matrix maps live GitHub and SDK requirements", async () 
   }
 });
 
+test("full live workflow e2e coverage matrix maps quantified scenarios", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/full-live-workflow-e2e-coverage.md"), "utf8");
+  for (const required of [
+    "Single issue",
+    "Two issues sequential",
+    "Two issues parallel",
+    "Suite total",
+    "full_live_total_issues_created",
+    "tests/e2e-full-live/single-issue-full-live.test.ts",
+    "tests/e2e-full-live/sequential-issues-full-live.test.ts",
+    "tests/e2e-full-live/parallel-issues-full-live.test.ts",
+    "tests/e2e-full-live/suite-total-full-live.test.ts",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(required)));
+  }
+});
+
 test("daemon e2e coverage matrix maps daemon supervision requirements", async () => {
   const matrix = await readFile(join(repoRoot, "docs/superpowers/daemon-e2e-coverage.md"), "utf8");
   for (const required of [
