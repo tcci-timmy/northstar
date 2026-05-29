@@ -149,6 +149,32 @@ test("full live workflow e2e coverage matrix maps quantified scenarios", async (
   }
 });
 
+test("exception e2e coverage matrix maps quantified exception requirements", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/exception-e2e-coverage.md"), "utf8");
+  for (const required of [
+    "EX-01",
+    "EX-02",
+    "EX-03",
+    "EX-04",
+    "EX-05",
+    "EX-06",
+    "EX-07",
+    "EX-08",
+    "EX-09",
+    "EX-10",
+    "EX-11",
+    "EX-12",
+    "EX-13",
+    "EX-14",
+    "exception_e2e_requirement_coverage_percent",
+    "tests/e2e-exceptions/exception-e2e.test.ts",
+    "tests/e2e-exceptions/harness.ts",
+    "tests/e2e-exceptions/metrics.ts",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(required)));
+  }
+});
+
 test("daemon e2e coverage matrix maps daemon supervision requirements", async () => {
   const matrix = await readFile(join(repoRoot, "docs/superpowers/daemon-e2e-coverage.md"), "utf8");
   for (const required of [
