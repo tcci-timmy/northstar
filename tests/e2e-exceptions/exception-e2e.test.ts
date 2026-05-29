@@ -75,3 +75,23 @@ test("exception E2E covers quarantine and resume requirements", async () => {
     await harness.dispose();
   }
 });
+
+test("exception E2E covers child failure, artifact rejection, gate failure, projection, effect, and release recovery", async () => {
+  const harness = await createExceptionE2EHarness();
+  try {
+    await harness.runExecutionExceptionScenarios();
+    const summary = harness.summary();
+
+    for (const id of ["EX-07", "EX-08", "EX-09", "EX-10", "EX-11", "EX-12", "EX-13", "EX-14"]) {
+      assert.ok(summary.covered_requirements.includes(id as never), `${id} should be covered`);
+    }
+    assert.ok(summary.exception_e2e_failed_cases >= 2);
+    assert.ok(summary.exception_e2e_retryable_failures >= 3);
+    assert.ok(summary.exception_e2e_terminal_failures >= 2);
+    assert.ok(summary.exception_e2e_artifact_rejections >= 1);
+    assert.equal(summary.exception_e2e_duplicate_child_runs, 0);
+    assert.equal(summary.exception_e2e_secret_leaks, 0);
+  } finally {
+    await harness.dispose();
+  }
+});

@@ -37,6 +37,7 @@ export class ExceptionE2EHarness {
   readonly dbPath: string;
   readonly store: SqliteControlPlaneStore;
   readonly metrics: ExceptionE2EMetrics;
+  private issueSequence = 2100;
 
   private constructor(dir: string, store: SqliteControlPlaneStore) {
     this.dir = dir;
@@ -211,6 +212,142 @@ export class ExceptionE2EHarness {
     this.metrics.exception_e2e_scenarios_passed += 6;
   }
 
+  async runExecutionExceptionScenarios(): Promise<void> {
+    this.metrics.exception_e2e_scenarios_total += 8;
+
+    const retryable = this.activeIssue("Exception retryable child");
+    const retryableResult = this.apply(retryable.issue.issue_id, retryable.workflow, [{
+      type: "child_artifact",
+      child_run_id: `child-${retryable.issue.issue_id}`,
+      status: "failed_retryable",
+      artifact_history_id: this.history(retryable.issue.issue_id).length + 1,
+      at: now,
+    }]);
+    if (retryableResult.lifecycle_state !== "running") {
+      throw new Error("EX-07 retryable child failure should remain running");
+    }
+    this.metrics.exception_e2e_retryable_failures += 1;
+    this.cover("EX-07");
+
+    const terminal = this.activeIssue("Exception terminal child");
+    const terminalResult = this.apply(terminal.issue.issue_id, terminal.workflow, [{
+      type: "child_artifact",
+      child_run_id: `child-${terminal.issue.issue_id}`,
+      status: "failed_terminal",
+      artifact_history_id: this.history(terminal.issue.issue_id).length + 1,
+      at: now,
+    }]);
+    if (terminalResult.lifecycle_state !== "failed") {
+      throw new Error("EX-08 terminal child failure should fail issue");
+    }
+    this.metrics.exception_e2e_failed_cases += 1;
+    this.metrics.exception_e2e_terminal_failures += 1;
+    this.cover("EX-08");
+
+    const invalid = this.activeIssue("Exception invalid artifact");
+    const invalidBefore = invalid.issue.lifecycle_state;
+    const rejected = this.apply(invalid.issue.issue_id, invalid.workflow, [{
+      type: "child_artifact",
+      child_run_id: `child-${invalid.issue.issue_id}`,
+      status: "succeeded",
+      artifact_history_id: this.history(invalid.issue.issue_id).length + 1,
+      at: now,
+      artifact_kind: "worker_result",
+      schema_version: "1.0",
+      role: "issue_worker",
+      summary: "missing changed_files",
+      retryable: false,
+      payload: {
+        branch: "northstar/e2e-invalid",
+        base_branch: "main",
+        commit_sha: "invalid123",
+        self_check_summary: "invalid artifact missing changed_files",
+      },
+    }]);
+    if (rejected.lifecycle_state !== invalidBefore || !this.history(invalid.issue.issue_id).some((row) => row.event_type === "artifact_rejected")) {
+      throw new Error("EX-09 invalid artifact should reject without advancing lifecycle");
+    }
+    this.metrics.exception_e2e_artifact_rejections += 1;
+    this.cover("EX-09");
+
+    const verifyRetry = this.activeIssue("Exception verification retry", "verification");
+    const verifyRetryResult = this.apply(verifyRetry.issue.issue_id, verifyRetry.workflow, [{
+      type: "gate_result",
+      status: "fail_retryable",
+      at: now,
+    }]);
+    if (verifyRetryResult.lifecycle_state !== "running" || verifyRetryResult.runtime_context_json.stage_cursor !== "implementation") {
+      throw new Error("EX-10 verification retry should return to implementation");
+    }
+    this.metrics.exception_e2e_retryable_failures += 1;
+    this.cover("EX-10");
+
+    const verifyTerminal = this.activeIssue("Exception verification terminal", "verification");
+    const verifyTerminalResult = this.apply(verifyTerminal.issue.issue_id, verifyTerminal.workflow, [{
+      type: "gate_result",
+      status: "fail_terminal",
+      at: now,
+    }]);
+    if (verifyTerminalResult.lifecycle_state !== "failed") {
+      throw new Error("EX-11 verification terminal fail should fail issue");
+    }
+    this.metrics.exception_e2e_failed_cases += 1;
+    this.metrics.exception_e2e_terminal_failures += 1;
+    this.cover("EX-11");
+
+    const projection = this.activeIssue("Exception projection failure", "verification");
+    const projectionBefore = projection.issue.lifecycle_state;
+    const projectionResult = this.apply(projection.issue.issue_id, projection.workflow, [{
+      type: "projection_result",
+      projection_target: "label",
+      status: "failed",
+      attempt: 1,
+      last_error: "rate limited",
+      next_retry_at: "2026-05-29T03:05:00.000Z",
+      payload: { labels: ["northstar:e2e:exception"] },
+    }]);
+    if (projectionResult.lifecycle_state !== projectionBefore || !this.history(projection.issue.issue_id).some((row) => row.event_type === "projection_failed")) {
+      throw new Error("EX-12 projection failure should be retryable and non-mutating");
+    }
+    this.metrics.exception_e2e_retryable_failures += 1;
+    this.cover("EX-12");
+
+    const effect = this.activeIssue("Exception effect failure");
+    const effectResult = this.apply(effect.issue.issue_id, effect.workflow, [{
+      type: "effect_result",
+      effect_type: "projection_retry",
+      status: "failed",
+      last_error: "effect worker failed",
+      next_retry_at: "2026-05-29T03:05:00.000Z",
+    }]);
+    if (effectResult.lifecycle_state !== "running" || !this.history(effect.issue.issue_id).some((row) => row.event_type === "effect_failed_retryable")) {
+      throw new Error("EX-13 effect failure should record retryable history without failing lifecycle");
+    }
+    this.metrics.exception_e2e_retryable_failures += 1;
+    this.cover("EX-13");
+
+    const release = this.seedIssue({
+      issueId: "local:2199",
+      lifecycleState: "failed",
+    });
+    this.store.appendHistoryBatchAndUpdateSnapshot(release.issue_id, [], {
+      ...release,
+      runtime_context_json: {
+        ...release.runtime_context_json,
+        release: { pr_merged: true },
+        projection_sync: [{ projection_target: "local_main_sync", status: "failed" }],
+      },
+    });
+    const repairedRelease = this.repair(release.issue_id);
+    if (repairedRelease.lifecycle_state !== "completed") {
+      throw new Error("EX-14 confirmed merge recovery should restore completed");
+    }
+    this.metrics.exception_e2e_recovery_cases += 1;
+    this.cover("EX-14");
+
+    this.metrics.exception_e2e_scenarios_passed += 8;
+  }
+
   async dispose(): Promise<void> {
     this.store.close();
     await rm(this.dir, { recursive: true, force: true });
@@ -223,6 +360,38 @@ export class ExceptionE2EHarness {
     this.metrics.exception_e2e_secret_leaks = hasExceptionE2ESecretLeak(serialized) ? 1 : 0;
     this.metrics.exception_e2e_network_calls = 0;
     this.metrics.exception_e2e_live_credential_reads = 0;
+    this.metrics.exception_e2e_duplicate_child_runs = countDuplicateChildRuns(this.store.listAllIssuesForTests());
+  }
+
+  private activeIssue(title: string, stageCursor = "implementation"): { issue: IssueSnapshot; workflow: WorkflowDefinition } {
+    this.issueSequence += 1;
+    const workflow = this.workflow();
+    const issueId = `local:${this.issueSequence}`;
+    const issue = this.seedIssue({
+      issueId,
+      lifecycleState: stageCursor === "verification" ? "verifying" : "running",
+      stageCursor,
+      ownerLease: this.ownerLease(issueId),
+    });
+    const childRun = {
+      child_run_id: `child-${issue.issue_id}`,
+      lease_id: `lease-${issue.issue_id}-issue_worker`,
+      root_session_id: `root-${issue.issue_id}-issue_worker`,
+      role: "issue_worker",
+      status: "running" as const,
+      session_id: `session-${issue.issue_id}`,
+      started_at: now,
+      last_seen_at: now,
+    };
+    this.store.appendHistoryBatchAndUpdateSnapshot(issue.issue_id, [], {
+      ...issue,
+      runtime_context_json: {
+        ...issue.runtime_context_json,
+        child_runs: [childRun],
+        issue_title: title,
+      },
+    });
+    return { issue: this.store.getIssue(issue.issue_id), workflow };
   }
 }
 
@@ -236,4 +405,18 @@ function issueNumberFromId(issueId: string): number {
     throw new Error(`Issue id must end with a numeric fixture id: ${issueId}`);
   }
   return value;
+}
+
+function countDuplicateChildRuns(issues: IssueSnapshot[]): number {
+  let duplicates = 0;
+  for (const issue of issues) {
+    const seen = new Set<string>();
+    for (const childRun of issue.runtime_context_json.child_runs ?? []) {
+      if (seen.has(childRun.child_run_id)) {
+        duplicates += 1;
+      }
+      seen.add(childRun.child_run_id);
+    }
+  }
+  return duplicates;
 }
