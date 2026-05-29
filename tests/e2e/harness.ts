@@ -210,15 +210,83 @@ export class OfflineE2EHarness {
   }
 
   runCodingNoReleaseFullCycle(): Promise<void> {
-    throw new Error("pending E2E scenario: runCodingNoReleaseFullCycle");
+    const workflow = this.workflow("issue-to-done.yaml");
+    const issue = this.seedIssue("issue_to_done", "E2E no release");
+    this.metrics.total_scenarios += 1;
+    let snapshot = this.startCurrentStage(issue.issue_id, workflow);
+    snapshot = this.submitChildArtifact(issue.issue_id, workflow, snapshot, {
+      artifact_kind: "worker_result",
+      role: "issue_worker",
+      payload: {
+        branch: "northstar/e2e-no-release",
+        base_branch: "main",
+        commit_sha: "def456",
+        changed_files: ["src/runtime/no-release.ts"],
+        self_check_summary: "offline no-release self-check passed",
+      },
+    });
+    snapshot = this.apply(issue.issue_id, workflow, [{ type: "gate_result", status: "pass", at: now }]);
+    if (snapshot.lifecycle_state !== "completed") {
+      throw new Error(`no-release expected completed, got ${snapshot.lifecycle_state}`);
+    }
+    this.metrics.successful_full_cycle_workflows += 1;
+    this.metrics.scenarios_passed += 1;
+    this.metrics.workflows_completed += 1;
+    return Promise.resolve();
   }
 
   runContentCreationFullCycle(): Promise<void> {
-    throw new Error("pending E2E scenario: runContentCreationFullCycle");
+    const workflow = this.workflow("content-creation-publish.yaml");
+    const issue = this.seedIssue("content_creation_publish", "E2E content publish");
+    this.metrics.total_scenarios += 1;
+    let snapshot = this.startCurrentStage(issue.issue_id, workflow);
+    snapshot = this.submitChildArtifact(issue.issue_id, workflow, snapshot, {
+      artifact_kind: "draft_article",
+      role: "writer",
+      payload: { title: "Northstar E2E", body_text: "Offline deterministic content draft." },
+    });
+    snapshot = this.startCurrentStage(issue.issue_id, workflow);
+    snapshot = this.submitChildArtifact(issue.issue_id, workflow, snapshot, {
+      artifact_kind: "editorial_packet",
+      role: "editor",
+      payload: { review_notes: "Approved with edits" },
+    });
+    snapshot = this.apply(issue.issue_id, workflow, [{ type: "gate_result", status: "pass", at: now }]);
+    snapshot = this.startCurrentStage(issue.issue_id, workflow);
+    snapshot = this.submitChildArtifact(issue.issue_id, workflow, snapshot, {
+      artifact_kind: "publish_result",
+      role: "publisher",
+      payload: { published_url: "https://example.invalid/northstar-e2e", confirmed_delivery: true },
+    });
+    this.completeDomainWorkflow(snapshot, workflow, "content_creation_publish");
+    return Promise.resolve();
   }
 
   runOfficeReportFullCycle(): Promise<void> {
-    throw new Error("pending E2E scenario: runOfficeReportFullCycle");
+    const workflow = this.workflow("office-report-delivery.yaml");
+    const issue = this.seedIssue("office_report_delivery", "E2E office delivery");
+    this.metrics.total_scenarios += 1;
+    let snapshot = this.startCurrentStage(issue.issue_id, workflow);
+    snapshot = this.submitChildArtifact(issue.issue_id, workflow, snapshot, {
+      artifact_kind: "spreadsheet_report",
+      role: "data_collector",
+      payload: { workbook_path: "/tmp/northstar-e2e.xlsx", data_sources: ["local-fixture"] },
+    });
+    snapshot = this.startCurrentStage(issue.issue_id, workflow);
+    snapshot = this.submitChildArtifact(issue.issue_id, workflow, snapshot, {
+      artifact_kind: "review_packet",
+      role: "reviewer",
+      payload: { review_notes: "Ready for manager" },
+    });
+    snapshot = this.apply(issue.issue_id, workflow, [{ type: "gate_result", status: "pass", at: now }]);
+    snapshot = this.startCurrentStage(issue.issue_id, workflow);
+    snapshot = this.submitChildArtifact(issue.issue_id, workflow, snapshot, {
+      artifact_kind: "email_delivery_result",
+      role: "mailer",
+      payload: { recipient_count: 3, confirmed_delivery: true },
+    });
+    this.completeDomainWorkflow(snapshot, workflow, "office_report_delivery");
+    return Promise.resolve();
   }
 
   runRestartRecoveryScenario(): Promise<void> {
@@ -300,6 +368,20 @@ export class OfflineE2EHarness {
       retryable: false,
       payload: artifact.payload,
     }]);
+  }
+
+  private completeDomainWorkflow(snapshot: IssueSnapshot, workflow: WorkflowDefinition, workflowId: string): void {
+    if (snapshot.lifecycle_state !== "completed") {
+      throw new Error(`${workflowId} expected completed, got ${snapshot.lifecycle_state}`);
+    }
+    const roleNames = Object.keys(workflow.roles).join(",");
+    if (/issue_worker|pr_verifier|release_worker/.test(roleNames)) {
+      this.metrics.domain_workflows_with_coding_role_chain += 1;
+    }
+    this.metrics.successful_full_cycle_workflows += 1;
+    this.metrics.scenarios_passed += 1;
+    this.metrics.workflows_completed += 1;
+    this.metrics.domain_full_cycle_workflows += 1;
   }
 }
 
