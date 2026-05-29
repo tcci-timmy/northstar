@@ -1,0 +1,9 @@
+import "./config/load-config.test.ts";
+import "./cli/cli.test.ts";
+import "./workflow/workflow.test.ts";
+import "./runtime/state-machine.test.ts";
+import "./runtime/store.test.ts";
+import "./runtime/engine-cycle.test.ts";
+import "./runtime/repair-inspect.test.ts";
+import "./adapters/adapters.test.ts";
+import "./spec/spec-compliance.test.ts";

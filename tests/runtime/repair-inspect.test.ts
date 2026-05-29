@@ -1,0 +1,124 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { inspectSnapshot } from "../../src/runtime/inspect.ts";
+import { repairSnapshot } from "../../src/runtime/repair.ts";
+import { createOwnerLease, newIssueSnapshot } from "../../src/runtime/state-machine.ts";
+
+const now = "2026-05-29T03:00:00.000Z";
+const lease = createOwnerLease({
+  lease_id: "lease-1",
+  root_session_id: "root-1",
+  role: "issue_worker",
+  now,
+  ttl_seconds: 180,
+});
+
+test("repair quarantines active issue without valid owner lease", () => {
+  const repaired = repairSnapshot(newIssueSnapshot("repair-1", { lifecycle_state: "running" }), now);
+
+  assert.equal(repaired.snapshot.lifecycle_state, "quarantined");
+  assert.equal(repaired.history[0].event_type, "admin_action");
+});
+
+test("repair clears terminal stale session projections", () => {
+  const repaired = repairSnapshot(newIssueSnapshot("repair-2", {
+    lifecycle_state: "completed",
+    current_session_id: "stale-root",
+    stage_cursor: "release",
+  }), now);
+
+  assert.equal(repaired.snapshot.current_session_id, undefined);
+  assert.equal(repaired.snapshot.runtime_context_json.stage_cursor, undefined);
+});
+
+test("repair clears ready stale session fence", () => {
+  const repaired = repairSnapshot(newIssueSnapshot("repair-3", {
+    lifecycle_state: "ready",
+    current_session_id: "old-root",
+  }), now);
+
+  assert.equal(repaired.snapshot.current_session_id, undefined);
+});
+
+test("repair backfills child run root session binding from owner lease", () => {
+  const repaired = repairSnapshot(newIssueSnapshot("repair-binding-1", {
+    lifecycle_state: "running",
+    owner_lease: lease,
+    child_runs: [{
+      child_run_id: "child-1",
+      lease_id: "lease-1",
+      role: "issue_worker",
+      status: "running",
+      session_id: "child-session-1",
+      started_at: now,
+      last_seen_at: now,
+    }],
+  }), now);
+
+  assert.equal(repaired.snapshot.runtime_context_json.child_runs?.[0]?.root_session_id, "root-1");
+  assert.equal(
+    repaired.history.some((entry) => entry.payload.action === "backfill_child_root_session_binding"),
+    true,
+  );
+});
+
+test("repair preserves completed after confirmed merge with failed local sync", () => {
+  const repaired = repairSnapshot(newIssueSnapshot("repair-4", {
+    lifecycle_state: "failed",
+    runtime_context_json: {
+      release: { pr_merged: true },
+      projection_sync: [{ projection_target: "local_main_sync", status: "failed" }],
+    },
+  }), now);
+
+  assert.equal(repaired.snapshot.lifecycle_state, "completed");
+  assert.equal(repaired.history.some((entry) => entry.event_type === "admin_action"), true);
+});
+
+test("vocab1 issue 35 style repair does not oscillate over three cycles", () => {
+  let snapshot = newIssueSnapshot("repair-35", {
+    lifecycle_state: "running",
+    stage_cursor: "implementation",
+    runtime_context_json: { child_runs: [] },
+  });
+  const states: string[] = [];
+
+  for (let index = 0; index < 3; index++) {
+    const repaired = repairSnapshot(snapshot, now);
+    snapshot = repaired.snapshot;
+    states.push(snapshot.lifecycle_state);
+  }
+
+  assert.deepEqual(states, ["quarantined", "quarantined", "quarantined"]);
+});
+
+test("vocab1 issue 64 style release/local-sync failure preserves completed", () => {
+  const repaired = repairSnapshot(newIssueSnapshot("repair-64", {
+    lifecycle_state: "release_pending",
+    owner_lease: { ...lease, role: "release_worker" },
+    runtime_context_json: {
+      release: { pr_merged: true },
+      projection_sync: [{ projection_target: "local_main_sync", status: "failed" }],
+    },
+  }), now);
+
+  assert.equal(repaired.snapshot.lifecycle_state, "completed");
+});
+
+test("inspect separates lifecycle, lease, child runs, and projection sync", () => {
+  const report = inspectSnapshot(newIssueSnapshot("inspect-1", {
+    lifecycle_state: "running",
+    owner_lease: lease,
+    child_runs: [{ child_run_id: "child-1", lease_id: "lease-1", role: "issue_worker", status: "running", session_id: "s1", started_at: now, last_seen_at: now }],
+    runtime_context_json: {
+      projection_sync: [{ projection_target: "label", status: "failed", last_error: "rate limited" }],
+    },
+  }), now);
+
+  assert.match(report, /Lifecycle/);
+  assert.match(report, /Lease/);
+  assert.match(report, /Child Runs/);
+  assert.match(report, /root=root-1/);
+  assert.match(report, /Projection Sync/);
+  assert.match(report, /Invariant Violations/);
+});

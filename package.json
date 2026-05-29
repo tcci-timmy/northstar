@@ -1,0 +1,21 @@
+{
+  "name": "@northstar/runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "northstar": "src/cli/entrypoint.ts"
+  },
+  "engines": {
+    "node": ">=22.22.2"
+  },
+  "scripts": {
+    "test": "node --disable-warning=ExperimentalWarning tests/index.test.ts",
+    "test:live": "node --disable-warning=ExperimentalWarning tests/live/index.test.ts",
+    "northstar": "node src/cli/entrypoint.ts"
+  },
+  "optionalDependencies": {
+    "@openai/codex-sdk": "^0.135.0",
+    "@opencode-ai/sdk": "^1.15.12"
+  }
+}

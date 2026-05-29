@@ -1,0 +1,77 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { main } from "../../src/cli/entrypoint.ts";
+import { buildCliCommand, CLI_COMMANDS, formatNorthstarHelp, runNorthstarCli } from "../../src/cli/northstar.ts";
+
+const testDir = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(testDir, "../..");
+const configPath = join(repoRoot, "tests/fixtures/.northstar.yaml");
+
+test("all required CLI commands load config and build engine commands", () => {
+  for (const command of CLI_COMMANDS) {
+    const built = buildCliCommand([command, "--config", configPath]);
+
+    assert.equal(built.command, command);
+    assert.equal(built.config.workflow.id, "issue_to_pr_release");
+    assert.equal(built.engineCommand.type, command);
+    assert.equal(built.engineCommand.configPath, configPath);
+  }
+});
+
+test("repair-runtime accepts project-root override without arbitrary env reads", () => {
+  const built = buildCliCommand([
+    "repair-runtime",
+    "--config",
+    configPath,
+    "--project-root",
+    "/tmp/consumer",
+  ]);
+
+  assert.equal(built.config.project.root, "/tmp/consumer");
+  assert.equal(built.engineCommand.type, "repair-runtime");
+  assert.equal(built.engineCommand.bootstrap.projectRootOverride, "/tmp/consumer");
+});
+
+test("project-root override is carried as bootstrap metadata without mutating argv", () => {
+  const built = buildCliCommand([
+    "start",
+    "--config",
+    configPath,
+    "--project-root",
+    "/tmp/start-root",
+  ]);
+
+  assert.equal(built.config.project.root, "/tmp/start-root");
+  assert.deepEqual(built.engineCommand.bootstrap, {
+    configPath,
+    projectRootOverride: "/tmp/start-root",
+  });
+  assert.deepEqual(built.engineCommand.args, ["--config", configPath, "--project-root", "/tmp/start-root"]);
+});
+
+test("runNorthstarCli rejects unknown commands", () => {
+  assert.throws(() => runNorthstarCli(["unknown"]), /Unknown northstar command/);
+});
+
+test("northstar help lists command surface", () => {
+  assert.match(formatNorthstarHelp(), /northstar init/);
+  assert.match(formatNorthstarHelp(), /northstar retry-sync/);
+});
+
+test("executable entrypoint prints help without loading project config", () => {
+  const output: string[] = [];
+  const originalLog = console.log;
+  console.log = (value?: unknown) => {
+    output.push(String(value ?? ""));
+  };
+  try {
+    assert.equal(main(["--help"]), 0);
+  } finally {
+    console.log = originalLog;
+  }
+
+  assert.match(output.join("\n"), /northstar init/);
+  assert.match(output.join("\n"), /northstar retry-sync/);
+});

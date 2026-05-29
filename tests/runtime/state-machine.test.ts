@@ -1,0 +1,327 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  activeLifecycleStates,
+  applyRuntimeEvents,
+  createOwnerLease,
+  inspectInvariantViolations,
+  newIssueSnapshot,
+} from "../../src/runtime/state-machine.ts";
+import { loadWorkflow } from "../../src/types/workflow.ts";
+
+const testDir = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(testDir, "../..");
+const workflow = loadWorkflow(join(repoRoot, "tests/fixtures/workflows/issue-to-pr-release.yaml"));
+const noReleaseWorkflow = loadWorkflow(join(repoRoot, "tests/fixtures/workflows/issue-to-done.yaml"));
+const now = "2026-05-29T03:00:00.000Z";
+
+const lease = createOwnerLease({
+  lease_id: "lease-1",
+  root_session_id: "root-1",
+  role: "issue_worker",
+  now,
+  ttl_seconds: 180,
+});
+
+const transitionCases = [
+  {
+    name: "ready issue can acquire owner lease",
+    snapshot: newIssueSnapshot("1"),
+    events: [{ type: "claim_owner_lease", lease }],
+    expectedLifecycle: "claimed",
+    expectedHistory: "owner_lease_acquired",
+  },
+  {
+    name: "duplicate active owner lease acquisition fails",
+    snapshot: newIssueSnapshot("2", { lifecycle_state: "running", owner_lease: lease }),
+    events: [{ type: "claim_owner_lease", lease: { ...lease, lease_id: "lease-2" } }],
+    expectedLifecycle: "running",
+    expectedMessage: "duplicate_owner_lease",
+  },
+  {
+    name: "heartbeat increments owner lease sequence",
+    snapshot: newIssueSnapshot("3", { lifecycle_state: "running", owner_lease: lease }),
+    events: [{ type: "heartbeat", lease_id: "lease-1", at: "2026-05-29T03:00:30.000Z", ttl_seconds: 180 }],
+    expectedLifecycle: "running",
+    expectedHeartbeatSeq: 1,
+  },
+  {
+    name: "heartbeat from unknown lease is rejected",
+    snapshot: newIssueSnapshot("4", { lifecycle_state: "running", owner_lease: lease }),
+    events: [{ type: "heartbeat", lease_id: "missing", at: now, ttl_seconds: 180 }],
+    expectedLifecycle: "running",
+    expectedMessage: "unknown_owner_lease",
+  },
+  {
+    name: "heartbeat for inactive issue is rejected",
+    snapshot: newIssueSnapshot("5", { lifecycle_state: "completed", owner_lease: lease }),
+    events: [{ type: "heartbeat", lease_id: "lease-1", at: now, ttl_seconds: 180 }],
+    expectedLifecycle: "completed",
+    expectedMessage: "inactive_heartbeat",
+  },
+  {
+    name: "artifact submission does not refresh heartbeat",
+    snapshot: newIssueSnapshot("6", { lifecycle_state: "running", owner_lease: lease }),
+    events: [{ type: "artifact_submitted", artifact_history_id: 99, at: "2026-05-29T04:00:00.000Z" }],
+    expectedLifecycle: "running",
+    expectedHeartbeatSeq: 0,
+  },
+  {
+    name: "stage start records background child run",
+    snapshot: newIssueSnapshot("7", { lifecycle_state: "claimed", owner_lease: lease, stage_cursor: "implementation" }),
+    events: [{ type: "start_stage", child_run_id: "child-1", session_id: "child-session-1", at: now }],
+    expectedLifecycle: "running",
+    expectedChildStatus: "running",
+    expectedChildRootSessionId: "root-1",
+  },
+  {
+    name: "child success advances implementation to verification",
+    snapshot: newIssueSnapshot("8", {
+      lifecycle_state: "running",
+      owner_lease: lease,
+      stage_cursor: "implementation",
+      child_runs: [{ child_run_id: "child-1", lease_id: "lease-1", role: "issue_worker", status: "running", session_id: "s1", started_at: now, last_seen_at: now }],
+    }),
+    events: [{ type: "child_artifact", child_run_id: "child-1", status: "succeeded", artifact_history_id: 10, at: now }],
+    expectedLifecycle: "verifying",
+    expectedStage: "verification",
+  },
+  {
+    name: "child blocked follows workflow blocked transition",
+    snapshot: newIssueSnapshot("9", { lifecycle_state: "running", owner_lease: lease, stage_cursor: "implementation" }),
+    events: [{ type: "child_artifact", child_run_id: "missing", status: "blocked", artifact_history_id: 11, at: now }],
+    expectedLifecycle: "quarantined",
+    expectedStage: "implementation",
+  },
+  {
+    name: "retryable child failure stays on implementation",
+    snapshot: newIssueSnapshot("10", { lifecycle_state: "running", owner_lease: lease, stage_cursor: "implementation" }),
+    events: [{ type: "child_artifact", child_run_id: "missing", status: "failed_retryable", artifact_history_id: 12, at: now }],
+    expectedLifecycle: "running",
+    expectedStage: "implementation",
+  },
+  {
+    name: "terminal child failure moves to failed",
+    snapshot: newIssueSnapshot("11", { lifecycle_state: "running", owner_lease: lease, stage_cursor: "implementation" }),
+    events: [{ type: "child_artifact", child_run_id: "missing", status: "failed_terminal", artifact_history_id: 13, at: now }],
+    expectedLifecycle: "failed",
+  },
+  {
+    name: "projection failure does not change lifecycle",
+    snapshot: newIssueSnapshot("12", { lifecycle_state: "verifying", owner_lease: lease, stage_cursor: "verification" }),
+    events: [{ type: "projection_result", projection_target: "label", status: "failed", last_error: "rate limited", next_retry_at: "2026-05-29T03:05:00.000Z" }],
+    expectedLifecycle: "verifying",
+    expectedHistory: "projection_failed",
+  },
+  {
+    name: "release merge success completes issue",
+    snapshot: newIssueSnapshot("13", { lifecycle_state: "release_pending", owner_lease: { ...lease, role: "release_worker" }, stage_cursor: "release" }),
+    events: [{ type: "release_result", status: "success", pr_merged: true, at: now }],
+    expectedLifecycle: "completed",
+  },
+  {
+    name: "release success without merge confirmation is rejected",
+    snapshot: newIssueSnapshot("14", { lifecycle_state: "release_pending", owner_lease: { ...lease, role: "release_worker" }, stage_cursor: "release" }),
+    events: [{ type: "release_result", status: "success", pr_merged: false, at: now }],
+    expectedLifecycle: "release_pending",
+    expectedMessage: "release_merge_not_confirmed",
+  },
+  {
+    name: "local sync failure after completion remains completed",
+    snapshot: newIssueSnapshot("15", { lifecycle_state: "completed" }),
+    events: [{ type: "effect_result", effect_type: "local_main_sync", status: "failed", last_error: "network", next_retry_at: "2026-05-29T03:05:00.000Z" }],
+    expectedLifecycle: "completed",
+    expectedHistory: "effect_failed_retryable",
+  },
+  {
+    name: "worktree cleanup failure after completion remains completed",
+    snapshot: newIssueSnapshot("16", { lifecycle_state: "completed" }),
+    events: [{ type: "effect_result", effect_type: "worktree_cleanup", status: "failed", last_error: "busy", next_retry_at: "2026-05-29T03:05:00.000Z" }],
+    expectedLifecycle: "completed",
+    expectedHistory: "effect_failed_retryable",
+  },
+  {
+    name: "resume quarantined without lease is rejected",
+    snapshot: newIssueSnapshot("17", { lifecycle_state: "quarantined", stage_cursor: "implementation" }),
+    events: [{ type: "resume_quarantined" }],
+    expectedLifecycle: "quarantined",
+    expectedMessage: "resume_requires_owner_lease",
+  },
+  {
+    name: "resume quarantined with new lease succeeds",
+    snapshot: newIssueSnapshot("18", { lifecycle_state: "quarantined", stage_cursor: "implementation" }),
+    events: [{ type: "resume_quarantined", lease }],
+    expectedLifecycle: "running",
+    expectedHistory: "owner_lease_acquired",
+  },
+  {
+    name: "resume quarantined with host-confirmed live lease succeeds",
+    snapshot: newIssueSnapshot("19", { lifecycle_state: "quarantined", owner_lease: lease, stage_cursor: "implementation" }),
+    events: [{ type: "resume_quarantined", host_liveness: "live" }],
+    expectedLifecycle: "running",
+    expectedHistory: "issue_resumed",
+  },
+  {
+    name: "resume quarantined with unknown host liveness is rejected",
+    snapshot: newIssueSnapshot("19b", { lifecycle_state: "quarantined", owner_lease: lease, stage_cursor: "implementation" }),
+    events: [{ type: "resume_quarantined", host_liveness: "unknown" }],
+    expectedLifecycle: "quarantined",
+    expectedMessage: "resume_requires_owner_lease",
+  },
+  {
+    name: "unknown child artifact is auditable without crashing",
+    snapshot: newIssueSnapshot("20", { lifecycle_state: "running", owner_lease: lease, stage_cursor: "implementation" }),
+    events: [{ type: "child_artifact", child_run_id: "unknown", status: "succeeded", artifact_history_id: 20, at: now }],
+    expectedLifecycle: "verifying",
+    expectedHistory: "child_run_lost",
+  },
+  {
+    name: "verification pass advances release workflow to verified",
+    snapshot: newIssueSnapshot("21", { lifecycle_state: "verifying", owner_lease: lease, stage_cursor: "verification" }),
+    events: [{ type: "gate_result", status: "pass", at: now }],
+    expectedLifecycle: "verified",
+  },
+  {
+    name: "verified issue cannot enter release pending without release owner lease",
+    snapshot: newIssueSnapshot("21b", { lifecycle_state: "verified", stage_cursor: "release" }),
+    events: [{ type: "start_release", at: now }],
+    expectedLifecycle: "verified",
+    expectedMessage: "release_requires_owner_lease",
+  },
+  {
+    name: "verified issue enters release pending with release owner lease",
+    snapshot: newIssueSnapshot("21c", {
+      lifecycle_state: "verified",
+      owner_lease: { ...lease, role: "release_worker" },
+      stage_cursor: "release",
+    }),
+    events: [{ type: "start_release", at: now }],
+    expectedLifecycle: "release_pending",
+    expectedHistory: "release_started",
+  },
+  {
+    name: "verification pass completes no-release workflow",
+    workflow: noReleaseWorkflow,
+    snapshot: newIssueSnapshot("22", { lifecycle_state: "verifying", owner_lease: lease, stage_cursor: "acceptance" }),
+    events: [{ type: "gate_result", status: "pass", at: now }],
+    expectedLifecycle: "completed",
+  },
+  {
+    name: "verification retryable fail returns to implementation",
+    snapshot: newIssueSnapshot("23", { lifecycle_state: "verifying", owner_lease: lease, stage_cursor: "verification" }),
+    events: [{ type: "gate_result", status: "fail_retryable", at: now }],
+    expectedLifecycle: "running",
+    expectedStage: "implementation",
+  },
+  {
+    name: "verification terminal fail moves failed",
+    snapshot: newIssueSnapshot("24", { lifecycle_state: "verifying", owner_lease: lease, stage_cursor: "verification" }),
+    events: [{ type: "gate_result", status: "fail_terminal", at: now }],
+    expectedLifecycle: "failed",
+  },
+  {
+    name: "operator quarantine moves active issue to quarantined",
+    snapshot: newIssueSnapshot("25", { lifecycle_state: "running", owner_lease: lease, stage_cursor: "implementation" }),
+    events: [{ type: "operator_quarantine", reason: "manual check" }],
+    expectedLifecycle: "quarantined",
+    expectedHistory: "operator_quarantine",
+  },
+];
+
+for (const transitionCase of transitionCases) {
+  test(transitionCase.name, () => {
+    const result = applyRuntimeEvents(
+      transitionCase.snapshot,
+      transitionCase.workflow ?? workflow,
+      transitionCase.events,
+    );
+
+    assert.equal(result.snapshot.lifecycle_state, transitionCase.expectedLifecycle);
+    if (transitionCase.expectedStage) {
+      assert.equal(result.snapshot.runtime_context_json.stage_cursor, transitionCase.expectedStage);
+    }
+    if (transitionCase.expectedHistory) {
+      assert.equal(result.history.some((entry) => entry.event_type === transitionCase.expectedHistory), true);
+    }
+    if (transitionCase.expectedMessage) {
+      assert.equal(result.operatorMessages.some((message) => message.code === transitionCase.expectedMessage), true);
+    }
+    if (transitionCase.expectedHeartbeatSeq !== undefined) {
+      assert.equal(result.snapshot.runtime_context_json.owner_lease?.heartbeat_seq, transitionCase.expectedHeartbeatSeq);
+    }
+    if (transitionCase.expectedChildStatus) {
+      assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.status, transitionCase.expectedChildStatus);
+    }
+    if (transitionCase.expectedChildRootSessionId) {
+      assert.equal(
+        result.snapshot.runtime_context_json.child_runs?.[0]?.root_session_id,
+        transitionCase.expectedChildRootSessionId,
+      );
+    }
+  });
+}
+
+test("child run binding explicitly records root session, lease, and stage role", () => {
+  const result = applyRuntimeEvents(
+    newIssueSnapshot("binding-1", { lifecycle_state: "claimed", owner_lease: lease, stage_cursor: "implementation" }),
+    workflow,
+    [{ type: "start_stage", child_run_id: "child-binding-1", session_id: "child-session-binding-1", at: now }],
+  );
+
+  assert.deepEqual(result.snapshot.runtime_context_json.child_runs?.[0], {
+    child_run_id: "child-binding-1",
+    lease_id: "lease-1",
+    root_session_id: "root-1",
+    role: "issue_worker",
+    status: "running",
+    session_id: "child-session-binding-1",
+    started_at: now,
+    last_seen_at: now,
+  });
+});
+
+test("child artifact submission records artifact history id on the child run", () => {
+  const result = applyRuntimeEvents(
+    newIssueSnapshot("artifact-binding-1", {
+      lifecycle_state: "running",
+      owner_lease: lease,
+      stage_cursor: "implementation",
+      child_runs: [{
+        child_run_id: "child-1",
+        lease_id: "lease-1",
+        root_session_id: "root-1",
+        role: "issue_worker",
+        status: "running",
+        session_id: "child-session-1",
+        started_at: now,
+        last_seen_at: now,
+      }],
+    }),
+    workflow,
+    [{ type: "child_artifact", child_run_id: "child-1", status: "succeeded", artifact_history_id: 42, at: now }],
+  );
+
+  assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.artifact_history_id, 42);
+});
+
+test("active lifecycle states are stable", () => {
+  assert.deepEqual(activeLifecycleStates, ["claimed", "running", "verifying", "release_pending"]);
+});
+
+test("active issue without lease reports invariant violation", () => {
+  const violations = inspectInvariantViolations(newIssueSnapshot("26", { lifecycle_state: "running" }), now);
+
+  assert.deepEqual(violations, ["active_issue_missing_owner_lease"]);
+});
+
+test("expired lease reports invariant violation", () => {
+  const expiredLease = { ...lease, expires_at: "2026-05-29T02:59:59.000Z" };
+  const violations = inspectInvariantViolations(
+    newIssueSnapshot("27", { lifecycle_state: "running", owner_lease: expiredLease }),
+    now,
+  );
+
+  assert.deepEqual(violations, ["active_issue_expired_owner_lease"]);
+});

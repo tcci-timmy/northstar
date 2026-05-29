@@ -1,0 +1,138 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { access, readFile, readdir } from "node:fs/promises";
+import { join, resolve } from "node:path";
+
+const repoRoot = resolve(import.meta.dirname, "../..");
+
+test("suggested runtime source files exist", async () => {
+  const requiredFiles = [
+    "src/runtime/events.ts",
+    "src/runtime/effects.ts",
+    "src/runtime/policy.ts",
+    "src/adapters/host/opencode.ts",
+    "src/adapters/host/codex.ts",
+  ];
+
+  for (const file of requiredFiles) {
+    await access(join(repoRoot, file));
+  }
+});
+
+test("production source does not construct shell-chain runtime commands", async () => {
+  const violations: string[] = [];
+  for (const file of await listSourceFiles(join(repoRoot, "src"))) {
+    const content = await readFile(file, "utf8");
+    const hasShellChainLiteral = content
+      .split(/\r?\n/)
+      .some((line) => line.includes("commandSpec(") && /["'`][^"'`]*(?:&&|\|\||;)[^"'`]*["'`]/.test(line));
+    if (hasShellChainLiteral) {
+      violations.push(file);
+    }
+  }
+
+  assert.deepEqual(violations, []);
+});
+
+test("host adapters are SDK-first and do not shell out to host CLIs", async () => {
+  const opencode = await readFile(join(repoRoot, "src/adapters/host/opencode.ts"), "utf8");
+  const codex = await readFile(join(repoRoot, "src/adapters/host/codex.ts"), "utf8");
+
+  assert.doesNotMatch(opencode, /execFile|spawn|commandSpec|opencode\s/);
+  assert.doesNotMatch(codex, /execFile|spawn|commandSpec|codex\s/);
+  assert.match(opencode, /sdk/);
+  assert.match(codex, /sdk/);
+});
+
+test("runtime core coverage matrix maps scoped acceptance criteria", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/runtime-core-coverage.md"), "utf8");
+
+  for (const acceptanceCriterion of ["AC-04", "AC-06", "AC-07", "AC-08", "AC-10"]) {
+    assert.match(matrix, new RegExp(`\\| ${acceptanceCriterion} `));
+  }
+  assert.match(matrix, /tests\/runtime\/state-machine\.test\.ts/);
+  assert.match(matrix, /src\/runtime\/state-machine\.ts/);
+});
+
+test("state machine tests include at least 25 transition and event cases", async () => {
+  const content = await readFile(join(repoRoot, "tests/runtime/state-machine.test.ts"), "utf8");
+  const transitionCaseBlock = content.match(/const transitionCases = \[([\s\S]+?)\];/);
+  assert.ok(transitionCaseBlock, "transitionCases table should exist");
+
+  const transitionCaseCount = [...transitionCaseBlock[1].matchAll(/\n\s+name: /g)].length;
+  assert.ok(transitionCaseCount >= 25, `expected at least 25 state-machine cases, got ${transitionCaseCount}`);
+});
+
+test("persistence engine coverage matrix maps scoped acceptance criteria", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/persistence-engine-coverage.md"), "utf8");
+
+  for (const phrase of [
+    "AC-03",
+    "Runtime Engine",
+    "Store",
+    "tests/runtime/store.test.ts",
+    "tests/runtime/engine-cycle.test.ts",
+    "src/runtime/store.ts",
+    "src/runtime/engine.ts",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(phrase)));
+  }
+});
+
+test("cli adapters coverage matrix maps scoped acceptance criteria", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/cli-adapters-coverage.md"), "utf8");
+
+  for (const phrase of [
+    "CLI Surface",
+    "Host adapters",
+    "GitHub projection adapter",
+    "Git/worktree adapter",
+    "Platform adapters",
+    "tests/cli/cli.test.ts",
+    "tests/adapters/adapters.test.ts",
+    "src/cli/northstar.ts",
+    "src/adapters/host/opencode.ts",
+    "src/adapters/host/codex.ts",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(phrase)));
+  }
+});
+
+test("live integrations packaging coverage matrix maps scoped requirements", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/live-integrations-packaging-coverage.md"), "utf8");
+
+  for (const phrase of [
+    "CLI binary packaging",
+    "OpenCode SDK wiring",
+    "Codex SDK wiring",
+    "GitHub remote integration",
+    "Live test separation",
+    "tests/live/host-sdk-live.test.ts",
+    "tests/live/github-live.test.ts",
+    "src/adapters/host/sdk-loaders.ts",
+    "src/adapters/github/remote.ts",
+    "src/cli/entrypoint.ts",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(phrase)));
+  }
+});
+
+async function listSourceFiles(root: string): Promise<string[]> {
+  const entries = await readdir(root, { withFileTypes: true });
+  const files: string[] = [];
+
+  for (const entry of entries) {
+    const path = join(root, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...await listSourceFiles(path));
+    } else if (entry.isFile() && path.endsWith(".ts")) {
+      files.push(path);
+    }
+  }
+
+  return files;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
