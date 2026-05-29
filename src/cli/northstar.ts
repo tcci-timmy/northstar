@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { loadConfig } from "../config/load-config.ts";
 import type { RuntimeConfig } from "../config/schema.ts";
 
@@ -48,6 +50,11 @@ export function formatNorthstarHelp(): string {
     "Commands:",
     ...CLI_COMMANDS.map((command) => `  northstar ${command}`),
   ].join("\n");
+}
+
+export function formatNorthstarVersion(): string {
+  const pkg = JSON.parse(readFileSync(join(import.meta.dirname, "../../package.json"), "utf8"));
+  return String(pkg.version);
 }
 
 export function buildCliCommand(argv: string[]): BuiltCliCommand {

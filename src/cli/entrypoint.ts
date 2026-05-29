@@ -1,9 +1,14 @@
 #!/usr/bin/env node
-import { buildCliCommand, formatNorthstarHelp } from "./northstar.ts";
+import { buildCliCommand, formatNorthstarHelp, formatNorthstarVersion } from "./northstar.ts";
 
 export function main(argv: string[] = process.argv.slice(2)): number {
   if (argv.length === 0 || argv[0] === "--help" || argv[0] === "-h" || argv[0] === "help") {
     console.log(formatNorthstarHelp());
+    return 0;
+  }
+
+  if (argv[0] === "--version" || argv[0] === "-v") {
+    console.log(formatNorthstarVersion());
     return 0;
   }
 
