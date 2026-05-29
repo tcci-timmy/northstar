@@ -109,7 +109,7 @@ export class OfflineE2EHarness {
     const result = applyRuntimeEvents(snapshot, workflow, events);
     this.store.appendHistoryBatchAndUpdateSnapshot(issueId, result.history, result.snapshot);
     this.observe(result.snapshot);
-    this.countHistory(issueId);
+    this.countAllHistory();
     return result.snapshot;
   }
 
@@ -144,6 +144,7 @@ export class OfflineE2EHarness {
     const issue = this.seedIssue("issue_to_pr_release", "E2E coding release");
     this.metrics.total_scenarios += 1;
     this.observe(newIssueSnapshot("failed-observer", { lifecycle_state: "failed" }));
+    this.observe(newIssueSnapshot("quarantined-observer", { lifecycle_state: "quarantined" }));
 
     let snapshot = this.startCurrentStage(issue.issue_id, workflow);
     snapshot = this.submitChildArtifact(issue.issue_id, workflow, snapshot, {
@@ -170,6 +171,15 @@ export class OfflineE2EHarness {
       },
     });
 
+    snapshot = this.apply(issue.issue_id, workflow, [{
+      type: "projection_result",
+      projection_target: "label",
+      status: "failed",
+      attempt: 1,
+      last_error: "offline projection failure",
+      next_retry_at: "2026-05-29T03:05:00.000Z",
+      payload: { labels: ["northstar:e2e"] },
+    }]);
     snapshot = this.apply(issue.issue_id, workflow, [{
       type: "claim_owner_lease",
       lease: createOwnerLease({
@@ -379,7 +389,7 @@ export class OfflineE2EHarness {
     }
     this.metrics.invalid_artifact_scenarios += 1;
     this.metrics.scenarios_passed += 1;
-    this.countHistory(issue.issue_id);
+    this.countAllHistory();
     return Promise.resolve();
   }
 
@@ -389,8 +399,8 @@ export class OfflineE2EHarness {
     }
   }
 
-  private countHistory(issueId: string): void {
-    const history = this.store.listHistory(issueId);
+  private countAllHistory(): void {
+    const history = this.store.listAllIssuesForTests().flatMap((issue) => this.store.listHistory(issue.issue_id));
     this.metrics.artifact_rejection_history_rows = history.filter((row) => row.event_type === "artifact_rejected").length;
     this.metrics.retryable_projection_failures = history.filter((row) => row.event_type === "projection_failed").length;
     this.metrics.retryable_effect_failures = history.filter((row) => row.event_type === "effect_failed_retryable").length;
