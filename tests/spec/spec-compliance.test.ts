@@ -117,6 +117,21 @@ test("live integrations packaging coverage matrix maps scoped requirements", asy
   }
 });
 
+test("live e2e coverage matrix maps live GitHub and SDK requirements", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/live-e2e-coverage.md"), "utf8");
+  for (const required of [
+    "GitHub temporary issue",
+    "GitHub Project v2 sync",
+    "GitHub retryable projection failure",
+    "OpenCode SDK root and child run",
+    "Codex SDK root and child run",
+    "tests/e2e-live/github-live-e2e.test.ts",
+    "tests/e2e-live/host-sdk-live-e2e.test.ts",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(required)));
+  }
+});
+
 test("full coverage matrix maps AC-01 through AC-23", async () => {
   const matrix = await readFile(join(repoRoot, "docs/superpowers/full-ac-coverage.md"), "utf8");
   for (let ac = 1; ac <= 23; ac += 1) {
