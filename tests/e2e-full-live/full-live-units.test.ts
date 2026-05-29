@@ -4,6 +4,8 @@ import { fullLiveEnabled, requireFullLiveEnv } from "./env.ts";
 import { emptyFullLiveMetrics, formatFullLiveSummary, hasFullLiveSecretLeak } from "./metrics.ts";
 import { GitHubSandboxClient } from "./github-sandbox.ts";
 import { CodexFullLiveWorker } from "./codex-worker.ts";
+import { createFullLiveRuntimeDriver } from "./runtime-driver.ts";
+import { assertFixtureGate } from "./harness.ts";
 
 test("full live env skips when NORTHSTAR_FULL_LIVE is absent", () => {
   assert.equal(fullLiveEnabled({}), false);
@@ -128,4 +130,51 @@ test("codex full live worker records implementation and verifier child outputs w
   assert.equal(verification.shell_fallbacks, 0);
   assert.match(prompts[0], /Do not modify any repository except paulpai0412\/northstar-live-sandbox/);
   assert.match(prompts[1], /Return compact JSON evidence/);
+});
+
+test("runtime driver can complete issue_to_pr_release from worker, verifier, and release facts", async () => {
+  const driver = await createFullLiveRuntimeDriver();
+  try {
+    const issue = driver.seedIssue({ issue_number: 11, title: "northstar smoke", source_url: "https://github.test/issues/11" });
+    driver.startImplementation(issue.issue_id);
+    driver.submitWorkerResult(issue.issue_id, {
+      branch: "northstar-smoke-branch",
+      commit_sha: "abc123",
+      changed_files: ["northstar-smoke/run/issue.json"],
+      self_check_summary: "full live implementation completed",
+    });
+    driver.startVerification(issue.issue_id);
+    driver.submitVerifierEvidence(issue.issue_id, {
+      pr_number: 22,
+      gate_results: [{ name: "fixture gate", status: "pass" }],
+    });
+    driver.claimRelease(issue.issue_id);
+    const completed = driver.submitReleaseSuccess(issue.issue_id, { merge_sha: "merge123" });
+
+    assert.equal(completed.lifecycle_state, "completed");
+    assert.equal(driver.confirmedMergeFacts(), 1);
+  } finally {
+    await driver.cleanup();
+  }
+});
+
+test("fixture gate rejects missing expected fixture path and content mismatch", () => {
+  assert.doesNotThrow(() => assertFixtureGate({
+    files: [{ filename: "northstar-smoke/run/issue.json" }],
+    expected_path: "northstar-smoke/run/issue.json",
+    expected_content: "{\"issue\":11}",
+    actual_content: "{\"issue\":11}",
+  }));
+  assert.throws(() => assertFixtureGate({
+    files: [{ filename: "other.json" }],
+    expected_path: "northstar-smoke/run/issue.json",
+    expected_content: "{\"issue\":11}",
+    actual_content: "{\"issue\":11}",
+  }), /missing expected fixture path/);
+  assert.throws(() => assertFixtureGate({
+    files: [{ filename: "northstar-smoke/run/issue.json" }],
+    expected_path: "northstar-smoke/run/issue.json",
+    expected_content: "{\"issue\":11}",
+    actual_content: "{\"issue\":12}",
+  }), /fixture content mismatch/);
 });
