@@ -6,13 +6,42 @@
 - Status: proposed
 - Project name: Northstar
 - Target path: `/home/timmypai/apps/northstar`
-- Scope: clean-slate TypeScript runtime engine for workflow-driven coding-agent orchestration
+- Scope: clean-slate TypeScript runtime engine for durable workflow-driven automation orchestration
 
 ## Purpose
 
-Northstar is a durable, SDK-first, workflow-driven control plane for coding-agent delivery workflows. It is not a coding agent and is not a replacement for OpenCode, Codex, Claude Code, or any other host runtime. It sits above host runtimes and owns durable workflow state, issue scheduling, root-session leases, background child handoff, verification/release policy, GitHub projection, local worktree sync, recovery, and audit.
+Northstar is a durable, SDK-first, workflow-driven control plane for automation workflows. Coding-agent delivery is the first workflow family, not the only supported domain. It is not a coding agent and is not a replacement for OpenCode, Codex, Claude Code, office/document agents, browser automation agents, or any other host runtime. It sits above host runtimes and owns durable workflow state, work scheduling, root-session leases, background child handoff, verification/delivery policy, projection, local synchronization, recovery, and audit.
 
 The initial implementation must be a new TypeScript project, not a rewrite-in-place of the existing Python runtime. The old `autodev` repository is a reference for behavior and failure modes only. Northstar should not depend on old Python scripts at runtime.
+
+## Domain-General Workflow Model
+
+Northstar keeps the runtime control-plane lifecycle stable while allowing workflow packages to define domain-specific stages, roles, artifacts, gates, effects, and projection targets.
+
+The core lifecycle set is intentionally fixed:
+
+- `ready`
+- `claimed`
+- `running`
+- `verifying`
+- `verified`
+- `release_pending`
+- `completed`
+- `failed`
+- `quarantined`
+
+These states are runtime invariants used by scheduling, lease ownership, repair, inspection, active issue listing, capacity control, and operator dashboards. Workflow packages must not add new core lifecycle states.
+
+Workflow-specific state belongs in workflow metadata:
+
+- `stage_cursor`
+- workflow stage names such as `draft`, `editorial_review`, `approval`, `send_email`, or `archive`
+- workflow artifact kinds such as `draft_article`, `editorial_packet`, `spreadsheet_report`, or `email_delivery_result`
+- workflow effect kinds such as `publish_content`, `send_email`, `archive_document`, `sync_project`, or `merge_pr`
+
+Runtime events also remain canonical at the control-plane boundary. Domain-specific host observations and artifacts are normalized into canonical runtime events such as child artifacts, gate results, projection results, effect results, operator commands, and heartbeats. Workflow packages may define event mappings, but arbitrary workflow event strings must not directly mutate lifecycle state without passing through schema validation and transition rules.
+
+This two-layer model lets Northstar run coding, content creation, office automation, and other long-running workflows without making repair and scheduling domain-specific.
 
 ## Design Decisions
 
@@ -186,6 +215,8 @@ Every decision writes history before updating the issue snapshot.
 
 Northstar core does not hard-code `issue_worker -> pr_verifier -> release_worker`.
 
+Northstar core also does not hard-code coding as the only domain. A workflow package may describe a coding release, content creation pipeline, office report delivery, compliance review, or another automation process, as long as its stages map to the stable runtime lifecycle set and its host observations are normalized into validated runtime events.
+
 The engine provides primitives:
 
 - lifecycle state
@@ -281,8 +312,12 @@ Version 1 workflow packages are YAML files. A workflow package must declare:
 - `version`
 - `roles`
 - `stages`
+- optional `domain`
 - optional `gates`
+- optional `artifact_schemas`
+- optional `event_mappings`
 - optional `effects`
+- optional `projection_targets`
 - optional `policies`
 
 Each role must declare:
@@ -307,20 +342,30 @@ Workflow validation must reject:
 - stages that point to missing roles
 - transitions that point to missing stages or unknown lifecycle states
 - role artifacts that have no artifact schema
+- domain-specific lifecycle state names such as `drafting`, `publishing`, or `emailing`
 - cycles without an explicit retry policy
 - host-required role fields that are not supported by the selected adapter capabilities
 
 Workflow schema validation should produce machine-readable error codes so `northstar inspect` and code-goal verification can report exact failures.
 
+Domain-specific workflow examples should be represented as workflow fixtures rather than runtime branches. For example:
+
+- `content_creation_publish` may define stages such as `draft`, `editorial_review`, `approval`, and `publish`, with artifacts such as `draft_article`, `editorial_packet`, and `publish_result`.
+- `office_report_delivery` may define stages such as `collect_data`, `assemble_report`, `manager_review`, and `send_email`, with artifacts such as `spreadsheet_report`, `review_packet`, and `email_delivery_result`.
+
+Both examples still use only the fixed lifecycle states such as `running`, `verifying`, `verified`, `release_pending`, and `completed`.
+
 ### Artifact Schemas
 
 Artifacts are normalized workflow facts, not files. Artifact payloads are stored in `issue_history.payload_json`, with optional compact `body_text` only when human-readable context is useful.
 
-Version 1 must define schemas for:
+Version 1 must define built-in artifact schemas for the coding workflow family:
 
 - `worker_result`
 - `evidence_packet`
 - `release_result`
+
+The artifact validator must also support workflow-defined artifact schemas. A workflow package may declare domain artifacts such as `draft_article`, `editorial_packet`, `spreadsheet_report`, `approval_packet`, `publish_result`, or `email_delivery_result`. These custom artifact schemas must be validated before they can drive lifecycle transitions, and invalid domain artifacts must produce artifact rejection history just like invalid built-in artifacts.
 
 All artifact schemas must include:
 
@@ -485,6 +530,8 @@ Heartbeat updates lease liveness only. Artifact submission must not refresh root
 
 GitHub labels, issue body, status comments, project fields, and issue close are eventual projections.
 
+GitHub is the first projection adapter, not the projection model itself. Workflow packages may name projection targets that are backed by GitHub, local reports, document systems, email delivery, or other adapters. Projection target failure is always an auditable retryable projection fact unless a workflow policy explicitly routes it to a manual gate.
+
 Lifecycle transitions may enqueue projection effects. Projection failure is recorded as `issue_history` but must not move an issue into `failed` or `quarantined`.
 
 `inspect` must show lifecycle state separately from projection state.
@@ -505,6 +552,8 @@ Stats projection must read from SQLite snapshots/history and write projection at
 ## Release and Local Worktree Sync
 
 Release lifecycle is separate from local projection cleanup.
+
+For non-coding workflow families, `release_pending` represents delivery pending rather than PR release specifically. Coding workflows use PR merge confirmation as the delivery policy. Content workflows may use publish confirmation, and office workflows may use document/email delivery confirmation. In all cases, completion requires a confirmed delivery effect result, not merely a child role reporting success.
 
 Rules:
 
@@ -625,6 +674,7 @@ Suggested first code-goal milestone order:
 4. Fake host integration and background child flow: AC-08.
 5. Projection, release, worktree, and repair behavior: AC-09 through AC-13.
 6. Inspect and final test gate: AC-14, AC-15.
+7. Completion hardening: AC-16 through AC-23.
 
 ## Quantifiable Acceptance Criteria
 
@@ -737,6 +787,7 @@ Suggested first code-goal milestone order:
 ### AC-17 Artifact Schemas
 
 - `worker_result`, `evidence_packet`, and `release_result` schemas have unit tests for success, blocked, retryable fail, and terminal fail payloads.
+- Workflow-defined custom artifact schemas have tests for at least two non-coding workflow fixtures.
 - Invalid artifact payloads are rejected and recorded as artifact rejection history.
 - At least 12 artifact validation cases are tested.
 
@@ -766,9 +817,17 @@ Suggested first code-goal milestone order:
 
 ### AC-22 Code Goal Mapping
 
-- A planning document exists that maps all AC ids to implementation milestones.
+- A planning document exists that maps AC-01 through AC-23 to implementation milestones.
 - Each milestone lists verification commands.
 - The final milestone requires `npm test` and any documented cross-platform/path test command.
+
+### AC-23 Workflow Domain Generality
+
+- Workflow fixtures exist for `content_creation_publish` and `office_report_delivery`.
+- Both fixtures use domain-specific stage names, role names, artifact kinds, effect kinds, and projection target names while mapping only to fixed runtime lifecycle states.
+- Tests prove the fixed lifecycle state set remains unchanged and workflow validation rejects domain-specific lifecycle states.
+- Tests prove workflow validation accepts workflow-defined artifact schemas, event mappings, effects, and projection targets without hard-coded coding role chains.
+- State-machine or engine tests prove domain workflow state advances or records facts through canonical child artifact, gate result, effect result, projection result, and heartbeat events.
 
 ## Dependency Decision Gate
 

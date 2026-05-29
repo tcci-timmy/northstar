@@ -117,6 +117,25 @@ test("live integrations packaging coverage matrix maps scoped requirements", asy
   }
 });
 
+test("full coverage matrix maps AC-01 through AC-23", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/full-ac-coverage.md"), "utf8");
+  for (let ac = 1; ac <= 23; ac += 1) {
+    const id = `AC-${String(ac).padStart(2, "0")}`;
+    assert.match(matrix, new RegExp(`\\| ${id} `), `${id} should be mapped`);
+  }
+  for (const phrase of [
+    "tests/workflow/workflow-validation.test.ts",
+    "tests/runtime/artifacts.test.ts",
+    "tests/intake/intake.test.ts",
+    "tests/runtime/watch.test.ts",
+    "tests/runtime/security.test.ts",
+    "tests/cli/packaging.test.ts",
+    "tests/workflow/domain-workflow.test.ts",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(phrase)));
+  }
+});
+
 async function listSourceFiles(root: string): Promise<string[]> {
   const entries = await readdir(root, { withFileTypes: true });
   const files: string[] = [];
