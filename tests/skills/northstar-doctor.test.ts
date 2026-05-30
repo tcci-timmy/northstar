@@ -172,6 +172,21 @@ test("northstar skill doctor wrapper exits nonzero for unknown arguments", async
   );
 });
 
+test("northstar skill doctor wrapper redacts token-shaped unknown arguments", async () => {
+  await assert.rejects(
+    () => execFileAsync(process.execPath, [doctorWrapper, "ghp_secretToken123"], {
+      env: isolatedDoctorEnv(tmpdir()),
+    }),
+    (error: unknown) => {
+      assert.equal(typeof error, "object");
+      assert.notEqual(error, null);
+      const stderr = String((error as { stderr?: unknown }).stderr);
+      assert.doesNotMatch(stderr, /ghp_secretToken123/);
+      return true;
+    },
+  );
+});
+
 test("northstar skill doctor wrapper exits nonzero with --require-ready when checks include errors", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-doctor-require-ready-"));
 
