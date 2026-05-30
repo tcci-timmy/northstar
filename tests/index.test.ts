@@ -4,6 +4,7 @@ import "./cli/packaging.test.ts";
 import "./cli/manual-orchestrator-cli.test.ts";
 import "./skills/northstar-skill-files.test.ts";
 import "./skills/northstar-platform.test.ts";
+import "./skills/northstar-portability.test.ts";
 import "./skills/northstar-sync.test.ts";
 import "./skills/northstar-config-renderer.test.ts";
 import "./skills/northstar-doctor.test.ts";
