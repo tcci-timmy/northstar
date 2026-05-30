@@ -7,6 +7,7 @@ const SENSITIVE_ENV_KEY_PATTERN = /(?:TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY|P
 
 function sensitiveEnvValues(env) {
   return Object.entries(env)
+    .map(([key, value]) => [key, typeof value === "string" ? value.trim() : value])
     .filter(([key, value]) => SENSITIVE_ENV_KEY_PATTERN.test(key) && typeof value === "string" && value.length >= 4)
     .map(([, value]) => value)
     .sort((left, right) => right.length - left.length);
@@ -18,6 +19,21 @@ export function redactSecrets(value, knownSecrets = []) {
     redacted = redacted.replaceAll(secret, "[REDACTED]");
   }
   return redacted;
+}
+
+function redactReturnedStrings(value, redact) {
+  if (typeof value === "string") {
+    return redact(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactReturnedStrings(item, redact));
+  }
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, redactReturnedStrings(item, redact)]),
+    );
+  }
+  return value;
 }
 
 function commandMessage(result, redact) {
@@ -111,7 +127,7 @@ export async function runDoctor(options = {}) {
     redact,
   }));
 
-  if (env.GITHUB_TOKEN) {
+  if (typeof env.GITHUB_TOKEN === "string" && env.GITHUB_TOKEN.trim() !== "") {
     checks.push(okCheck("github_credential", "GITHUB_TOKEN is set", {}, redact));
   } else {
     checks.push(problemCheck("github_credential", "missing", "GITHUB_TOKEN is not set", {
@@ -157,9 +173,9 @@ export async function runDoctor(options = {}) {
     skill_doctor_sdk_checked: 1,
   };
 
-  return {
+  return redactReturnedStrings({
     ready: checks.every((check) => check.status === "ok"),
     checks,
     metrics,
-  };
+  }, redact);
 }

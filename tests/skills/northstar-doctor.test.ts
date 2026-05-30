@@ -110,7 +110,7 @@ test("northstar skill doctor redacts known sensitive env values even when not to
   const { runDoctor } = await import(doctorLib);
 
   const result = await runDoctor({
-    env: { GITHUB_TOKEN: "LEAK", NORTHSTAR_ROOT: "/repo" },
+    env: { GITHUB_TOKEN: "LEAK", NORTHSTAR_ROOT: "/repo/LEAK" },
     importModule: async (specifier: string) => {
       throw new Error(`${specifier} echoed LEAK`);
     },
@@ -124,6 +124,22 @@ test("northstar skill doctor redacts known sensitive env values even when not to
 
   assert.doesNotMatch(JSON.stringify(result), /LEAK/);
   assert.match(JSON.stringify(result), /\[REDACTED\]/);
+  assert.equal(byId(result, "northstar_root").northstarRoot, "/repo/[REDACTED]");
+});
+
+test("northstar skill doctor treats blank GitHub token as missing", async () => {
+  const { runDoctor } = await import(doctorLib);
+
+  const result = await runDoctor({
+    env: { GITHUB_TOKEN: "   " },
+    importModule: async () => ({}),
+    fileExists: async () => false,
+    runCommand: async () => ({ exitCode: 0, stdout: "ok", stderr: "" }),
+  });
+
+  const credential = byId(result, "github_credential");
+  assert.equal(credential.status, "missing");
+  assert.equal(credential.code, "NORTHSTAR_GITHUB_CREDENTIAL_MISSING");
 });
 
 test("northstar skill doctor wrapper accepts --json and exits zero without require-ready", async () => {
