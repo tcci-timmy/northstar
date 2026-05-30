@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
 const platformLib = "../../skills/northstar/scripts/lib/platform.mjs";
+
+async function assertNoOverwriteSiblings(parent: string, targetName: string) {
+  const entries = await readdir(parent);
+  assert.deepEqual(
+    entries.filter((entry) => entry.startsWith(`.${targetName}.tmp-`) || entry.startsWith(`.${targetName}.backup-`)),
+    [],
+  );
+}
 
 test("northstar skill platform helpers resolve global skill dir by platform", async () => {
   const { globalSkillDirForHome } = await import(platformLib);
@@ -56,6 +64,106 @@ test("northstar skill platform helpers keep target intact when replacement copy 
     await assert.rejects(() => copyDirectoryOverwrite(source, target));
 
     assert.equal(await readFile(join(target, "old.txt"), "utf8"), "old");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("northstar skill platform helpers clean temp siblings when replacement copy fails", async () => {
+  const { copyDirectoryOverwrite } = await import(platformLib);
+  const dir = await mkdtemp(join(tmpdir(), "northstar-skill-platform-"));
+  const source = join(dir, "source");
+  const target = join(dir, "target");
+
+  try {
+    await mkdir(source, { recursive: true });
+    await writeFile(join(source, "a.txt"), "source");
+    await mkdir(target, { recursive: true });
+    await writeFile(join(target, "old.txt"), "old");
+
+    await assert.rejects(
+      () => copyDirectoryOverwrite(source, target, {
+        fs: {
+          cp: async () => {
+            throw new Error("copy failed after temp creation");
+          },
+          mkdtemp,
+          rename,
+          rm,
+        },
+      }),
+      /copy failed after temp creation/,
+    );
+
+    assert.equal(await readFile(join(target, "old.txt"), "utf8"), "old");
+    await assertNoOverwriteSiblings(dir, "target");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("northstar skill platform helpers preserve copy failure when temp cleanup fails", async () => {
+  const { copyDirectoryOverwrite } = await import(platformLib);
+  const dir = await mkdtemp(join(tmpdir(), "northstar-skill-platform-"));
+  const source = join(dir, "source");
+  const target = join(dir, "target");
+
+  try {
+    await mkdir(source, { recursive: true });
+    await writeFile(join(source, "a.txt"), "source");
+
+    await assert.rejects(
+      () => copyDirectoryOverwrite(source, target, {
+        fs: {
+          cp: async () => {
+            throw new Error("copy failed before replacement");
+          },
+          mkdtemp,
+          rename,
+          rm: async () => {
+            throw new Error("cleanup failed");
+          },
+        },
+      }),
+      /copy failed before replacement/,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("northstar skill platform helpers restore target when final replacement rename fails", async () => {
+  const { copyDirectoryOverwrite } = await import(platformLib);
+  const dir = await mkdtemp(join(tmpdir(), "northstar-skill-platform-"));
+  const source = join(dir, "source");
+  const target = join(dir, "target");
+
+  try {
+    await mkdir(source, { recursive: true });
+    await writeFile(join(source, "a.txt"), "source");
+    await mkdir(target, { recursive: true });
+    await writeFile(join(target, "old.txt"), "old");
+
+    await assert.rejects(
+      () => copyDirectoryOverwrite(source, target, {
+        fs: {
+          cp,
+          mkdtemp,
+          rename: async (from: string, to: string) => {
+            if (from.includes(".target.tmp-") && to === target) {
+              throw new Error("final rename failed");
+            }
+            await rename(from, to);
+          },
+          rm,
+        },
+      }),
+      /final rename failed/,
+    );
+
+    assert.equal(await readFile(join(target, "old.txt"), "utf8"), "old");
+    await assert.rejects(() => access(join(target, "a.txt")));
+    await assertNoOverwriteSiblings(dir, "target");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

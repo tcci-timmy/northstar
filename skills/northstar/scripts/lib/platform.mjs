@@ -48,24 +48,73 @@ export function runCommand(spec, options = {}) {
   });
 }
 
-export async function copyDirectoryOverwrite(source, target) {
+export async function copyDirectoryOverwrite(source, target, options = {}) {
+  const fs = {
+    cp,
+    mkdtemp,
+    rename,
+    rm,
+    ...options.fs,
+  };
   const parent = path.dirname(target);
   const name = path.basename(target);
-  let replacement = await mkdtemp(path.join(parent, `.${name}.tmp-`));
+  const removeBestEffort = async (entry) => {
+    try {
+      await fs.rm(entry, { recursive: true, force: true });
+    } catch {
+      // Cleanup must not mask the copy or rename failure that triggered it.
+    }
+  };
+  let replacement = await fs.mkdtemp(path.join(parent, `.${name}.tmp-`));
+  let backup;
+  let backupActive = false;
 
   try {
-    await cp(source, replacement, {
+    await fs.cp(source, replacement, {
       recursive: true,
       force: true,
       errorOnExist: false,
       dereference: false,
     });
-    await rm(target, { recursive: true, force: true });
-    await rename(replacement, target);
-    replacement = undefined;
+    backup = await fs.mkdtemp(path.join(parent, `.${name}.backup-`));
+    await fs.rm(backup, { recursive: true, force: true });
+    try {
+      await fs.rename(target, backup);
+      backupActive = true;
+    } catch (error) {
+      if (error?.code !== "ENOENT") {
+        throw error;
+      }
+      backup = undefined;
+    }
+
+    try {
+      await fs.rename(replacement, target);
+      replacement = undefined;
+    } catch (error) {
+      if (backupActive) {
+        try {
+          await fs.rename(backup, target);
+          backupActive = false;
+          backup = undefined;
+        } catch {
+          // Preserve the original replacement failure when rollback also fails.
+        }
+      }
+      throw error;
+    }
+
+    if (backupActive) {
+      await removeBestEffort(backup);
+      backupActive = false;
+      backup = undefined;
+    }
   } finally {
     if (replacement) {
-      await rm(replacement, { recursive: true, force: true });
+      await removeBestEffort(replacement);
+    }
+    if (backup) {
+      await removeBestEffort(backup);
     }
   }
 }
