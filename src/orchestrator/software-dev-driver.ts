@@ -1,0 +1,387 @@
+import { commandSpec, type CommandSpec } from "../adapters/platform/process.ts";
+import type { HostAdapter, HostChildRunResult, StartBackgroundChildRequest, StartRootSessionRequest } from "../types/host.ts";
+import type {
+  DomainDriver,
+  DomainDriverContext,
+  FinalizeWorkerArtifactInput,
+  PullRequestResult,
+  ReleaseResult,
+  ReleaseVerifiedItemInput,
+  StagePreparation,
+} from "./domain-driver.ts";
+
+export interface SoftwareDevMetrics {
+  software_dev_branch_reuse_cases: number;
+  software_dev_retryable_effect_failures: number;
+  software_dev_malformed_artifacts_rejected: number;
+  software_dev_completed_reversals: number;
+  software_dev_driver_live_completed: number;
+  software_dev_driver_secret_leaks: number;
+  software_dev_driver_shell_fallbacks: number;
+}
+
+export interface SoftwareDevWorker {
+  runImplementation(input: SoftwareDevWorkerInput): Promise<SoftwareDevWorkerResult>;
+  runVerification(input: SoftwareDevVerificationInput): Promise<SoftwareDevWorkerResult>;
+  dispose?(): Promise<void>;
+}
+
+export interface SoftwareDevWorkerInput {
+  issue_number: number;
+  issue_url: string;
+  repo: string;
+  branch: string;
+  worktree_path?: string;
+  fixture_path: string;
+  fixture_content: string;
+  prompt: string;
+}
+
+export interface SoftwareDevVerificationInput {
+  pr_number: number;
+  pr_url: string;
+  expected_fixture_path: string;
+  prompt: string;
+}
+
+export interface SoftwareDevWorkerResult {
+  root_session_id: string;
+  child_run_id: string;
+  session_id?: string;
+  final_response: string;
+  shell_fallbacks: 0;
+}
+
+export interface SoftwareDevGitHubGateway {
+  createFixtureBranch(input: {
+    branch: string;
+    base: string;
+    path: string;
+    content: string;
+    message: string;
+  }): Promise<{ branch: string; commit_sha: string }>;
+  readBranchCommit(input: { branch: string }): Promise<{ branch: string; commit_sha: string }>;
+  createPullRequest(input: {
+    title: string;
+    head: string;
+    base: string;
+    body: string;
+  }): Promise<{ number: number; html_url: string }>;
+  createOrReusePullRequest?(input: {
+    title: string;
+    head: string;
+    base: string;
+    body: string;
+  }): Promise<{ number: number; html_url: string; reused?: boolean }>;
+  mergePullRequest(input: { number: number; commit_title: string }): Promise<{ merged: boolean; sha: string }>;
+  closeIssue(issueNumber: number): Promise<void>;
+}
+
+export interface SoftwareDevWorktree {
+  prepareIssueWorktree(input: { issueNumber: number; slug: string }): Promise<{ path: string; branch: string }>;
+  commitAndPush(input: { worktreePath: string; branch: string; message: string }): Promise<void | { commit_sha?: string; commitSha?: string }>;
+}
+
+export class SoftwareDevRetryableError extends Error {
+  readonly code = "SOFTWARE_DEV_RETRYABLE_EFFECT_FAILURE";
+  readonly cause?: unknown;
+
+  constructor(message: string, cause?: unknown) {
+    super(message);
+    this.name = "SoftwareDevRetryableError";
+    this.cause = cause;
+  }
+}
+
+export class QueuedHostSessionBridge implements HostAdapter {
+  private readonly queue: Array<{ rootSessionId: string; childRunId: string; sessionId: string }> = [];
+  private pending: { rootSessionId: string; childRunId: string; sessionId: string } | undefined;
+
+  enqueue(run: { rootSessionId: string; childRunId: string; sessionId: string }): void {
+    this.queue.push(run);
+  }
+
+  startRootSession(_request: StartRootSessionRequest): { root_session_id: string } {
+    this.pending = this.queue.shift();
+    if (!this.pending) throw new Error("Live host queue is empty; SDK worker did not produce a root session");
+    return { root_session_id: this.pending.rootSessionId };
+  }
+
+  startBackgroundChild(request: StartBackgroundChildRequest): HostChildRunResult {
+    if (!this.pending) throw new Error("Live host root session was not started before child dispatch");
+    const run = this.pending;
+    this.pending = undefined;
+    return {
+      child_run_id: run.childRunId,
+      root_session_id: request.root_session_id,
+      session_id: run.sessionId,
+      status: "running",
+      agent: request.role.agent,
+      load_skills: request.role.load_skills,
+    };
+  }
+
+  recordHeartbeat(): { status: "recorded" } {
+    return { status: "recorded" };
+  }
+
+  readRootStatus(): { status: "live" } {
+    return { status: "live" };
+  }
+
+  readChildStatus(): { status: string } {
+    return { status: "running" };
+  }
+
+  resumeHint(): string {
+    return "live-sdk-session";
+  }
+
+  capabilities(): string[] {
+    return ["sdk", "root-session", "background-child", "heartbeat"];
+  }
+}
+
+export class SoftwareDevDomainDriver implements DomainDriver {
+  private readonly repo: string;
+  private readonly kind: string;
+  private readonly runId: string;
+  private readonly github: SoftwareDevGitHubGateway;
+  private readonly worker: SoftwareDevWorker;
+  private readonly host: QueuedHostSessionBridge;
+  private readonly metrics: SoftwareDevMetrics;
+  private readonly baseBranch: string;
+  private readonly worktree: SoftwareDevWorktree | undefined;
+  private branch = "";
+  private fixturePath = "";
+  private fixtureContent = "";
+  private worktreePath = "";
+  private prNumber = 0;
+
+  constructor(input: {
+    repo: string;
+    kind: string;
+    runId: string;
+    github: SoftwareDevGitHubGateway;
+    worker: SoftwareDevWorker;
+    host: QueuedHostSessionBridge;
+    metrics: SoftwareDevMetrics;
+    baseBranch?: string;
+    worktree?: SoftwareDevWorktree;
+  }) {
+    this.repo = input.repo;
+    this.kind = input.kind;
+    this.runId = input.runId;
+    this.github = input.github;
+    this.worker = input.worker;
+    this.host = input.host;
+    this.metrics = input.metrics;
+    this.baseBranch = input.baseBranch ?? "main";
+    this.worktree = input.worktree;
+  }
+
+  async prepareStage(input: DomainDriverContext): Promise<StagePreparation> {
+    this.fixturePath = `northstar-production-live/${this.runId}/issue-${input.issue.number}.json`;
+    this.fixtureContent = JSON.stringify({
+      run_id: this.runId,
+      issue_number: input.issue.number,
+      host: this.kind,
+      production_orchestrator: true,
+    }, null, 2);
+    const worktree = this.worktree
+      ? await this.worktree.prepareIssueWorktree({ issueNumber: input.issue.number, slug: input.issue.title })
+      : { path: `live://${this.kind}/${this.runId}`, branch: `${this.runId}-issue-${input.issue.number}` };
+    this.branch = worktree.branch;
+    this.worktreePath = worktree.path;
+    const prompt = buildSoftwareDevPrompt({
+      context: input,
+      worktreePath: this.worktreePath,
+      branch: this.branch,
+      expectedArtifactFields: ["branch", "commit_sha", "changed_files"],
+    });
+    const implementation = await this.worker.runImplementation({
+      issue_number: input.issue.number,
+      issue_url: input.issue.sourceUrl,
+      repo: this.repo,
+      branch: this.branch,
+      worktree_path: this.worktreePath,
+      fixture_path: this.fixturePath,
+      fixture_content: this.fixtureContent,
+      prompt,
+    });
+    validateWorkerOutput(this.kind, "implementation", implementation.final_response, this.metrics);
+    this.metrics.software_dev_driver_shell_fallbacks += implementation.shell_fallbacks;
+    this.host.enqueue({
+      rootSessionId: implementation.root_session_id,
+      childRunId: implementation.child_run_id,
+      sessionId: implementation.session_id ?? implementation.child_run_id,
+    });
+    return { worktreePath: this.worktreePath, branch: this.branch };
+  }
+
+  async finalizeWorkerArtifact(input: FinalizeWorkerArtifactInput): Promise<PullRequestResult> {
+    const branch = this.worktree ? await this.commitPreparedWorktree(input) : await this.ensureFixtureBranch(input);
+    const pullRequestInput = {
+      title: `${this.runId} issue ${input.issue.number}`,
+      head: branch.branch,
+      base: this.baseBranch,
+      body: `Production live E2E PR for ${input.issue.sourceUrl}`,
+    };
+    const pr = await retryable("create pull request", this.metrics, () => this.github.createOrReusePullRequest
+      ? this.github.createOrReusePullRequest(pullRequestInput)
+      : this.github.createPullRequest(pullRequestInput));
+    this.prNumber = pr.number;
+
+    const prompt = buildSoftwareDevPrompt({
+      context: { ...input, stage: { name: "verification" } },
+      worktreePath: (this.worktreePath || (input.runtimeContext.worktree_path as string | undefined)) ?? `live://${this.kind}/${this.runId}`,
+      branch: branch.branch,
+      expectedArtifactFields: ["pr_number", "evidence", "status"],
+    });
+    const verification = await this.worker.runVerification({
+      pr_number: pr.number,
+      pr_url: pr.html_url,
+      expected_fixture_path: this.fixturePath,
+      prompt,
+    });
+    validateWorkerOutput(this.kind, "verification", verification.final_response, this.metrics);
+    this.metrics.software_dev_driver_shell_fallbacks += verification.shell_fallbacks;
+    this.host.enqueue({
+      rootSessionId: verification.root_session_id,
+      childRunId: verification.child_run_id,
+      sessionId: verification.session_id ?? verification.child_run_id,
+    });
+
+    return {
+      prNumber: pr.number,
+      prUrl: pr.html_url,
+      branch: branch.branch,
+      commitSha: branch.commit_sha,
+    };
+  }
+
+  private async commitPreparedWorktree(input: FinalizeWorkerArtifactInput): Promise<{ branch: string; commit_sha: string }> {
+    const branch = this.branch || input.branch;
+    const worktreePath = this.worktreePath || input.runtimeContext.worktree_path as string | undefined;
+    if (!worktreePath) {
+      throw new SoftwareDevRetryableError("Cannot commit software-dev worktree without worktree path");
+    }
+    try {
+      const result = await this.worktree!.commitAndPush({
+        worktreePath,
+        branch,
+        message: `northstar issue ${input.issue.number}: ${input.issue.title}`,
+      });
+      const commitSha = typeof result === "object" && result
+        ? result.commit_sha ?? result.commitSha ?? ""
+        : "";
+      return { branch, commit_sha: commitSha };
+    } catch (error) {
+      this.metrics.software_dev_retryable_effect_failures += 1;
+      throw new SoftwareDevRetryableError("Failed to commit and push worktree", error);
+    }
+  }
+
+  async releaseVerifiedItem(input: ReleaseVerifiedItemInput): Promise<ReleaseResult> {
+    const prNumber = Number(input.releaseMetadata?.prNumber ?? this.prNumber);
+    if (!Number.isInteger(prNumber) || prNumber <= 0) {
+      throw new SoftwareDevRetryableError("Cannot release software-dev item without PR metadata");
+    }
+    const merge = await retryable("merge pull request", this.metrics, () => this.github.mergePullRequest({
+      number: prNumber,
+      commit_title: `${this.runId} production live merge`,
+    }));
+    if (merge.merged) {
+      await retryable("close issue", this.metrics, () => this.github.closeIssue(input.issue.number));
+      this.metrics.software_dev_driver_live_completed += 1;
+    }
+    return {
+      confirmed: merge.merged,
+      mergeSha: merge.sha,
+    };
+  }
+
+  private async ensureFixtureBranch(input: FinalizeWorkerArtifactInput): Promise<{ branch: string; commit_sha: string }> {
+    const branch = this.branch || input.branch;
+    try {
+      return await this.github.createFixtureBranch({
+        branch,
+        base: this.baseBranch,
+        path: this.fixturePath,
+        content: this.fixtureContent,
+        message: `${this.runId} production live fixture`,
+      });
+    } catch (error) {
+      if (error instanceof Error && /Reference already exists/i.test(error.message)) {
+        this.metrics.software_dev_branch_reuse_cases += 1;
+        return await retryable("read existing branch", this.metrics, () => this.github.readBranchCommit({ branch }));
+      }
+      this.metrics.software_dev_retryable_effect_failures += 1;
+      throw new SoftwareDevRetryableError("Failed to create fixture branch", error);
+    }
+  }
+}
+
+export function buildSoftwareDevPrompt(input: {
+  context: DomainDriverContext;
+  worktreePath: string;
+  branch: string;
+  expectedArtifactFields: string[];
+}): string {
+  const template = typeof input.context.role.definition.prompt_template === "string"
+    ? input.context.role.definition.prompt_template
+    : [
+      "Issue title: {{issue_title}}",
+      "Issue body: {{issue_body}}",
+      "Stage: {{stage_name}}",
+      "Role: {{role_name}}",
+      "Worktree path: {{worktree_path}}",
+      "Branch: {{branch}}",
+      "Expected artifact fields: {{expected_artifact_fields}}",
+    ].join("\n");
+
+  return template
+    .replaceAll("{{issue_title}}", input.context.issue.title)
+    .replaceAll("{{issue_body}}", input.context.issue.body)
+    .replaceAll("{{stage_name}}", input.context.stage.name)
+    .replaceAll("{{role_name}}", input.context.role.name)
+    .replaceAll("{{worktree_path}}", input.worktreePath)
+    .replaceAll("{{branch}}", input.branch)
+    .replaceAll("{{expected_artifact_fields}}", input.expectedArtifactFields.join(", "));
+}
+
+export function validateWorkerOutput(kind: string, role: string, finalResponse: string, metrics: SoftwareDevMetrics): void {
+  if (finalResponse.trim().length === 0) {
+    metrics.software_dev_malformed_artifacts_rejected += 1;
+    throw new Error(`${kind} ${role} worker returned an empty response`);
+  }
+  if (/gh[opsu]_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+/i.test(finalResponse)) {
+    metrics.software_dev_malformed_artifacts_rejected += 1;
+    metrics.software_dev_driver_secret_leaks += 1;
+    throw new Error(`${kind} ${role} worker response contained a secret-shaped value`);
+  }
+}
+
+export function createSoftwareDevCommandPlan(input: {
+  projectRoot: string;
+  worktreePath: string;
+  branch: string;
+  baseBranch: string;
+  commitMessage: string;
+}): { commands: CommandSpec[] } {
+  return {
+    commands: [
+      commandSpec("git", ["worktree", "add", "-b", input.branch, input.worktreePath, input.baseBranch]),
+      commandSpec("git", ["-C", input.worktreePath, "add", "-A"]),
+      commandSpec("git", ["-C", input.worktreePath, "commit", "-m", input.commitMessage]),
+      commandSpec("git", ["-C", input.worktreePath, "push", "origin", input.branch]),
+    ],
+  };
+}
+
+function retryable<T>(operation: string, metrics: SoftwareDevMetrics, action: () => Promise<T>): Promise<T> {
+  return action().catch((error) => {
+    metrics.software_dev_retryable_effect_failures += 1;
+    throw new SoftwareDevRetryableError(`Failed to ${operation}`, error);
+  });
+}
