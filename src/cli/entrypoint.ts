@@ -1,7 +1,5 @@
 #!/usr/bin/env node
-import { FakeHostAdapter } from "../adapters/host/fake.ts";
-import { FakeDomainDriver } from "../orchestrator/domain-driver.ts";
-import { createProductionOrchestratorFromConfig } from "../orchestrator/cycle.ts";
+import { createProductionOrchestratorFromDefaultFactory } from "../orchestrator/production-factory.ts";
 import type { BuiltCliCommand } from "./northstar.ts";
 import { buildCliCommand, formatNorthstarHelp, formatNorthstarVersion, formatNorthstarWatchHelp, optionValue, requireOption } from "./northstar.ts";
 import { runWatchCommand } from "./watch-command.ts";
@@ -72,11 +70,10 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   if (["intake", "start", "reconcile", "release", "inspect"].includes(argv[0] ?? "")) {
     const runner = createManualOrchestratorCommandRunner({
       createOrchestrator: async (command) =>
-        createProductionOrchestratorFromConfig({
+        (await createProductionOrchestratorFromDefaultFactory({
           config: command.config,
-          host: new FakeHostAdapter(),
-          domain: new FakeDomainDriver(),
-        }),
+          usage: "cli",
+        })).orchestrator,
     });
     try {
       const result = await runner(argv);

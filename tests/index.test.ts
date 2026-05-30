@@ -27,6 +27,7 @@ import "./orchestrator/domain-registry.test.ts";
 import "./orchestrator/domain-driver.test.ts";
 import "./orchestrator/software-dev-driver.test.ts";
 import "./orchestrator/production-factory.test.ts";
+import "./orchestrator/production-dependencies.test.ts";
 import "./orchestrator/host-dispatch.test.ts";
 import "./orchestrator/issue-flow.test.ts";
 import "./orchestrator/orchestrator-cli.test.ts";

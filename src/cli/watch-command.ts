@@ -1,9 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { FakeHostAdapter } from "../adapters/host/fake.ts";
 import { loadConfig } from "../config/load-config.ts";
-import { createProductionOrchestratorFromConfig } from "../orchestrator/cycle.ts";
-import { FakeDomainDriver } from "../orchestrator/domain-driver.ts";
+import { createProductionOrchestratorFromDefaultFactory } from "../orchestrator/production-factory.ts";
 import { compactWatchLogLine } from "../runtime/watch-logger.ts";
 import { acquireFileWatchWriter } from "../runtime/watch-lock.ts";
 import { createWatchLoop } from "../runtime/watch.ts";
@@ -53,11 +51,10 @@ export async function runWatchCommand(args: string[], io: { log(line: string): v
   try {
     const runner = createWatchOrchestratorRunner({
       runCycle: async () => {
-        const orchestrator = createProductionOrchestratorFromConfig({
+        const orchestrator = (await createProductionOrchestratorFromDefaultFactory({
           config,
-          host: new FakeHostAdapter(),
-          domain: new FakeDomainDriver(),
-        });
+          usage: "watch",
+        })).orchestrator;
         return await orchestrator.runCycle({
           autoRelease: config.runtime.autoRelease,
           maxStarts: config.runtime.developmentCapacity,
