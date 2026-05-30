@@ -37,8 +37,9 @@ export function diagnoseRecovery(input = {}) {
 
   const issues = Array.isArray(input.issues) ? input.issues : input.issue ? [input.issue] : [];
   const now = normalizeNow(input.now);
+  const configPath = normalizeConfigPath(input.configPath);
 
-  return issues.flatMap((issue) => diagnoseIssue(issue, now));
+  return issues.flatMap((issue) => diagnoseIssue(issue, now, configPath));
 }
 
 export function recoveryReport(input) {
@@ -53,7 +54,7 @@ export function recoveryReport(input) {
   if (isSimpleRecoveryInput(input)) {
     const diagnosis = diagnoseSimpleInput(input);
     return {
-      text: recoveryReportText(diagnosis, commandPlan("inspect", diagnosis.issue)),
+      text: recoveryReportText(diagnosis, commandPlan("inspect", diagnosis.issue, [], normalizeConfigPath(input.configPath))),
       diagnoses: [diagnosis],
     };
   }
@@ -69,6 +70,7 @@ export function recoveryReport(input) {
 function diagnoseSimpleInput(input) {
   const issueNumber = input.issue ?? input.issue_number ?? "unknown";
   const state = String(input.lifecycle ?? input.lifecycle_state ?? input.state ?? "unknown");
+  const configPath = normalizeConfigPath(input.configPath);
 
   if (state === "quarantined" && input.leaseExpired === true) {
     return newSimpleDiagnosis({
@@ -76,7 +78,7 @@ function diagnoseSimpleInput(input) {
       state,
       diagnosis: "expired lease",
       action: "resume",
-      commandPlan: commandPlan("resume", issueNumber),
+      commandPlan: commandPlan("resume", issueNumber, [], configPath),
     });
   }
 
@@ -86,7 +88,7 @@ function diagnoseSimpleInput(input) {
       state,
       diagnosis: "failed",
       action: "inspect",
-      commandPlan: commandPlan("inspect", issueNumber),
+      commandPlan: commandPlan("inspect", issueNumber, [], configPath),
     });
   }
 
@@ -96,7 +98,7 @@ function diagnoseSimpleInput(input) {
       state,
       diagnosis: "retryable projection",
       action: "projection_retry",
-      commandPlan: commandPlan("reconcile", issueNumber),
+      commandPlan: commandPlan("reconcile", issueNumber, [], configPath),
     });
   }
 
@@ -106,7 +108,7 @@ function diagnoseSimpleInput(input) {
       state,
       diagnosis: "branch without pr",
       action: "create_pr",
-      commandPlan: commandPlan("start", issueNumber),
+      commandPlan: commandPlan("start", issueNumber, [], configPath),
     });
   }
 
@@ -116,7 +118,7 @@ function diagnoseSimpleInput(input) {
       state,
       diagnosis: "pr without runtime metadata",
       action: "update_runtime_metadata",
-      commandPlan: commandPlan("reconcile", issueNumber),
+      commandPlan: commandPlan("reconcile", issueNumber, [], configPath),
     });
   }
 
@@ -126,7 +128,7 @@ function diagnoseSimpleInput(input) {
       state,
       diagnosis: "verified auto release",
       action: "release",
-      commandPlan: commandPlan("release", issueNumber),
+      commandPlan: commandPlan("release", issueNumber, [], configPath),
     });
   }
 
@@ -140,7 +142,7 @@ function diagnoseSimpleInput(input) {
     requiresConfirmation: false,
     action: "inspect",
     ...recoveryRiskForAction("inspect"),
-    commandPlan: commandPlan("inspect", issueNumber),
+    commandPlan: commandPlan("inspect", issueNumber, [], configPath),
   };
 }
 
@@ -228,7 +230,7 @@ function isSimpleRecoveryInput(input) {
     );
 }
 
-function diagnoseIssue(issue, now) {
+function diagnoseIssue(issue, now, configPath) {
   if (!issue || typeof issue !== "object") {
     return [];
   }
@@ -244,7 +246,7 @@ function diagnoseIssue(issue, now) {
       state,
       diagnosis: "quarantined_expired_lease",
       action: "resume",
-      commandPlan: commandPlan("resume", issueNumber),
+      commandPlan: commandPlan("resume", issueNumber, [], configPath),
       detail: "Quarantined issue has an expired owner lease and needs an operator-confirmed resume.",
     }));
   }
@@ -255,7 +257,7 @@ function diagnoseIssue(issue, now) {
       state,
       diagnosis: "failed",
       action: "inspect",
-      commandPlan: commandPlan("inspect", issueNumber),
+      commandPlan: commandPlan("inspect", issueNumber, [], configPath),
       detail: "Issue is terminally failed; inspect before selecting a recovery path.",
     }));
   }
@@ -266,7 +268,7 @@ function diagnoseIssue(issue, now) {
       state,
       diagnosis: "retryable_projection_failure",
       action: "reconcile",
-      commandPlan: commandPlan("reconcile", issueNumber, ["--projection", String(projection.projection_target)]),
+      commandPlan: commandPlan("reconcile", issueNumber, ["--projection", String(projection.projection_target)], configPath),
       detail: `Projection ${String(projection.projection_target)} failed and is ready for retry.`,
     }));
   }
@@ -277,7 +279,7 @@ function diagnoseIssue(issue, now) {
       state,
       diagnosis: "branch_without_pr",
       action: "create_pr",
-      commandPlan: commandPlan("start", issueNumber),
+      commandPlan: commandPlan("start", issueNumber, [], configPath),
       detail: "Issue branch exists without an associated pull request.",
     }));
   }
@@ -289,7 +291,7 @@ function diagnoseIssue(issue, now) {
       state,
       diagnosis: "pr_without_runtime_metadata",
       action: "update_runtime_metadata",
-      commandPlan: commandPlan("reconcile", issueNumber, ["--pr", String(prNumber)]),
+      commandPlan: commandPlan("reconcile", issueNumber, ["--pr", String(prNumber)], configPath),
       detail: "Pull request exists but runtime metadata does not record it.",
     }));
   }
@@ -301,7 +303,7 @@ function diagnoseIssue(issue, now) {
       state,
       diagnosis: "verified_auto_release",
       action: "release",
-      commandPlan: commandPlan("release", issueNumber, releasePrNumber === undefined ? [] : ["--pr", String(releasePrNumber)]),
+      commandPlan: commandPlan("release", issueNumber, releasePrNumber === undefined ? [] : ["--pr", String(releasePrNumber)], configPath),
       detail: "Issue is verified with auto-release enabled.",
     }));
   }
@@ -321,8 +323,12 @@ function newDiagnosis({ issueNumber, state, diagnosis, action, commandPlan, deta
   };
 }
 
-function commandPlan(intent, issueNumber, extraArgs = []) {
-  const argv = ["northstar", intent, "--issue", String(issueNumber), ...extraArgs];
+function commandPlan(intent, issueNumber, extraArgs = [], configPath) {
+  const argv = ["northstar", intent];
+  if (configPath) {
+    argv.push("--config", configPath);
+  }
+  argv.push("--issue", String(issueNumber), ...extraArgs);
   return {
     argv,
     text: argv.join(" "),
@@ -335,6 +341,10 @@ function normalizeIssueNumber(issue) {
 
 function normalizeNow(now) {
   return typeof now === "string" && !Number.isNaN(Date.parse(now)) ? now : defaultNow;
+}
+
+function normalizeConfigPath(configPath) {
+  return typeof configPath === "string" && configPath.trim() !== "" ? configPath : ".northstar.yaml";
 }
 
 function objectOrEmpty(value) {

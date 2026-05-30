@@ -18,6 +18,10 @@ export function parseRenderConfigArgs(args) {
       parsed.confirmed = true;
       continue;
     }
+    if (arg === "--overwrite-existing") {
+      parsed.allowOverwrite = true;
+      continue;
+    }
     if (arg === "--json") {
       continue;
     }
@@ -49,7 +53,12 @@ if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.a
     const options = parseRenderConfigArgs(process.argv.slice(2));
     const draft = await renderConfigFromCwd(options);
     const writeResult = options.write
-      ? await maybeWriteConfig({ path: draft.path, content: draft.content, confirmed: options.confirmed })
+      ? await maybeWriteConfig({
+        path: draft.path,
+        content: draft.content,
+        confirmed: options.confirmed,
+        allowOverwrite: options.allowOverwrite,
+      })
       : { path: draft.path, wrote: false };
 
     console.log(JSON.stringify({ ...draft, ...writeResult }, null, 2));

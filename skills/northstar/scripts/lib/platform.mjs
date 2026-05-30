@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { cp, mkdtemp, rename, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import path from "node:path";
 
 export function globalSkillDirForHome({ platform = process.platform, home }) {
@@ -54,6 +54,7 @@ export function runCommand(spec, options = {}) {
 export async function copyDirectoryOverwrite(source, target, options = {}) {
   const fs = {
     cp,
+    mkdir,
     mkdtemp,
     rename,
     rm,
@@ -68,6 +69,7 @@ export async function copyDirectoryOverwrite(source, target, options = {}) {
       // Cleanup must not mask the copy or rename failure that triggered it.
     }
   };
+  await fs.mkdir(parent, { recursive: true });
   let replacement = await fs.mkdtemp(path.join(parent, `.${name}.tmp-`));
   let backup;
   let backupActive = false;

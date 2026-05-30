@@ -11,6 +11,49 @@ const doctorWrapper = resolve("skills/northstar/scripts/doctor.mjs");
 const execFileAsync = promisify(execFile);
 
 type CommandSpec = { command: string; args?: string[] };
+const validConsumerConfig = [
+  'schema_version: "1.1"',
+  "project:",
+  "  name: consumer",
+  "  root: /consumer",
+  "runtime:",
+  "  db_path: .northstar/runtime/control-plane.sqlite3",
+  "  host_adapter: codex",
+  "  development_capacity: 1",
+  "  release_capacity: 1",
+  "  heartbeat_interval_seconds: 30",
+  "  lease_timeout_seconds: 600",
+  "  child_timeout_seconds: 7200",
+  "  auto_release: true",
+  "  session_scope: stage_root",
+  "workflow:",
+  "  package: builtin",
+  "  id: issue_to_pr_release",
+  '  version: "1.0"',
+  "github:",
+  "  repo: owner/repo",
+  "  intake:",
+  "    enabled: true",
+  "    label: northstar:ready",
+  "  sync:",
+  "    enabled: true",
+  "    retry_backoff_seconds:",
+  "      - 30",
+  "  project:",
+  "    enabled: false",
+  "git:",
+  "  base_branch: main",
+  "  worktrees_dir: .northstar/runtime/worktrees",
+  "  sync_worktree_dir: .northstar/runtime/sync-worktrees/main",
+  "policy:",
+  "  github_sync_blocks_lifecycle: false",
+  "  quarantine_requires_operator: true",
+].join("\n");
+
+const projectConsumerConfig = validConsumerConfig.replace(
+  "  project:\n    enabled: false",
+  "  project:\n    enabled: true\n    project_id: PROJECT_NODE_ID",
+);
 
 function byId(result: { checks: Array<{ id: string }> }, id: string) {
   const check = result.checks.find((item) => item.id === id);
@@ -41,7 +84,20 @@ test("northstar skill doctor reports platform, node sqlite, git, gh, northstar C
 
   assert.deepEqual(
     result.checks.map((check: { id: string }) => check.id),
-    ["platform", "node_sqlite", "git", "gh", "github_credential", "northstar_root", "northstar_cli", "sdk"],
+    [
+      "platform",
+      "node_sqlite",
+      "git",
+      "gh",
+      "github_credential",
+      "northstar_root",
+      "northstar_cli",
+      "sdk",
+      "config",
+      "github_repo_access",
+      "github_ready_label",
+      "github_project",
+    ],
   );
   assert.equal(byId(result, "platform").status, "ok");
   assert.equal(byId(result, "node_sqlite").status, "ok");
@@ -62,6 +118,143 @@ test("northstar skill doctor reports platform, node sqlite, git, gh, northstar C
     skill_doctor_northstar_cli_checked: 1,
     skill_doctor_sdk_checked: 1,
   });
+});
+
+test("northstar skill doctor accepts gh auth token fallback and checks consumer config", async () => {
+  const { runDoctor } = await import(doctorLib);
+  const commands: Array<{ spec: CommandSpec; cwd?: string }> = [];
+
+  const result = await runDoctor({
+    cwd: "/consumer",
+    env: { NORTHSTAR_ROOT: "/northstar" },
+    importModule: async () => ({}),
+    fileExists: async (path: string) => path === "/northstar/package.json" || path === "/consumer/.northstar.yaml",
+    readFile: async (path: string) => {
+      assert.equal(path, "/consumer/.northstar.yaml");
+      return validConsumerConfig;
+    },
+    runCommand: async (spec: CommandSpec, options: { cwd?: string } = {}) => {
+      commands.push({ spec, cwd: options.cwd });
+      if (spec.command === "gh" && spec.args?.join(" ") === "auth token") {
+        return { exitCode: 0, stdout: "gho_secret-fallback-token\n", stderr: "" };
+      }
+      if (spec.command === "gh" && spec.args?.[0] === "repo") {
+        return { exitCode: 0, stdout: '{"nameWithOwner":"owner/repo"}', stderr: "" };
+      }
+      if (spec.command === "gh" && spec.args?.[0] === "label") {
+        return { exitCode: 0, stdout: '[{"name":"northstar:ready"}]', stderr: "" };
+      }
+      return { exitCode: 0, stdout: "ok", stderr: "" };
+    },
+  });
+
+  assert.equal(byId(result, "github_credential").status, "ok");
+  assert.match(byId(result, "github_credential").message, /gh auth token fallback/);
+  assert.equal(byId(result, "config").status, "ok");
+  assert.equal(byId(result, "github_repo_access").status, "ok");
+  assert.equal(byId(result, "github_ready_label").status, "ok");
+  assert.equal(byId(result, "github_project").status, "skipped");
+  assert.equal(result.ready, true);
+  assert.doesNotMatch(JSON.stringify(result), /gho_secret-fallback-token/);
+  assert.ok(commands.some(({ spec }) => spec.command === "gh" && spec.args?.join(" ") === "auth token"));
+});
+
+test("northstar skill doctor reports missing consumer config as not ready", async () => {
+  const { runDoctor } = await import(doctorLib);
+
+  const result = await runDoctor({
+    cwd: "/consumer",
+    env: { GITHUB_TOKEN: "ghp_secret-token", NORTHSTAR_ROOT: "/northstar" },
+    importModule: async () => ({}),
+    fileExists: async (path: string) => path === "/northstar/package.json",
+    runCommand: async () => ({ exitCode: 0, stdout: "ok", stderr: "" }),
+  });
+
+  assert.equal(byId(result, "config").status, "missing");
+  assert.equal(byId(result, "config").code, "NORTHSTAR_CONFIG_MISSING");
+  assert.equal(byId(result, "github_repo_access").status, "skipped");
+  assert.equal(result.ready, false);
+});
+
+test("northstar skill doctor rejects incomplete consumer config as invalid", async () => {
+  const { runDoctor } = await import(doctorLib);
+
+  const result = await runDoctor({
+    cwd: "/consumer",
+    env: { GITHUB_TOKEN: "ghp_secret-token", NORTHSTAR_ROOT: "/northstar" },
+    importModule: async () => ({}),
+    fileExists: async (path: string) => path === "/northstar/package.json" || path === "/consumer/.northstar.yaml",
+    readFile: async () => [
+      'schema_version: "1.1"',
+      "github:",
+      "  repo: owner/repo",
+    ].join("\n"),
+    runCommand: async () => ({ exitCode: 0, stdout: "ok", stderr: "" }),
+  });
+
+  assert.equal(byId(result, "config").status, "invalid");
+  assert.equal(byId(result, "config").code, "NORTHSTAR_CONFIG_INVALID");
+  assert.match(byId(result, "config").message, /Missing required config fields/);
+  assert.equal(byId(result, "github_repo_access").status, "skipped");
+  assert.equal(result.ready, false);
+});
+
+test("northstar skill doctor verifies configured GitHub Project access", async () => {
+  const { runDoctor } = await import(doctorLib);
+  const commands: Array<CommandSpec> = [];
+
+  const result = await runDoctor({
+    cwd: "/consumer",
+    env: { GITHUB_TOKEN: "ghp_secret-token", NORTHSTAR_ROOT: "/northstar" },
+    importModule: async () => ({}),
+    fileExists: async (path: string) => path === "/northstar/package.json" || path === "/consumer/.northstar.yaml",
+    readFile: async () => projectConsumerConfig,
+    runCommand: async (spec: CommandSpec) => {
+      commands.push(spec);
+      if (spec.command === "gh" && spec.args?.[0] === "repo") {
+        return { exitCode: 0, stdout: '{"nameWithOwner":"owner/repo"}', stderr: "" };
+      }
+      if (spec.command === "gh" && spec.args?.[0] === "label") {
+        return { exitCode: 0, stdout: '[{"name":"northstar:ready"}]', stderr: "" };
+      }
+      if (spec.command === "gh" && spec.args?.join(" ").includes("PROJECT_NODE_ID")) {
+        return { exitCode: 0, stdout: '{"data":{"node":{"id":"PROJECT_NODE_ID","title":"Northstar"}}}', stderr: "" };
+      }
+      return { exitCode: 0, stdout: "ok", stderr: "" };
+    },
+  });
+
+  assert.equal(byId(result, "github_project").status, "ok");
+  assert.ok(commands.some((spec) => spec.command === "gh" && spec.args?.[0] === "api" && spec.args?.includes("graphql")));
+  assert.equal(result.ready, true);
+});
+
+test("northstar skill doctor rejects GitHub Project GraphQL responses without a project node", async () => {
+  const { runDoctor } = await import(doctorLib);
+
+  const result = await runDoctor({
+    cwd: "/consumer",
+    env: { GITHUB_TOKEN: "ghp_secret-token", NORTHSTAR_ROOT: "/northstar" },
+    importModule: async () => ({}),
+    fileExists: async (path: string) => path === "/northstar/package.json" || path === "/consumer/.northstar.yaml",
+    readFile: async () => projectConsumerConfig,
+    runCommand: async (spec: CommandSpec) => {
+      if (spec.command === "gh" && spec.args?.[0] === "repo") {
+        return { exitCode: 0, stdout: '{"nameWithOwner":"owner/repo"}', stderr: "" };
+      }
+      if (spec.command === "gh" && spec.args?.[0] === "label") {
+        return { exitCode: 0, stdout: '[{"name":"northstar:ready"}]', stderr: "" };
+      }
+      if (spec.command === "gh" && spec.args?.[0] === "api") {
+        return { exitCode: 0, stdout: '{"data":{"node":null}}', stderr: "" };
+      }
+      return { exitCode: 0, stdout: "ok", stderr: "" };
+    },
+  });
+
+  assert.equal(byId(result, "github_project").status, "missing");
+  assert.equal(byId(result, "github_project").code, "NORTHSTAR_GITHUB_PROJECT_ACCESS_MISSING");
+  assert.equal(result.ready, false);
 });
 
 test("northstar skill doctor checks github credential ok when GITHUB_TOKEN is present", async () => {
@@ -101,7 +294,7 @@ test("northstar skill doctor redacts secrets and reports missing GitHub credenti
 
   assert.equal(byId(result, "github_credential").status, "missing");
   assert.equal(byId(result, "github_credential").code, "NORTHSTAR_GITHUB_CREDENTIAL_MISSING");
-  assert.match(byId(result, "github_credential").message, /GITHUB_TOKEN is not set/);
+  assert.match(byId(result, "github_credential").message, /GitHub credential unavailable/);
   assert.doesNotMatch(JSON.stringify(result), /ghp_secret|gho_secret|ghu_secret|ghs_secret|github_pat_secret|sk-secret/);
   assert.match(JSON.stringify(result), /\[REDACTED\]/);
 });
@@ -134,7 +327,12 @@ test("northstar skill doctor treats blank GitHub token as missing", async () => 
     env: { GITHUB_TOKEN: "   " },
     importModule: async () => ({}),
     fileExists: async () => false,
-    runCommand: async () => ({ exitCode: 0, stdout: "ok", stderr: "" }),
+    runCommand: async (spec: CommandSpec) => {
+      if (spec.command === "gh" && spec.args?.join(" ") === "auth token") {
+        return { exitCode: 1, stdout: "", stderr: "not logged in" };
+      }
+      return { exitCode: 0, stdout: "ok", stderr: "" };
+    },
   });
 
   const credential = byId(result, "github_credential");

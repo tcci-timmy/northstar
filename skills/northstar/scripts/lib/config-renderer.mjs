@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const GITHUB_REPO_REQUIRED_ERROR = "NORTHSTAR_CONFIG_RENDER_GITHUB_REPO_REQUIRED";
+export const EXISTING_CONFIG_ERROR = "NORTHSTAR_CONFIG_RENDER_EXISTING_CONFIG";
 
 export async function loadTemplate(path) {
   return readFile(path, "utf8");
@@ -52,9 +53,13 @@ export async function renderNorthstarConfigDraft(input) {
   };
 }
 
-export async function maybeWriteConfig({ path, content, confirmed }) {
+export async function maybeWriteConfig({ path, content, confirmed, allowOverwrite = false }) {
   if (!confirmed) {
     return { path, wrote: false };
+  }
+
+  if (!allowOverwrite && await pathExists(path)) {
+    throw newNorthstarConfigRenderError(EXISTING_CONFIG_ERROR);
   }
 
   await mkdir(dirname(path), { recursive: true });
@@ -62,7 +67,7 @@ export async function maybeWriteConfig({ path, content, confirmed }) {
   return { path, wrote: true };
 }
 
-export async function renderConfigFromCwd({ cwd, githubRepo, baseBranch = "main" } = {}) {
+export async function renderConfigFromCwd({ cwd, githubRepo, baseBranch } = {}) {
   const projectRoot = resolve(cwd ?? process.cwd());
   const repo = githubRepo === undefined
     ? await readGitHubRepo(projectRoot)
@@ -71,13 +76,19 @@ export async function renderConfigFromCwd({ cwd, githubRepo, baseBranch = "main"
     throw newNorthstarConfigRenderError(GITHUB_REPO_REQUIRED_ERROR);
   }
 
-  return renderNorthstarConfigDraft({
-    path: resolve(projectRoot, ".northstar.yaml"),
+  const configPath = resolve(projectRoot, ".northstar.yaml");
+  const draft = await renderNorthstarConfigDraft({
+    path: configPath,
     projectName: basename(projectRoot),
     projectRoot,
     githubRepo: repo,
-    baseBranch,
+    baseBranch: baseBranch ?? await readDefaultBranch(projectRoot) ?? "main",
   });
+
+  return {
+    ...draft,
+    skill_bootstrap_existing_config_detected: await pathExists(configPath) ? 1 : 0,
+  };
 }
 
 function normalizeGitHubRepo(repo) {
@@ -109,10 +120,29 @@ async function readGitHubRepo(cwd) {
   return parseGitHubRemote(remote);
 }
 
+async function readDefaultBranch(cwd) {
+  const remoteHead = await runGit(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], cwd);
+  const remoteBranch = remoteHead?.trim().replace(/^origin\//, "");
+  if (remoteBranch) {
+    return remoteBranch;
+  }
+
+  return undefined;
+}
+
 async function runGit(args, cwd) {
   return new Promise((resolveOutput) => {
     execFile("git", args, { cwd, encoding: "utf8" }, (error, stdout) => {
       resolveOutput(error ? undefined : stdout);
     });
   });
+}
+
+async function pathExists(path) {
+  try {
+    await access(path);
+    return true;
+  } catch {
+    return false;
+  }
 }

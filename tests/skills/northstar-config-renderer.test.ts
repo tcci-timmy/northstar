@@ -138,6 +138,41 @@ test("northstar config renderer discovers repo from local origin inside a git re
   }
 });
 
+test("northstar config renderer detects remote default branch when baseBranch is omitted", async () => {
+  const { renderConfigFromCwd } = await import(configRendererModule);
+  const dir = await mkdtemp(join(tmpdir(), "northstar-config-renderer-branch-"));
+
+  try {
+    await git(dir, ["init"]);
+    await git(dir, ["config", "--local", "remote.origin.url", "https://github.com/owner/repo.git"]);
+    await git(dir, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"]);
+
+    const draft = await renderConfigFromCwd({ cwd: dir });
+
+    assert.match(draft.content, /base_branch: trunk/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("northstar config renderer does not use current feature branch as default branch", async () => {
+  const { renderConfigFromCwd } = await import(configRendererModule);
+  const dir = await mkdtemp(join(tmpdir(), "northstar-config-renderer-feature-branch-"));
+
+  try {
+    await git(dir, ["init"]);
+    await git(dir, ["checkout", "-b", "feature/northstar"]);
+    await git(dir, ["config", "--local", "remote.origin.url", "https://github.com/owner/repo.git"]);
+
+    const draft = await renderConfigFromCwd({ cwd: dir });
+
+    assert.match(draft.content, /base_branch: main/);
+    assert.doesNotMatch(draft.content, /base_branch: feature\/northstar/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("northstar config renderer rejects malformed explicit githubRepo inside a git repo", async () => {
   const { renderConfigFromCwd } = await import(configRendererModule);
   const dir = await mkdtemp(join(tmpdir(), "northstar-config-renderer-invalid-explicit-origin-"));
@@ -280,6 +315,33 @@ test("northstar config renderer maybeWriteConfig skips when confirmed false and 
     const written = await maybeWriteConfig({ path: configPath, content: "written", confirmed: true });
     assert.deepEqual(written, { path: configPath, wrote: true });
     assert.equal(await readFile(configPath, "utf8"), "written");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("northstar config renderer refuses to overwrite existing config unless explicitly allowed", async () => {
+  const { maybeWriteConfig } = await import(configRendererModule);
+  const dir = await mkdtemp(join(tmpdir(), "northstar-config-renderer-existing-"));
+  const configPath = join(dir, ".northstar.yaml");
+
+  try {
+    await writeFile(configPath, "existing", "utf8");
+
+    await assert.rejects(
+      () => maybeWriteConfig({ path: configPath, content: "new", confirmed: true }),
+      /NORTHSTAR_CONFIG_RENDER_EXISTING_CONFIG/,
+    );
+    assert.equal(await readFile(configPath, "utf8"), "existing");
+
+    const written = await maybeWriteConfig({
+      path: configPath,
+      content: "new",
+      confirmed: true,
+      allowOverwrite: true,
+    });
+    assert.deepEqual(written, { path: configPath, wrote: true });
+    assert.equal(await readFile(configPath, "utf8"), "new");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

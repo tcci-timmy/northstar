@@ -54,7 +54,34 @@ test("northstar recovery diagnoses failed issues", async () => {
   const diagnoses = diagnoseRecovery({ issue: issue({ lifecycle_state: "failed" }), now });
 
   assert.equal(diagnoses[0].diagnosis, "failed");
-  assert.equal(diagnoses[0].commandPlan.text, "northstar inspect --issue 42");
+  assert.equal(diagnoses[0].commandPlan.text, "northstar inspect --config .northstar.yaml --issue 42");
+});
+
+test("northstar recovery command plans always include default config path", async () => {
+  const { diagnoseRecovery, recoveryReport } = await import(recoveryModule);
+
+  const [diagnosis] = diagnoseRecovery({ issue: issue({ lifecycle_state: "failed" }), now });
+  const report = recoveryReport({ issue: 42, lifecycle: "quarantined", leaseExpired: true });
+
+  assert.equal(diagnosis.commandPlan.text, "northstar inspect --config .northstar.yaml --issue 42");
+  assert.match(report.text, /precheck_command: northstar inspect --config \.northstar\.yaml --issue 42/);
+  assert.match(report.text, /recovery_command: northstar resume --config \.northstar\.yaml --issue 42/);
+});
+
+test("northstar recovery command plans include explicit config path when provided", async () => {
+  const { diagnoseRecovery, recoveryReport } = await import(recoveryModule);
+  const configPath = "/repo/.northstar.yaml";
+
+  const [diagnosis] = diagnoseRecovery({
+    issue: issue({ lifecycle_state: "failed" }),
+    configPath,
+    now,
+  });
+  const report = recoveryReport({ issue: 42, lifecycle: "quarantined", leaseExpired: true, configPath });
+
+  assert.equal(diagnosis.commandPlan.text, "northstar inspect --config /repo/.northstar.yaml --issue 42");
+  assert.match(report.text, /precheck_command: northstar inspect --config \/repo\/\.northstar\.yaml --issue 42/);
+  assert.match(report.text, /recovery_command: northstar resume --config \/repo\/\.northstar\.yaml --issue 42/);
 });
 
 test("northstar recovery diagnoses retryable projection failures", async () => {
@@ -79,7 +106,7 @@ test("northstar recovery diagnoses retryable projection failures", async () => {
 
   assert.equal(diagnoses[0].diagnosis, "retryable_projection_failure");
   assert.equal(diagnoses[0].confirmation, "auto");
-  assert.equal(diagnoses[0].commandPlan.text, "northstar reconcile --issue 42 --projection github_project");
+  assert.equal(diagnoses[0].commandPlan.text, "northstar reconcile --config .northstar.yaml --issue 42 --projection github_project");
 });
 
 test("northstar recovery diagnoses branch-without-PR", async () => {
@@ -133,7 +160,7 @@ test("northstar recovery diagnoses verified auto-release", async () => {
 
   assert.equal(diagnoses[0].diagnosis, "verified_auto_release");
   assert.equal(diagnoses[0].confirmation, "confirm");
-  assert.equal(diagnoses[0].commandPlan.text, "northstar release --issue 42 --pr 108");
+  assert.equal(diagnoses[0].commandPlan.text, "northstar release --config .northstar.yaml --issue 42 --pr 108");
 });
 
 test("northstar recovery detects all six canonical recovery cases", async () => {
@@ -195,7 +222,7 @@ test("northstar recovery supports simple raw recovery inputs", async () => {
   assert.equal(cases[0].message, "expired lease");
   assert.equal(cases[0].detected, true);
   assert.equal(cases[0].requiresConfirmation, true);
-  assert.equal(cases[0].commandPlan.text, "northstar resume --issue 1");
+  assert.equal(cases[0].commandPlan.text, "northstar resume --config .northstar.yaml --issue 1");
   assert.equal(cases[2].requiresConfirmation, false);
 });
 
@@ -242,7 +269,7 @@ test("northstar recovery report includes issue state diagnosis gate and command 
   assert.match(report.text, /State: quarantined/);
   assert.match(report.text, /Diagnosis: quarantined_expired_lease/);
   assert.match(report.text, /Confirmation: confirm/);
-  assert.match(report.text, /Command Plan: northstar resume --issue 42/);
+  assert.match(report.text, /Command Plan: northstar resume --config \.northstar\.yaml --issue 42/);
 });
 
 test("northstar recovery report accepts simple raw input directly", async () => {
@@ -257,7 +284,7 @@ test("northstar recovery report accepts simple raw input directly", async () => 
   assert.match(report.text, /state: quarantined/);
   assert.match(report.text, /diagnosis: expired lease/);
   assert.match(report.text, /requires_confirmation: yes/);
-  assert.match(report.text, /northstar inspect --issue 123/);
+  assert.match(report.text, /northstar inspect --config \.northstar\.yaml --issue 123/);
 });
 
 test("northstar recovery report preserves simple diagnosis objects", async () => {
@@ -271,7 +298,7 @@ test("northstar recovery report preserves simple diagnosis objects", async () =>
   assert.equal(report.diagnoses[0], diagnosis);
   assert.equal(report.diagnoses[0].diagnosis, diagnosis.diagnosis);
   assert.deepEqual(report.diagnoses[0].commandPlan, diagnosis.commandPlan);
-  assert.match(report.text, /Command Plan: northstar resume --issue 1/);
+  assert.match(report.text, /Command Plan: northstar resume --config \.northstar\.yaml --issue 1/);
 });
 
 test("northstar recovery report text aligns simple raw precheck and recovery commands", async () => {
@@ -279,9 +306,9 @@ test("northstar recovery report text aligns simple raw precheck and recovery com
 
   const report = recoveryReport({ issue: 123, lifecycle: "quarantined", leaseExpired: true });
 
-  assert.match(report.text, /precheck_command: northstar inspect --issue 123/);
-  assert.match(report.text, /recovery_command: northstar resume --issue 123/);
-  assert.equal(report.diagnoses[0].commandPlan.text, "northstar resume --issue 123");
+  assert.match(report.text, /precheck_command: northstar inspect --config \.northstar\.yaml --issue 123/);
+  assert.match(report.text, /recovery_command: northstar resume --config \.northstar\.yaml --issue 123/);
+  assert.equal(report.diagnoses[0].commandPlan.text, "northstar resume --config .northstar.yaml --issue 123");
   assert.match(report.text, new RegExp(`recovery_command: ${report.diagnoses[0].commandPlan.text}`));
 });
 
@@ -305,7 +332,7 @@ test("northstar recovery report accepts hydrated raw issue wrappers", async () =
   assert.match(report.text, /Issue: 42/);
   assert.match(report.text, /State: quarantined/);
   assert.match(report.text, /Diagnosis: quarantined_expired_lease/);
-  assert.match(report.text, /Command Plan: northstar resume --issue 42/);
+  assert.match(report.text, /Command Plan: northstar resume --config \.northstar\.yaml --issue 42/);
 });
 
 test("northstar recovery report returns stable shape for diagnosis objects", async () => {
@@ -319,5 +346,5 @@ test("northstar recovery report returns stable shape for diagnosis objects", asy
   assert.equal(report.diagnoses[0], diagnosis);
   assert.match(report.text, /Issue: 42/);
   assert.match(report.text, /Diagnosis: failed/);
-  assert.match(report.text, /Command Plan: northstar inspect --issue 42/);
+  assert.match(report.text, /Command Plan: northstar inspect --config \.northstar\.yaml --issue 42/);
 });
