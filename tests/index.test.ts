@@ -14,5 +14,6 @@ import "./runtime/engine-cycle.test.ts";
 import "./runtime/repair-inspect.test.ts";
 import "./intake/intake.test.ts";
 import "./adapters/adapters.test.ts";
+import "./orchestrator/dependencies.test.ts";
 import "./spec/spec-compliance.test.ts";
 import "./coverage/coverage-config.test.ts";
