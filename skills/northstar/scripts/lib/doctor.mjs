@@ -97,7 +97,9 @@ export async function runDoctor(options = {}) {
   if (env.GITHUB_TOKEN) {
     checks.push(okCheck("github_credential", "GITHUB_TOKEN is set"));
   } else {
-    checks.push(problemCheck("github_credential", "missing", "GITHUB_TOKEN is not set"));
+    checks.push(problemCheck("github_credential", "missing", "GITHUB_TOKEN is not set", {
+      code: "NORTHSTAR_GITHUB_CREDENTIAL_MISSING",
+    }));
   }
 
   if (await fileExists(packageJsonPath)) {

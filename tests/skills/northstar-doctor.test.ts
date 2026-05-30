@@ -93,6 +93,7 @@ test("northstar skill doctor redacts secrets and reports missing GitHub credenti
   });
 
   assert.equal(byId(result, "github_credential").status, "missing");
+  assert.equal(byId(result, "github_credential").code, "NORTHSTAR_GITHUB_CREDENTIAL_MISSING");
   assert.match(byId(result, "github_credential").message, /GITHUB_TOKEN is not set/);
   assert.doesNotMatch(JSON.stringify(result), /ghp_secret|gho_secret|ghu_secret|ghs_secret|github_pat_secret|sk-secret/);
   assert.match(JSON.stringify(result), /\[REDACTED\]/);
