@@ -16,6 +16,7 @@ import "./runtime/engine-cycle.test.ts";
 import "./runtime/repair-inspect.test.ts";
 import "./intake/intake.test.ts";
 import "./adapters/adapters.test.ts";
+import "./adapters/github-issues.test.ts";
 import "./orchestrator/dependencies.test.ts";
 import "./orchestrator/scheduler.test.ts";
 import "./orchestrator/domain-registry.test.ts";
