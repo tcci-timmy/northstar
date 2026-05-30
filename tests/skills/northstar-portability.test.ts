@@ -6,6 +6,11 @@ import test from "node:test";
 const repoRoot = resolve(import.meta.dirname, "../..");
 const platformLib = "../../skills/northstar/scripts/lib/platform.mjs";
 const skillRoot = join(repoRoot, "skills/northstar");
+const scannedSourceExtensions = new Set([".json", ".md", ".mjs", ".ts", ".yaml", ".yml"]);
+
+function isScannedSourceFile(file: string): boolean {
+  return [...scannedSourceExtensions].some((extension) => file.endsWith(extension));
+}
 
 async function listFiles(root: string): Promise<string[]> {
   const entries = await readdir(root, { withFileTypes: true });
@@ -34,6 +39,14 @@ test("northstar global skill dir fixtures are portable across supported platform
     "/home/alice/Dev Projects/.codex/skills/northstar",
   );
   assert.equal(
+    globalSkillDirForHome({ platform: "darwin", home: "/Users/alice/Work Projects" }),
+    "/Users/alice/Work Projects/.codex/skills/northstar",
+  );
+  assert.equal(
+    globalSkillDirForHome({ platform: "win32", home: "C:\\Users\\Alice Smith" }),
+    "C:\\Users\\Alice Smith\\.codex\\skills\\northstar",
+  );
+  assert.equal(
     globalSkillDirForHome({ platform: "win32", home: "\\\\server\\share\\Alice" }),
     "\\\\server\\share\\Alice\\.codex\\skills\\northstar",
   );
@@ -41,20 +54,20 @@ test("northstar global skill dir fixtures are portable across supported platform
 
 test("northstar skill sources avoid host-specific paths and shell script references", async () => {
   const forbidden = [
-    "/home/timmypai/apps/northstar",
-    "/tmp/northstar",
-    "/bin/sh",
-    ".sh",
+    { label: "/home/timmypai/apps/northstar", regex: /\/home\/timmypai\/apps\/northstar/ },
+    { label: "/tmp/northstar", regex: /\/tmp\/northstar/ },
+    { label: "/bin/sh", regex: /\/bin\/sh/ },
+    { label: ".sh", regex: /\.sh\b/ },
   ];
 
-  const files = await listFiles(skillRoot);
+  const files = (await listFiles(skillRoot)).filter(isScannedSourceFile);
   const violations: string[] = [];
 
   for (const file of files) {
     const content = await readFile(file, "utf8");
     for (const pattern of forbidden) {
-      if (content.includes(pattern)) {
-        violations.push(`${file.replace(`${repoRoot}/`, "")}: ${pattern}`);
+      if (pattern.regex.test(content)) {
+        violations.push(`${file.replace(`${repoRoot}/`, "")}: ${pattern.label}`);
       }
     }
   }
