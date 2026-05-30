@@ -54,6 +54,8 @@ test("shared issue flow advances issue to completed", () => {
     workflow,
     childRunId: "child-impl",
     artifactHistoryId: 2,
+    roleName: "issue_worker",
+    artifactKind: "worker_result",
     branch: "northstar/1",
     commitSha: "abc",
     changedFiles: ["src/a.ts"],
@@ -80,6 +82,8 @@ test("shared issue flow advances issue to completed", () => {
     workflow,
     childRunId: "child-verify",
     artifactHistoryId: 4,
+    roleName: "pr_verifier",
+    artifactKind: "evidence_packet",
     prNumber: 10,
     now,
   });
@@ -89,6 +93,7 @@ test("shared issue flow advances issue to completed", () => {
   result = claimAndStartRelease({
     snapshot,
     workflow,
+    roleName: "release_worker",
     leaseId: "lease-release",
     rootSessionId: "root-release",
     now,

@@ -1,11 +1,13 @@
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { RuntimeConfig } from "../config/schema.ts";
 import { issuePacketId, type IssuePacket } from "../intake/types.ts";
 import { SqliteControlPlaneStore } from "../runtime/store.ts";
 import type { HostAdapter } from "../types/host.ts";
-import { loadWorkflow } from "../types/workflow.ts";
+import { loadWorkflow, type WorkflowDefinition } from "../types/workflow.ts";
 import type { DomainDriver } from "./domain-driver.ts";
 import { parseIssueDependencyMetadata } from "./dependencies.ts";
+import { dispatchStageRoot } from "./host-dispatch.ts";
 import { claimAndStartRelease, claimAndStartStage, submitConfirmedRelease, submitVerifierArtifact, submitWorkerArtifact } from "./issue-flow.ts";
 import { inspectIssueSnapshot } from "./inspect.ts";
 import { emptyManualCliMetrics } from "./metrics.ts";
@@ -52,28 +54,30 @@ export function createProductionOrchestrator(options: {
     async startIssue(input: { issueId: string }) {
       const snapshot = options.store.getIssue(input.issueId);
       const issueNumber = Number((snapshot.runtime_context_json.issue_packet as { issue_number?: string } | undefined)?.issue_number ?? "0");
+      const stageName = firstStageName(workflow);
+      const roleName = roleNameForStage(workflow, stageName);
       const prepared = await options.domain.prepareStage({
         issueId: input.issueId,
         issueNumber,
-        stageName: "implementation",
-        roleName: "issue_worker",
+        stageName,
+        roleName,
       });
-      const root = options.host.startRootSession({ issue_id: input.issueId, role_name: "issue_worker", role: workflow.roles.issue_worker });
-      const child = options.host.startBackgroundChild({
-        issue_id: input.issueId,
-        lease_id: `lease-impl-${input.issueId}`,
-        root_session_id: root.root_session_id,
-        role_name: "issue_worker",
-        role: workflow.roles.issue_worker,
+      const dispatch = dispatchStageRoot({
+        host: options.host,
+        workflow,
+        issueId: input.issueId,
+        stageName,
+        leaseId: `lease-${stageName}-${input.issueId}`,
+        roleOverrides: options.roleOverrides,
       });
       const result = claimAndStartStage({
         snapshot,
         workflow,
-        stageName: "implementation",
-        leaseId: `lease-impl-${input.issueId}`,
-        rootSessionId: root.root_session_id,
-        childRunId: child.child_run_id,
-        sessionId: child.session_id,
+        stageName,
+        leaseId: dispatch.childRun.lease_id,
+        rootSessionId: dispatch.rootSessionId,
+        childRunId: dispatch.childRun.child_run_id,
+        sessionId: dispatch.childRun.session_id,
         now: options.now(),
         ttlSeconds: options.leaseTimeoutSeconds,
       });
@@ -89,7 +93,10 @@ export function createProductionOrchestrator(options: {
 
     async reconcileIssue(input: { issueId: string }) {
       let snapshot = options.store.getIssue(input.issueId);
-      const implementationChild = snapshot.runtime_context_json.child_runs?.find((run) => run.role === "issue_worker");
+      const implementationStageName = currentStageName(snapshot, workflow);
+      const implementationRoleName = roleNameForStage(workflow, implementationStageName);
+      const implementationRole = workflow.roles[implementationRoleName];
+      const implementationChild = snapshot.runtime_context_json.child_runs?.find((run) => run.role === implementationRoleName);
       if (!implementationChild) throw new Error(`Issue ${input.issueId} does not have an implementation child run`);
 
       const pr = await options.domain.finalizeWorkerArtifact({
@@ -102,6 +109,8 @@ export function createProductionOrchestrator(options: {
         workflow,
         childRunId: implementationChild.child_run_id,
         artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
+        roleName: implementationRoleName,
+        artifactKind: implementationRole.artifact ?? "worker_result",
         branch: pr.branch,
         commitSha: pr.commitSha,
         changedFiles: ["northstar-orchestrator-smoke.txt"],
@@ -113,22 +122,25 @@ export function createProductionOrchestrator(options: {
       manual.manual_cli_branches_pushed += 1;
       manual.manual_cli_prs_created += 1;
 
-      const root = options.host.startRootSession({ issue_id: input.issueId, role_name: "pr_verifier", role: workflow.roles.pr_verifier });
-      const child = options.host.startBackgroundChild({
-        issue_id: input.issueId,
-        lease_id: `lease-verify-${input.issueId}`,
-        root_session_id: root.root_session_id,
-        role_name: "pr_verifier",
-        role: workflow.roles.pr_verifier,
+      const verificationStageName = currentStageName(snapshot, workflow);
+      const verificationRoleName = roleNameForStage(workflow, verificationStageName);
+      const verificationRole = workflow.roles[verificationRoleName];
+      const dispatch = dispatchStageRoot({
+        host: options.host,
+        workflow,
+        issueId: input.issueId,
+        stageName: verificationStageName,
+        leaseId: `lease-${verificationStageName}-${input.issueId}`,
+        roleOverrides: options.roleOverrides,
       });
       result = claimAndStartStage({
         snapshot,
         workflow,
-        stageName: "verification",
-        leaseId: `lease-verify-${input.issueId}`,
-        rootSessionId: root.root_session_id,
-        childRunId: child.child_run_id,
-        sessionId: child.session_id,
+        stageName: verificationStageName,
+        leaseId: dispatch.childRun.lease_id,
+        rootSessionId: dispatch.rootSessionId,
+        childRunId: dispatch.childRun.child_run_id,
+        sessionId: dispatch.childRun.session_id,
         now: options.now(),
         ttlSeconds: options.leaseTimeoutSeconds,
       });
@@ -141,8 +153,10 @@ export function createProductionOrchestrator(options: {
       result = submitVerifierArtifact({
         snapshot,
         workflow,
-        childRunId: child.child_run_id,
+        childRunId: dispatch.childRun.child_run_id,
         artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
+        roleName: verificationRoleName,
+        artifactKind: verificationRole.artifact ?? "evidence_packet",
         prNumber: pr.prNumber,
         now: options.now(),
       });
@@ -159,6 +173,7 @@ export function createProductionOrchestrator(options: {
       let result = claimAndStartRelease({
         snapshot,
         workflow,
+        roleName: releaseRoleName(workflow),
         leaseId: `lease-release-${input.issueId}`,
         rootSessionId: `root-release-${input.issueId}`,
         now: options.now(),
@@ -197,7 +212,7 @@ export function createProductionOrchestrator(options: {
           started += 1;
         } else if (
           (snapshot.lifecycle_state === "running" || snapshot.lifecycle_state === "verifying") &&
-          snapshot.runtime_context_json.child_runs?.some((run) => run.role === "issue_worker")
+          snapshot.runtime_context_json.child_runs?.some((run) => run.role === roleNameForStage(workflow, currentStageName(snapshot, workflow)))
         ) {
           await this.reconcileIssue({ issueId: snapshot.issue_id });
         } else if (snapshot.lifecycle_state === "verified" && input.autoRelease) {
@@ -236,4 +251,67 @@ export function createProductionOrchestratorFromConfig(input: {
     leaseTimeoutSeconds: input.config.runtime.leaseTimeoutSeconds,
     roleOverrides: input.config.workflowOverrides?.roles ?? {},
   });
+}
+
+export interface WorkflowGeneralityScan {
+  workflow_generality_hardcoded_role_chain_matches: number;
+  workflow_generality_hardcoded_release_merge_matches: number;
+  files_scanned: number;
+}
+
+export async function scanForHardcodedDevWorkflowChain(root = "src/orchestrator"): Promise<WorkflowGeneralityScan> {
+  const files = await listSourceFiles(root);
+  let roleChainMatches = 0;
+  let releaseMergeMatches = 0;
+  for (const file of files) {
+    const source = await readFile(file, "utf8");
+    roleChainMatches += matchCount(source, /issue_worker\s*->\s*pr_verifier\s*->\s*release_worker/g);
+    releaseMergeMatches += matchCount(source, /release\s*={2,3}\s*["']GitHub merge["']|release\s*==\s*GitHub merge/gi);
+  }
+
+  return {
+    workflow_generality_hardcoded_role_chain_matches: roleChainMatches,
+    workflow_generality_hardcoded_release_merge_matches: releaseMergeMatches,
+    files_scanned: files.length,
+  };
+}
+
+function firstStageName(workflow: WorkflowDefinition): string {
+  const [stageName] = Object.keys(workflow.stages);
+  if (!stageName) throw new Error(`Workflow ${workflow.id} has no stages`);
+  return stageName;
+}
+
+function currentStageName(snapshot: { runtime_context_json: { stage_cursor?: string } }, workflow: WorkflowDefinition): string {
+  return snapshot.runtime_context_json.stage_cursor ?? firstStageName(workflow);
+}
+
+function roleNameForStage(workflow: WorkflowDefinition, stageName: string): string {
+  const stage = workflow.stages[stageName];
+  if (!stage) throw new Error(`Unknown workflow stage ${stageName}`);
+  return stage.role;
+}
+
+function releaseRoleName(workflow: WorkflowDefinition): string {
+  const entry = Object.entries(workflow.stages).find(([, stage]) => stage.lifecycle_state === "release_pending");
+  if (!entry) throw new Error(`Workflow ${workflow.id} has no release_pending stage`);
+  return entry[1].role;
+}
+
+async function listSourceFiles(dir: string): Promise<string[]> {
+  const entries = await readdir(dir, { withFileTypes: true });
+  const files: string[] = [];
+  for (const entry of entries) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...await listSourceFiles(fullPath));
+    } else if (entry.isFile() && fullPath.endsWith(".ts")) {
+      files.push(fullPath);
+    }
+  }
+  return files;
+}
+
+function matchCount(source: string, pattern: RegExp): number {
+  return [...source.matchAll(pattern)].length;
 }

@@ -139,7 +139,7 @@ function applyRuntimeEvent(
 ): void {
   switch (event.type) {
     case "claim_owner_lease":
-      claimOwnerLease(result, event.lease);
+      claimOwnerLease(result, workflow, event.lease);
       return;
     case "heartbeat":
       recordHeartbeat(result, event);
@@ -169,7 +169,7 @@ function applyRuntimeEvent(
       applyGateResult(result, workflow, event);
       return;
     case "start_release":
-      startRelease(result, event);
+      startRelease(result, workflow, event);
       return;
     case "operator_quarantine":
       result.snapshot.lifecycle_state = "quarantined";
@@ -178,14 +178,14 @@ function applyRuntimeEvent(
   }
 }
 
-function claimOwnerLease(result: StateMachineResult, lease: OwnerLease): void {
+function claimOwnerLease(result: StateMachineResult, workflow: WorkflowDefinition, lease: OwnerLease): void {
   const snapshot = result.snapshot;
   if (isActive(snapshot.lifecycle_state) && snapshot.runtime_context_json.owner_lease) {
     addMessage(result, "duplicate_owner_lease", "Active issue already has an owner lease.");
     return;
   }
 
-  if (snapshot.lifecycle_state === "verified" && lease.role === "release_worker") {
+  if (snapshot.lifecycle_state === "verified" && isReleaseRole(workflow, lease.role)) {
     snapshot.runtime_context_json.owner_lease = lease;
     snapshot.current_session_id = lease.root_session_id;
     appendHistory(result, "owner_lease_acquired", { lease_id: lease.lease_id, role: lease.role });
@@ -417,6 +417,7 @@ function applyGateResult(
 
 function startRelease(
   result: StateMachineResult,
+  workflow: WorkflowDefinition,
   _event: Extract<RuntimeEvent, { type: "start_release" }>,
 ): void {
   const lease = result.snapshot.runtime_context_json.owner_lease;
@@ -424,8 +425,8 @@ function startRelease(
     addMessage(result, "release_requires_verified", "Release can only start from verified.");
     return;
   }
-  if (!lease || lease.role !== "release_worker") {
-    addMessage(result, "release_requires_owner_lease", "Release requires a release_worker owner lease.");
+  if (!lease || !isReleaseRole(workflow, lease.role)) {
+    addMessage(result, "release_requires_owner_lease", "Release requires a release-stage owner lease.");
     return;
   }
 
@@ -440,6 +441,10 @@ function currentStage(snapshot: IssueSnapshot, workflow: WorkflowDefinition) {
 
 function firstStageName(workflow: WorkflowDefinition): string {
   return Object.keys(workflow.stages)[0];
+}
+
+function isReleaseRole(workflow: WorkflowDefinition, role: string): boolean {
+  return Object.values(workflow.stages).some((stage) => stage.lifecycle_state === "release_pending" && stage.role === role);
 }
 
 function childTarget(stage: ReturnType<typeof currentStage>, status: string): string | undefined {

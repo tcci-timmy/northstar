@@ -41,6 +41,8 @@ export function submitWorkerArtifact(input: {
   workflow: WorkflowDefinition;
   childRunId: string;
   artifactHistoryId: number;
+  roleName: string;
+  artifactKind: string;
   branch: string;
   commitSha: string;
   changedFiles: string[];
@@ -52,9 +54,9 @@ export function submitWorkerArtifact(input: {
     status: "succeeded",
     artifact_history_id: input.artifactHistoryId,
     at: input.now,
-    artifact_kind: "worker_result",
+    artifact_kind: input.artifactKind,
     schema_version: "1.0",
-    role: "issue_worker",
+    role: input.roleName,
     summary: "worker completed",
     retryable: false,
     payload: {
@@ -72,6 +74,8 @@ export function submitVerifierArtifact(input: {
   workflow: WorkflowDefinition;
   childRunId: string;
   artifactHistoryId: number;
+  roleName: string;
+  artifactKind: string;
   prNumber: number;
   now: string;
 }): StateMachineResult {
@@ -81,9 +85,9 @@ export function submitVerifierArtifact(input: {
     status: "succeeded",
     artifact_history_id: input.artifactHistoryId,
     at: input.now,
-    artifact_kind: "evidence_packet",
+    artifact_kind: input.artifactKind,
     schema_version: "1.0",
-    role: "pr_verifier",
+    role: input.roleName,
     summary: "verification passed",
     retryable: false,
     payload: {
@@ -97,6 +101,7 @@ export function submitVerifierArtifact(input: {
 export function claimAndStartRelease(input: {
   snapshot: IssueSnapshot;
   workflow: WorkflowDefinition;
+  roleName: string;
   leaseId: string;
   rootSessionId: string;
   now: string;
@@ -108,7 +113,7 @@ export function claimAndStartRelease(input: {
       lease: createOwnerLease({
         lease_id: input.leaseId,
         root_session_id: input.rootSessionId,
-        role: "release_worker",
+        role: input.roleName,
         now: input.now,
         ttl_seconds: input.ttlSeconds,
       }),
