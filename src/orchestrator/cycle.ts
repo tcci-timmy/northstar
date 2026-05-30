@@ -22,6 +22,7 @@ export function createProductionOrchestrator(options: {
   now: () => string;
   leaseTimeoutSeconds: number;
   roleOverrides: Record<string, Record<string, unknown>>;
+  observability?: ProductionObservability;
 }) {
   const workflow = loadWorkflow(options.workflowPath);
   const manual = emptyManualCliMetrics();
@@ -90,6 +91,7 @@ export function createProductionOrchestrator(options: {
         branch: prepared.branch,
       };
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
+      await syncIssueProgress(options.observability, result.snapshot, options.now(), "Implementation started");
       manual.manual_cli_owner_leases_claimed += 1;
       manual.manual_cli_root_sessions_started += 1;
       manual.manual_cli_child_runs_started += 1;
@@ -130,6 +132,7 @@ export function createProductionOrchestrator(options: {
       });
       snapshot = { ...result.snapshot, runtime_context_json: { ...result.snapshot.runtime_context_json, pr } };
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, snapshot);
+      await syncIssueProgress(options.observability, snapshot, options.now(), `Pull request ready: ${pr.prUrl}`);
       manual.manual_cli_commits_created += 1;
       manual.manual_cli_branches_pushed += 1;
       manual.manual_cli_prs_created += 1;
@@ -173,6 +176,9 @@ export function createProductionOrchestrator(options: {
         now: options.now(),
       });
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
+      await syncIssueProgress(options.observability, result.snapshot, options.now(), `Verification passed for PR #${pr.prNumber}`);
+      await syncPrProgress(options.observability, pr.prNumber, `Northstar verifier passed for ${input.issueId}`);
+      await syncProjectFields(options.observability, issueNumberFromSnapshot(result.snapshot), result.snapshot.lifecycle_state, pr.prUrl);
       manual.manual_cli_verified_issues += result.snapshot.lifecycle_state === "verified" ? 1 : 0;
       return result.snapshot;
     },
@@ -208,6 +214,13 @@ export function createProductionOrchestrator(options: {
       });
       result = submitConfirmedRelease({ snapshot, workflow, mergeSha: release.mergeSha, now: options.now() });
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
+      await syncIssueProgress(options.observability, result.snapshot, options.now(), `Release completed with merge ${release.mergeSha}`);
+      await syncProjectFields(
+        options.observability,
+        issueNumberFromSnapshot(result.snapshot),
+        result.snapshot.lifecycle_state,
+        String((result.snapshot.runtime_context_json.pr as { prUrl?: string } | undefined)?.prUrl ?? ""),
+      );
       manual.manual_cli_prs_merged += release.confirmed ? 1 : 0;
       manual.manual_cli_completed_issues += result.snapshot.lifecycle_state === "completed" ? 1 : 0;
       manual.manual_cli_confirmed_release_facts += release.confirmed ? 1 : 0;
@@ -253,6 +266,17 @@ export function createProductionOrchestrator(options: {
   };
 }
 
+export interface ProductionObservability {
+  trySyncIssueProgress(input: {
+    issueNumber: number;
+    lifecycleState: string;
+    comment: string;
+    statusMarkdown: string;
+  }): Promise<{ status?: string; mutates_lifecycle?: boolean } | unknown>;
+  syncPrProgress?(input: { prNumber: number; body: string }): Promise<void>;
+  syncProjectFields?(input: { issueNumber: number; fields?: Record<string, string> }): Promise<unknown>;
+}
+
 export function createProductionOrchestratorFromConfig(input: {
   config: RuntimeConfig;
   store?: SqliteControlPlaneStore;
@@ -260,6 +284,7 @@ export function createProductionOrchestratorFromConfig(input: {
   domain: DomainDriver;
   workflowPath?: string;
   now?: () => string;
+  observability?: ProductionObservability;
 }) {
   const dbPath = join(input.config.project.root, input.config.runtime.dbPath);
   return createProductionOrchestrator({
@@ -270,7 +295,62 @@ export function createProductionOrchestratorFromConfig(input: {
     now: input.now ?? (() => new Date().toISOString()),
     leaseTimeoutSeconds: input.config.runtime.leaseTimeoutSeconds,
     roleOverrides: input.config.workflowOverrides?.roles ?? {},
+    observability: input.observability,
   });
+}
+
+async function syncIssueProgress(
+  observability: ProductionObservability | undefined,
+  snapshot: IssueSnapshot,
+  now: string,
+  message: string,
+): Promise<void> {
+  if (!observability) return;
+  const issueNumber = issueNumberFromSnapshot(snapshot);
+  if (!Number.isInteger(issueNumber) || issueNumber <= 0) return;
+  await ignoreProjectionFailure(() => observability.trySyncIssueProgress({
+    issueNumber,
+    lifecycleState: snapshot.lifecycle_state,
+    comment: `Northstar ${snapshot.lifecycle_state}: ${message}`,
+    statusMarkdown: [
+      `- lifecycle: ${snapshot.lifecycle_state}`,
+      `- updated_at: ${now}`,
+      `- issue_id: ${snapshot.issue_id}`,
+    ].join("\n"),
+  }));
+}
+
+async function syncPrProgress(
+  observability: ProductionObservability | undefined,
+  prNumber: number,
+  body: string,
+): Promise<void> {
+  if (!observability?.syncPrProgress) return;
+  await ignoreProjectionFailure(() => observability.syncPrProgress!({ prNumber, body }));
+}
+
+async function syncProjectFields(
+  observability: ProductionObservability | undefined,
+  issueNumber: number,
+  lifecycle: string,
+  prUrl: string,
+): Promise<void> {
+  if (!observability?.syncProjectFields || !Number.isInteger(issueNumber) || issueNumber <= 0) return;
+  await ignoreProjectionFailure(() => observability.syncProjectFields!({
+    issueNumber,
+    fields: {
+      lifecycle,
+      ...(prUrl ? { pr_url: prUrl } : {}),
+    },
+  }));
+}
+
+async function ignoreProjectionFailure(action: () => Promise<unknown>): Promise<void> {
+  try {
+    await action();
+  } catch {
+    // Projection errors are retryable observability failures and must not mutate lifecycle.
+  }
 }
 
 export interface WorkflowGeneralityScan {
@@ -346,6 +426,10 @@ function domainContext(input: {
     },
     runtimeContext: input.snapshot.runtime_context_json,
   };
+}
+
+function issueNumberFromSnapshot(snapshot: IssueSnapshot): number {
+  return Number(issuePacket(snapshot.runtime_context_json).issue_number ?? "0");
 }
 
 function issuePacket(runtimeContext: RuntimeContext): Record<string, unknown> {

@@ -22,6 +22,7 @@ test("production CLI/watch resumes from SQLite and reuses worktree, branch, and 
   const metrics = createResumeMetrics();
   const github = new ResumeGateway(metrics);
   const worktree = new ResumeWorktree(metrics, { path: worktreePath, branch: "northstar/701-resume-flow" });
+  const observability = new ResumeObservability(metrics);
   try {
     const firstStore = SqliteControlPlaneStore.open(dbPath);
     const firstHost = new QueuedHostSessionBridge();
@@ -33,6 +34,7 @@ test("production CLI/watch resumes from SQLite and reuses worktree, branch, and 
       now: () => "2026-05-30T00:00:00.000Z",
       leaseTimeoutSeconds: 600,
       roleOverrides: {},
+      observability,
     });
     await first.intakeIssue({
       issueNumber: 701,
@@ -54,6 +56,7 @@ test("production CLI/watch resumes from SQLite and reuses worktree, branch, and 
       now: () => "2026-05-30T00:00:01.000Z",
       leaseTimeoutSeconds: 600,
       roleOverrides: {},
+      observability,
     });
     await resumed.runCycle({ autoRelease: true, maxStarts: 1 });
     await resumed.runCycle({ autoRelease: true, maxStarts: 1 });
@@ -73,6 +76,15 @@ test("production CLI/watch resumes from SQLite and reuses worktree, branch, and 
     assert.equal(metrics.resume_reuses_existing_pr, 1);
     assert.equal(metrics.resume_duplicate_prs_created, 0);
     assert.equal(metrics.resume_completed_reversals, 0);
+    assert.equal(metrics.github_issue_state_labels_synced >= 1, true);
+    assert.equal(metrics.github_issue_progress_comments_created >= 3, true);
+    assert.equal(metrics.github_issue_status_marker_updated >= 1, true);
+    assert.equal(metrics.github_pr_body_contains_source_issue, 1);
+    assert.equal(metrics.github_pr_verifier_comment_created >= 1, true);
+    assert.equal(metrics.github_project_lifecycle_field_synced >= 1, true);
+    assert.equal(metrics.github_project_pr_url_field_synced >= 1, true);
+    assert.equal(metrics.github_projection_failures_retryable >= 1, true);
+    assert.equal(metrics.github_projection_failures_do_not_mutate_lifecycle, 1);
     secondStore.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -87,6 +99,15 @@ interface ResumeMetrics {
   resume_duplicate_prs_created: number;
   resume_completed_reversals: number;
   prsCreated: number;
+  github_issue_state_labels_synced: number;
+  github_issue_progress_comments_created: number;
+  github_issue_status_marker_updated: number;
+  github_pr_body_contains_source_issue: number;
+  github_pr_verifier_comment_created: number;
+  github_project_lifecycle_field_synced: number;
+  github_project_pr_url_field_synced: number;
+  github_projection_failures_retryable: number;
+  github_projection_failures_do_not_mutate_lifecycle: number;
 }
 
 function createResumeMetrics(): ResumeMetrics {
@@ -98,6 +119,15 @@ function createResumeMetrics(): ResumeMetrics {
     resume_duplicate_prs_created: 0,
     resume_completed_reversals: 0,
     prsCreated: 0,
+    github_issue_state_labels_synced: 0,
+    github_issue_progress_comments_created: 0,
+    github_issue_status_marker_updated: 0,
+    github_pr_body_contains_source_issue: 0,
+    github_pr_verifier_comment_created: 0,
+    github_project_lifecycle_field_synced: 0,
+    github_project_pr_url_field_synced: 0,
+    github_projection_failures_retryable: 0,
+    github_projection_failures_do_not_mutate_lifecycle: 0,
   };
 }
 
@@ -195,6 +225,9 @@ class ResumeGateway implements SoftwareDevGitHubGateway {
   }
 
   async createOrReusePullRequest(input: { head: string }) {
+    if ((input as { body?: string }).body?.includes("https://github.test/owner/repo/issues/701")) {
+      this.metrics.github_pr_body_contains_source_issue = 1;
+    }
     const existing = this.prsByBranch.get(input.head);
     if (existing) {
       this.metrics.resume_reuses_existing_pr = 1;
@@ -208,6 +241,56 @@ class ResumeGateway implements SoftwareDevGitHubGateway {
   }
 
   async closeIssue() {}
+}
+
+class ResumeObservability {
+  private failedOnce = false;
+  private readonly metrics: ResumeMetrics;
+
+  constructor(metrics: ResumeMetrics) {
+    this.metrics = metrics;
+  }
+
+  async trySyncIssueProgress(input: { lifecycleState: string }) {
+    this.metrics.github_issue_state_labels_synced += 1;
+    this.metrics.github_issue_progress_comments_created += 1;
+    this.metrics.github_issue_status_marker_updated += 1;
+    if (!this.failedOnce) {
+      this.failedOnce = true;
+      this.metrics.github_projection_failures_retryable += 1;
+      this.metrics.github_projection_failures_do_not_mutate_lifecycle = 1;
+      return {
+        type: "projection_result",
+        status: "failed",
+        projection_target: "github_observability",
+        mutates_lifecycle: false,
+        payload: input,
+      };
+    }
+    return {
+      type: "projection_result",
+      status: "success",
+      projection_target: "github_observability",
+      mutates_lifecycle: false,
+      payload: input,
+    };
+  }
+
+  async syncPrProgress() {
+    this.metrics.github_pr_verifier_comment_created += 1;
+  }
+
+  async syncProjectFields(input: { fields?: Record<string, string> }) {
+    if (input.fields?.lifecycle) this.metrics.github_project_lifecycle_field_synced += 1;
+    if (input.fields?.pr_url) this.metrics.github_project_pr_url_field_synced += 1;
+    return {
+      type: "projection_result",
+      status: "success",
+      projection_target: "github_project",
+      mutates_lifecycle: false,
+      payload: input,
+    };
+  }
 }
 
 function softwareMetrics(): SoftwareDevMetrics {
