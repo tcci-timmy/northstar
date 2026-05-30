@@ -1,7 +1,7 @@
 import { redactSecrets } from "../../src/runtime/redaction.ts";
 
 export interface GitHubSandboxClientOptions {
-  repo: "paulpai0412/northstar-live-sandbox";
+  repo: string;
   token: string;
   fetch?: typeof fetch;
 }
