@@ -3,21 +3,24 @@ export const CONFIG_REQUIRED_ERROR = "NORTHSTAR_SKILL_CONFIG_REQUIRED";
 export const INVALID_WATCH_OPTION_ERROR = "NORTHSTAR_SKILL_INVALID_WATCH_OPTION";
 export const UNKNOWN_INTENT_ERROR = "NORTHSTAR_SKILL_UNKNOWN_INTENT";
 
-const issueIntents = ["intake", "start", "reconcile", "release", "inspect"];
-const operatorCommandMetadata = { skill_operator_issue_commands_mapped: true };
+const issueIntents = Object.freeze(["intake", "start", "reconcile", "release", "inspect"]);
 
-export const supportedOperatorIntents = [...issueIntents, "watch"];
+export const supportedOperatorIntents = Object.freeze([...issueIntents, "watch"]);
+
+const supportedOperatorIntentSet = new Set(supportedOperatorIntents);
+const issueIntentSet = new Set(issueIntents);
+const operatorCommandMetadata = { skill_operator_issue_commands_mapped: supportedOperatorIntents.length };
 
 export function commandPlanForIntent(input = {}) {
-  const intent = String(input.intent ?? "");
-  if (!supportedOperatorIntents.includes(intent)) {
+  const intent = input.intent;
+  if (typeof intent !== "string" || !supportedOperatorIntentSet.has(intent)) {
     throw newOperatorCommandError(UNKNOWN_INTENT_ERROR);
   }
 
   const configPath = normalizeConfigPath(input.configPath);
   const argv = ["node", "--run", "northstar", "--", intent, "--config", configPath];
 
-  if (issueIntents.includes(intent)) {
+  if (issueIntentSet.has(intent)) {
     argv.push("--issue", normalizeIssue(input.issue));
   }
 

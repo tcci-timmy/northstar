@@ -13,32 +13,32 @@ test("northstar operator commands advertise the supported operator intents", asy
 });
 
 test("northstar operator commands map issue intents to explicit argv plans", async () => {
-  const { commandPlanForIntent } = await import(operatorCommandsModule);
+  const { commandPlanForIntent, supportedOperatorIntents } = await import(operatorCommandsModule);
   const configPath = "/repo/.northstar.yaml";
 
   for (const intent of ["intake", "start", "reconcile", "release", "inspect"]) {
     assert.deepEqual(commandPlanForIntent({ intent, configPath, issue: 42 }), {
       argv: ["node", "--run", "northstar", "--", intent, "--config", configPath, "--issue", "42"],
-      metadata: { skill_operator_issue_commands_mapped: true },
+      metadata: { skill_operator_issue_commands_mapped: supportedOperatorIntents.length },
     });
   }
 });
 
 test("northstar operator commands support watch options without issue selectors", async () => {
-  const { commandPlanForIntent } = await import(operatorCommandsModule);
+  const { commandPlanForIntent, supportedOperatorIntents } = await import(operatorCommandsModule);
   const configPath = "/repo/.northstar.yaml";
 
   assert.deepEqual(commandPlanForIntent({ intent: "watch", configPath }), {
     argv: ["node", "--run", "northstar", "--", "watch", "--config", configPath],
-    metadata: { skill_operator_issue_commands_mapped: true },
+    metadata: { skill_operator_issue_commands_mapped: supportedOperatorIntents.length },
   });
   assert.deepEqual(commandPlanForIntent({ intent: "watch", configPath, maxCycles: 3, logJson: true }), {
     argv: ["node", "--run", "northstar", "--", "watch", "--config", configPath, "--max-cycles", "3", "--log-json"],
-    metadata: { skill_operator_issue_commands_mapped: true },
+    metadata: { skill_operator_issue_commands_mapped: supportedOperatorIntents.length },
   });
   assert.deepEqual(commandPlanForIntent({ intent: "watch", configPath, logJson: false }), {
     argv: ["node", "--run", "northstar", "--", "watch", "--config", configPath],
-    metadata: { skill_operator_issue_commands_mapped: true },
+    metadata: { skill_operator_issue_commands_mapped: supportedOperatorIntents.length },
   });
 });
 
@@ -89,6 +89,32 @@ test("northstar operator commands reject unknown intents", async () => {
 
   assert.throws(
     () => commandPlanForIntent({ intent: "deploy", configPath: "/repo/.northstar.yaml", issue: 42 }),
+    /NORTHSTAR_SKILL_UNKNOWN_INTENT/,
+  );
+});
+
+test("northstar operator commands reject non-string intents without coercion", async () => {
+  const { commandPlanForIntent } = await import(operatorCommandsModule);
+
+  for (const intent of [
+    { toString: () => "watch" },
+    { toString: () => "start" },
+  ]) {
+    assert.throws(
+      () => commandPlanForIntent({ intent, configPath: "/repo/.northstar.yaml", issue: 42 }),
+      /NORTHSTAR_SKILL_UNKNOWN_INTENT/,
+    );
+  }
+});
+
+test("northstar operator command validation is isolated from exported intent mutations", async () => {
+  const { commandPlanForIntent, supportedOperatorIntents } = await import(operatorCommandsModule);
+  const fakeIntent = "deploy";
+
+  assert.equal(Object.isFrozen(supportedOperatorIntents), true);
+  assert.throws(() => supportedOperatorIntents.push(fakeIntent), TypeError);
+  assert.throws(
+    () => commandPlanForIntent({ intent: fakeIntent, configPath: "/repo/.northstar.yaml", issue: 42 }),
     /NORTHSTAR_SKILL_UNKNOWN_INTENT/,
   );
 });
