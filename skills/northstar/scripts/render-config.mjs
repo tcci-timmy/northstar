@@ -42,11 +42,16 @@ export function parseRenderConfigArgs(args) {
 }
 
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const options = parseRenderConfigArgs(process.argv.slice(2));
-  const draft = await renderConfigFromCwd(options);
-  const writeResult = options.write
-    ? await maybeWriteConfig({ path: draft.path, content: draft.content, confirmed: options.confirmed })
-    : { path: draft.path, wrote: false };
+  try {
+    const options = parseRenderConfigArgs(process.argv.slice(2));
+    const draft = await renderConfigFromCwd(options);
+    const writeResult = options.write
+      ? await maybeWriteConfig({ path: draft.path, content: draft.content, confirmed: options.confirmed })
+      : { path: draft.path, wrote: false };
 
-  console.log(JSON.stringify({ ...draft, ...writeResult }, null, 2));
+    console.log(JSON.stringify({ ...draft, ...writeResult }, null, 2));
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
 }

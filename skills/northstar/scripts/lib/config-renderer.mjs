@@ -3,6 +3,8 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+export const GITHUB_REPO_REQUIRED_ERROR = "NORTHSTAR_CONFIG_RENDER_GITHUB_REPO_REQUIRED";
+
 export async function loadTemplate(path) {
   return readFile(path, "utf8");
 }
@@ -35,6 +37,8 @@ export async function renderNorthstarConfigDraft(input) {
   return {
     path: configPath,
     content,
+    skill_bootstrap_config_draft_created: 1,
+    skill_bootstrap_requires_confirmation: 1,
   };
 }
 
@@ -50,14 +54,33 @@ export async function maybeWriteConfig({ path, content, confirmed }) {
 
 export async function renderConfigFromCwd({ cwd, githubRepo, baseBranch = "main" } = {}) {
   const projectRoot = resolve(cwd ?? process.cwd());
-  const repo = githubRepo ?? await readGitHubRepo(projectRoot);
+  const repo = normalizeGitHubRepo(githubRepo) ?? await readGitHubRepo(projectRoot);
+  if (repo === undefined) {
+    throw newNorthstarConfigRenderError(GITHUB_REPO_REQUIRED_ERROR);
+  }
+
   return renderNorthstarConfigDraft({
     path: resolve(projectRoot, ".northstar.yaml"),
     projectName: basename(projectRoot),
     projectRoot,
-    githubRepo: repo ?? "",
+    githubRepo: repo,
     baseBranch,
   });
+}
+
+function normalizeGitHubRepo(repo) {
+  if (repo === undefined || repo === null) {
+    return undefined;
+  }
+
+  const trimmed = String(repo).trim();
+  return trimmed === "" ? undefined : trimmed;
+}
+
+function newNorthstarConfigRenderError(code) {
+  const error = new Error(code);
+  error.code = code;
+  return error;
 }
 
 function defaultTemplatePath() {
