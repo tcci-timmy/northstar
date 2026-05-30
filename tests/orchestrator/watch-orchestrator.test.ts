@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createWatchOrchestratorRunner } from "../../src/cli/watch-command.ts";
+import { createWatchOrchestratorRunner, runWatchCycleWithProductionIntake } from "../../src/cli/watch-command.ts";
 
 test("watch delegates business flow to orchestrator runner", async () => {
   const calls: string[] = [];
@@ -25,3 +25,45 @@ test("watch delegates business flow to orchestrator runner", async () => {
   assert.equal(result.effectsStarted, 1);
   assert.deepEqual(calls, ["orchestrator.runCycle"]);
 });
+
+test("watch intakes ready github issues before running cycle", async () => {
+  const calls: string[] = [];
+  const result = await runWatchCycleWithProductionIntake({
+    listReadyIssues: async () => [
+      readyIssue({ number: 2, title: "Second" }),
+      readyIssue({ number: 1, title: "First" }),
+    ],
+    orchestrator: {
+      intakeIssue: async (input) => {
+        calls.push(`intake:${input.issueNumber}`);
+      },
+      runCycle: async () => ({ activeIssues: 2, effectsStarted: 1, historyRows: 3 }),
+    },
+    maxStarts: 1,
+    autoRelease: false,
+  });
+
+  assert.deepEqual(calls, ["intake:1", "intake:2"]);
+  assert.equal(result.activeIssues, 2);
+  assert.equal(result.historyRows, 3);
+});
+
+function readyIssue(input: { number: number; title: string }) {
+  return {
+    issueId: `github:${input.number}`,
+    number: input.number,
+    title: input.title,
+    body: `Body ${input.number}`,
+    sourceUrl: `https://github.test/issues/${input.number}`,
+    labels: ["northstar:ready"],
+    dependencies: [],
+    dependencyDiscovery: {
+      markerDependencies: [],
+      nativeLinkedIssueDependencies: [],
+      nativeLinkedIssueDependenciesDiscovered: 0,
+      duplicatesRemoved: 0,
+      nativeLinkedIssueApiFailureRetryable: 0,
+      nativeLinkedIssueApiFailureDoesNotFailLifecycle: 1 as const,
+    },
+  };
+}

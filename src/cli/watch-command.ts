@@ -1,6 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { loadConfig } from "../config/load-config.ts";
+import type { GitHubReadyIssue } from "../adapters/github/issues.ts";
 import { createProductionOrchestratorFromDefaultFactory } from "../orchestrator/production-factory.ts";
 import { compactWatchLogLine } from "../runtime/watch-logger.ts";
 import { acquireFileWatchWriter } from "../runtime/watch-lock.ts";
@@ -36,6 +37,31 @@ export function createWatchOrchestratorRunner(options: {
   };
 }
 
+export async function runWatchCycleWithProductionIntake(input: {
+  listReadyIssues(): Promise<GitHubReadyIssue[]>;
+  orchestrator: {
+    intakeIssue(input: { issueNumber: number; title: string; body: string; sourceUrl: string; labels: string[] }): Promise<unknown>;
+    runCycle(input: { autoRelease: boolean; maxStarts: number }): Promise<{ activeIssues: number; effectsStarted: number; historyRows?: number }>;
+  };
+  maxStarts: number;
+  autoRelease: boolean;
+}): Promise<{ activeIssues: number; effectsStarted: number; historyRows?: number }> {
+  const issues = await input.listReadyIssues();
+  for (const issue of [...issues].sort((a, b) => a.number - b.number)) {
+    await input.orchestrator.intakeIssue({
+      issueNumber: issue.number,
+      title: issue.title,
+      body: issue.body,
+      sourceUrl: issue.sourceUrl,
+      labels: issue.labels,
+    });
+  }
+  return await input.orchestrator.runCycle({
+    autoRelease: input.autoRelease,
+    maxStarts: input.maxStarts,
+  });
+}
+
 export async function runWatchCommand(args: string[], io: { log(line: string): void } = { log: console.log }): Promise<number> {
   const options = parseWatchOptions(args);
   const config = loadConfig(options.configPath);
@@ -51,11 +77,13 @@ export async function runWatchCommand(args: string[], io: { log(line: string): v
   try {
     const runner = createWatchOrchestratorRunner({
       runCycle: async () => {
-        const orchestrator = (await createProductionOrchestratorFromDefaultFactory({
+        const production = await createProductionOrchestratorFromDefaultFactory({
           config,
           usage: "watch",
-        })).orchestrator;
-        return await orchestrator.runCycle({
+        });
+        return await runWatchCycleWithProductionIntake({
+          listReadyIssues: async () => await production.dependencies.issueIntake.listReadyIssues(),
+          orchestrator: production.orchestrator,
           autoRelease: config.runtime.autoRelease,
           maxStarts: config.runtime.developmentCapacity,
         });
