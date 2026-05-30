@@ -1,0 +1,102 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { loadWorkflow } from "../../src/types/workflow.ts";
+import { newIssueSnapshot } from "../../src/runtime/state-machine.ts";
+import {
+  claimAndStartStage,
+  submitWorkerArtifact,
+  submitVerifierArtifact,
+  claimAndStartRelease,
+  submitConfirmedRelease,
+} from "../../src/orchestrator/issue-flow.ts";
+
+const workflow = loadWorkflow("tests/fixtures/workflows/issue-to-pr-release.yaml");
+const now = "2026-05-30T00:00:00.000Z";
+
+test("shared issue flow advances issue to completed", () => {
+  let snapshot = newIssueSnapshot("github:1", {
+    lifecycle_state: "ready",
+    runtime_context_json: {
+      issue_packet: {
+        issue_number: "1",
+        title: "one",
+        source: "github",
+        source_url: "https://github.test/1",
+        branch: "northstar/1",
+        base_branch: "main",
+        labels: [],
+        dependencies: [],
+        raw_text: "one",
+        ready_for_agent: true,
+      },
+      child_runs: [],
+      projection_sync: [],
+    },
+  });
+
+  let result = claimAndStartStage({
+    snapshot,
+    workflow,
+    stageName: "implementation",
+    leaseId: "lease-impl",
+    rootSessionId: "root-impl",
+    childRunId: "child-impl",
+    sessionId: "session-impl",
+    now,
+    ttlSeconds: 600,
+  });
+  snapshot = result.snapshot;
+  assert.equal(snapshot.lifecycle_state, "running");
+  assert.equal(snapshot.runtime_context_json.child_runs?.[0]?.root_session_id, "root-impl");
+
+  result = submitWorkerArtifact({
+    snapshot,
+    workflow,
+    childRunId: "child-impl",
+    artifactHistoryId: 2,
+    branch: "northstar/1",
+    commitSha: "abc",
+    changedFiles: ["src/a.ts"],
+    now,
+  });
+  snapshot = result.snapshot;
+  assert.equal(snapshot.lifecycle_state, "verifying");
+
+  result = claimAndStartStage({
+    snapshot,
+    workflow,
+    stageName: "verification",
+    leaseId: "lease-verify",
+    rootSessionId: "root-verify",
+    childRunId: "child-verify",
+    sessionId: "session-verify",
+    now,
+    ttlSeconds: 600,
+  });
+  snapshot = result.snapshot;
+
+  result = submitVerifierArtifact({
+    snapshot,
+    workflow,
+    childRunId: "child-verify",
+    artifactHistoryId: 4,
+    prNumber: 10,
+    now,
+  });
+  snapshot = result.snapshot;
+  assert.equal(snapshot.lifecycle_state, "verified");
+
+  result = claimAndStartRelease({
+    snapshot,
+    workflow,
+    leaseId: "lease-release",
+    rootSessionId: "root-release",
+    now,
+    ttlSeconds: 600,
+  });
+  snapshot = result.snapshot;
+  assert.equal(snapshot.lifecycle_state, "release_pending");
+
+  result = submitConfirmedRelease({ snapshot, workflow, mergeSha: "merge-sha", now });
+  assert.equal(result.snapshot.lifecycle_state, "completed");
+});

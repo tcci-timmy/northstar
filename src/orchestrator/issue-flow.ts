@@ -1,0 +1,134 @@
+import type { IssueSnapshot, StateMachineResult } from "../types/control-plane.ts";
+import type { WorkflowDefinition } from "../types/workflow.ts";
+import { applyRuntimeEvents, createOwnerLease } from "../runtime/state-machine.ts";
+
+export function claimAndStartStage(input: {
+  snapshot: IssueSnapshot;
+  workflow: WorkflowDefinition;
+  stageName: string;
+  leaseId: string;
+  rootSessionId: string;
+  childRunId: string;
+  sessionId: string;
+  now: string;
+  ttlSeconds: number;
+}): StateMachineResult {
+  const stage = input.workflow.stages[input.stageName];
+  if (!stage) throw new Error(`Unknown workflow stage ${input.stageName}`);
+
+  return applyRuntimeEvents(input.snapshot, input.workflow, [
+    {
+      type: "claim_owner_lease",
+      lease: createOwnerLease({
+        lease_id: input.leaseId,
+        root_session_id: input.rootSessionId,
+        role: stage.role,
+        now: input.now,
+        ttl_seconds: input.ttlSeconds,
+      }),
+    },
+    {
+      type: "start_stage",
+      child_run_id: input.childRunId,
+      session_id: input.sessionId,
+      at: input.now,
+    },
+  ]);
+}
+
+export function submitWorkerArtifact(input: {
+  snapshot: IssueSnapshot;
+  workflow: WorkflowDefinition;
+  childRunId: string;
+  artifactHistoryId: number;
+  branch: string;
+  commitSha: string;
+  changedFiles: string[];
+  now: string;
+}): StateMachineResult {
+  return applyRuntimeEvents(input.snapshot, input.workflow, [{
+    type: "child_artifact",
+    child_run_id: input.childRunId,
+    status: "succeeded",
+    artifact_history_id: input.artifactHistoryId,
+    at: input.now,
+    artifact_kind: "worker_result",
+    schema_version: "1.0",
+    role: "issue_worker",
+    summary: "worker completed",
+    retryable: false,
+    payload: {
+      branch: input.branch,
+      base_branch: "main",
+      commit_sha: input.commitSha,
+      changed_files: input.changedFiles,
+      self_check_summary: "orchestrator worker artifact",
+    },
+  }]);
+}
+
+export function submitVerifierArtifact(input: {
+  snapshot: IssueSnapshot;
+  workflow: WorkflowDefinition;
+  childRunId: string;
+  artifactHistoryId: number;
+  prNumber: number;
+  now: string;
+}): StateMachineResult {
+  return applyRuntimeEvents(input.snapshot, input.workflow, [{
+    type: "child_artifact",
+    child_run_id: input.childRunId,
+    status: "succeeded",
+    artifact_history_id: input.artifactHistoryId,
+    at: input.now,
+    artifact_kind: "evidence_packet",
+    schema_version: "1.0",
+    role: "pr_verifier",
+    summary: "verification passed",
+    retryable: false,
+    payload: {
+      pr_number: input.prNumber,
+      base_branch: "main",
+      gate_results: [{ name: "orchestrator gate", status: "pass" }],
+    },
+  }]);
+}
+
+export function claimAndStartRelease(input: {
+  snapshot: IssueSnapshot;
+  workflow: WorkflowDefinition;
+  leaseId: string;
+  rootSessionId: string;
+  now: string;
+  ttlSeconds: number;
+}): StateMachineResult {
+  return applyRuntimeEvents(input.snapshot, input.workflow, [
+    {
+      type: "claim_owner_lease",
+      lease: createOwnerLease({
+        lease_id: input.leaseId,
+        root_session_id: input.rootSessionId,
+        role: "release_worker",
+        now: input.now,
+        ttl_seconds: input.ttlSeconds,
+      }),
+    },
+    { type: "start_release", at: input.now },
+  ]);
+}
+
+export function submitConfirmedRelease(input: {
+  snapshot: IssueSnapshot;
+  workflow: WorkflowDefinition;
+  mergeSha: string;
+  now: string;
+}): StateMachineResult {
+  const result = applyRuntimeEvents(input.snapshot, input.workflow, [
+    { type: "release_result", status: "success", pr_merged: true, at: input.now },
+  ]);
+  result.snapshot.runtime_context_json.release = {
+    ...(result.snapshot.runtime_context_json.release ?? {}),
+    merge_sha: input.mergeSha,
+  };
+  return result;
+}
