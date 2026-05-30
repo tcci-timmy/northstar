@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { FakeHostAdapter } from "../../src/adapters/host/fake.ts";
@@ -54,4 +54,76 @@ test("production CLI and watch source route through registry instead of FakeDoma
   assert.equal(/new\s+FakeDomainDriver/.test(watch), false);
   assert.match(entrypoint, /createProductionOrchestratorFromDefaultFactory/);
   assert.match(watch, /createProductionOrchestratorFromDefaultFactory/);
+});
+
+test("production factory resolves workflow.path relative to consumer project root", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-consumer-workflow-"));
+  const workflowDir = join(dir, ".northstar/workflows");
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const config = loadConfig("tests/fixtures/.northstar.yaml");
+  let resolvedWorkflowId = "";
+  const registry = createDefaultDomainDriverRegistry({
+    softwareDevelopmentFactory: ({ workflow }) => {
+      resolvedWorkflowId = workflow.id;
+      return new FakeDomainDriver();
+    },
+  });
+  try {
+    await mkdir(workflowDir, { recursive: true });
+    await writeFile(
+      join(workflowDir, "custom.yaml"),
+      (await readFile("tests/fixtures/workflows/issue-to-pr-release.yaml", "utf8")).replace(
+        "id: issue_to_pr_release",
+        "id: consumer_custom_flow",
+      ),
+    );
+
+    createProductionOrchestratorFromFactory({
+      config: {
+        ...config,
+        project: { ...config.project, root: dir },
+        workflow: { ...config.workflow, path: ".northstar/workflows/custom.yaml" },
+      },
+      store,
+      host: new FakeHostAdapter(),
+      registry,
+      now: () => "2026-05-30T00:00:00.000Z",
+    });
+
+    assert.equal(resolvedWorkflowId, "consumer_custom_flow");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("production factory resolves builtin workflow package-relative when northstar cwd is not consumer repo", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-package-workflow-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const config = loadConfig("tests/fixtures/.northstar.yaml");
+  const originalCwd = process.cwd();
+  const registry = createDefaultDomainDriverRegistry({
+    softwareDevelopmentFactory: () => new FakeDomainDriver(),
+  });
+  try {
+    process.chdir(dir);
+    const built = createProductionOrchestratorFromFactory({
+      config: {
+        ...config,
+        project: { ...config.project, root: dir },
+        workflow: { ...config.workflow, path: undefined },
+      },
+      store,
+      host: new FakeHostAdapter(),
+      registry,
+      now: () => "2026-05-30T00:00:00.000Z",
+    });
+
+    assert.equal(built.metrics.production_cli_uses_registry, 1);
+    assert.equal(registry.metrics().domain_registry_software_dev_resolved, 1);
+  } finally {
+    process.chdir(originalCwd);
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

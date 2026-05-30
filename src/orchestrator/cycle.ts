@@ -13,6 +13,7 @@ import { dispatchStageRoot } from "./host-dispatch.ts";
 import { claimAndStartRelease, claimAndStartStage, submitConfirmedRelease, submitVerifierArtifact, submitWorkerArtifact } from "./issue-flow.ts";
 import { inspectIssueSnapshot } from "./inspect.ts";
 import { emptyManualCliMetrics } from "./metrics.ts";
+import { resolveProductionWorkflowPath } from "./workflow-path.ts";
 
 export function createProductionOrchestrator(options: {
   store: SqliteControlPlaneStore;
@@ -291,7 +292,10 @@ export function createProductionOrchestratorFromConfig(input: {
     store: input.store ?? SqliteControlPlaneStore.open(dbPath),
     host: input.host,
     domain: input.domain,
-    workflowPath: input.workflowPath ?? join(process.cwd(), "tests/fixtures/workflows/issue-to-pr-release.yaml"),
+    workflowPath: resolveProductionWorkflowPath({
+      config: input.config,
+      workflowPath: input.workflowPath,
+    }),
     now: input.now ?? (() => new Date().toISOString()),
     leaseTimeoutSeconds: input.config.runtime.leaseTimeoutSeconds,
     roleOverrides: input.config.workflowOverrides?.roles ?? {},

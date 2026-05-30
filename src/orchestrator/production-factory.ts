@@ -1,4 +1,3 @@
-import { join } from "node:path";
 import type { RuntimeConfig } from "../config/schema.ts";
 import { SqliteControlPlaneStore } from "../runtime/store.ts";
 import type { HostAdapter } from "../types/host.ts";
@@ -6,6 +5,7 @@ import { loadWorkflow } from "../types/workflow.ts";
 import { createProductionOrchestrator, type ProductionObservability } from "./cycle.ts";
 import type { DomainDriverRegistry } from "./domain-registry.ts";
 import { createProductionDependencies, resolveProductionStorePath, type ProductionDependencyMetrics } from "./production-dependencies.ts";
+import { resolveProductionWorkflowPath } from "./workflow-path.ts";
 
 export interface ProductionFactoryMetrics {
   production_cli_uses_registry: number;
@@ -22,7 +22,10 @@ export function createProductionOrchestratorFromFactory(input: {
   usage?: "cli" | "watch";
   observability?: ProductionObservability;
 }) {
-  const workflowPath = input.workflowPath ?? defaultWorkflowPath();
+  const workflowPath = resolveProductionWorkflowPath({
+    config: input.config,
+    workflowPath: input.workflowPath,
+  });
   const workflow = loadWorkflow(workflowPath);
   const domain = input.registry.resolve({
     workflow,
@@ -80,8 +83,4 @@ export async function createProductionOrchestratorFromDefaultFactory(input: {
       ...dependencies.metrics,
     } as ProductionFactoryMetrics & ProductionDependencyMetrics,
   };
-}
-
-function defaultWorkflowPath(): string {
-  return join(process.cwd(), "tests/fixtures/workflows/issue-to-pr-release.yaml");
 }
