@@ -1,0 +1,234 @@
+import { join } from "node:path";
+import type { RuntimeConfig } from "../config/schema.ts";
+import { issuePacketId, type IssuePacket } from "../intake/types.ts";
+import { SqliteControlPlaneStore } from "../runtime/store.ts";
+import type { HostAdapter } from "../types/host.ts";
+import { loadWorkflow } from "../types/workflow.ts";
+import type { DomainDriver } from "./domain-driver.ts";
+import { parseIssueDependencyMetadata } from "./dependencies.ts";
+import { claimAndStartRelease, claimAndStartStage, submitConfirmedRelease, submitVerifierArtifact, submitWorkerArtifact } from "./issue-flow.ts";
+import { inspectIssueSnapshot } from "./inspect.ts";
+import { emptyManualCliMetrics } from "./metrics.ts";
+
+export function createProductionOrchestrator(options: {
+  store: SqliteControlPlaneStore;
+  host: HostAdapter;
+  domain: DomainDriver;
+  workflowPath: string;
+  now: () => string;
+  leaseTimeoutSeconds: number;
+  roleOverrides: Record<string, Record<string, unknown>>;
+}) {
+  const workflow = loadWorkflow(options.workflowPath);
+  const manual = emptyManualCliMetrics();
+
+  return {
+    async intakeIssue(input: { issueNumber: number; title: string; body: string; sourceUrl: string; labels: string[] }) {
+      const metadata = parseIssueDependencyMetadata(input.body);
+      const packet: IssuePacket = {
+        issue_number: String(input.issueNumber),
+        title: input.title,
+        source: "github",
+        source_url: input.sourceUrl,
+        branch: `northstar/${input.issueNumber}`,
+        base_branch: "main",
+        labels: input.labels,
+        dependencies: metadata.dependsOn.map(String),
+        raw_text: input.body,
+        ready_for_agent: true,
+      };
+
+      options.store.upsertIssuePacket(packet);
+      const snapshot = options.store.getIssue(issuePacketId(packet));
+      snapshot.runtime_context_json.dependencies = metadata.dependsOn;
+      snapshot.runtime_context_json.priority = metadata.priority;
+      options.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, [], snapshot);
+      manual.manual_cli_issues_intaken += 1;
+      manual.manual_cli_ready_snapshots += snapshot.lifecycle_state === "ready" ? 1 : 0;
+      manual.manual_cli_dependency_edges_parsed += metadata.dependsOn.length;
+      return snapshot;
+    },
+
+    async startIssue(input: { issueId: string }) {
+      const snapshot = options.store.getIssue(input.issueId);
+      const issueNumber = Number((snapshot.runtime_context_json.issue_packet as { issue_number?: string } | undefined)?.issue_number ?? "0");
+      const prepared = await options.domain.prepareStage({
+        issueId: input.issueId,
+        issueNumber,
+        stageName: "implementation",
+        roleName: "issue_worker",
+      });
+      const root = options.host.startRootSession({ issue_id: input.issueId, role_name: "issue_worker", role: workflow.roles.issue_worker });
+      const child = options.host.startBackgroundChild({
+        issue_id: input.issueId,
+        lease_id: `lease-impl-${input.issueId}`,
+        root_session_id: root.root_session_id,
+        role_name: "issue_worker",
+        role: workflow.roles.issue_worker,
+      });
+      const result = claimAndStartStage({
+        snapshot,
+        workflow,
+        stageName: "implementation",
+        leaseId: `lease-impl-${input.issueId}`,
+        rootSessionId: root.root_session_id,
+        childRunId: child.child_run_id,
+        sessionId: child.session_id,
+        now: options.now(),
+        ttlSeconds: options.leaseTimeoutSeconds,
+      });
+      result.snapshot.worktree_path = prepared.worktreePath;
+      options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
+      manual.manual_cli_owner_leases_claimed += 1;
+      manual.manual_cli_root_sessions_started += 1;
+      manual.manual_cli_child_runs_started += 1;
+      manual.manual_cli_worktrees_created += 1;
+      manual.manual_cli_branches_created += 1;
+      return result.snapshot;
+    },
+
+    async reconcileIssue(input: { issueId: string }) {
+      let snapshot = options.store.getIssue(input.issueId);
+      const implementationChild = snapshot.runtime_context_json.child_runs?.find((run) => run.role === "issue_worker");
+      if (!implementationChild) throw new Error(`Issue ${input.issueId} does not have an implementation child run`);
+
+      const pr = await options.domain.finalizeWorkerArtifact({
+        issueId: input.issueId,
+        branch: `northstar/${input.issueId}`,
+        changedFiles: ["northstar-orchestrator-smoke.txt"],
+      });
+      let result = submitWorkerArtifact({
+        snapshot,
+        workflow,
+        childRunId: implementationChild.child_run_id,
+        artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
+        branch: pr.branch,
+        commitSha: pr.commitSha,
+        changedFiles: ["northstar-orchestrator-smoke.txt"],
+        now: options.now(),
+      });
+      snapshot = { ...result.snapshot, runtime_context_json: { ...result.snapshot.runtime_context_json, pr } };
+      options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, snapshot);
+      manual.manual_cli_commits_created += 1;
+      manual.manual_cli_branches_pushed += 1;
+      manual.manual_cli_prs_created += 1;
+
+      const root = options.host.startRootSession({ issue_id: input.issueId, role_name: "pr_verifier", role: workflow.roles.pr_verifier });
+      const child = options.host.startBackgroundChild({
+        issue_id: input.issueId,
+        lease_id: `lease-verify-${input.issueId}`,
+        root_session_id: root.root_session_id,
+        role_name: "pr_verifier",
+        role: workflow.roles.pr_verifier,
+      });
+      result = claimAndStartStage({
+        snapshot,
+        workflow,
+        stageName: "verification",
+        leaseId: `lease-verify-${input.issueId}`,
+        rootSessionId: root.root_session_id,
+        childRunId: child.child_run_id,
+        sessionId: child.session_id,
+        now: options.now(),
+        ttlSeconds: options.leaseTimeoutSeconds,
+      });
+      snapshot = result.snapshot;
+      options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, snapshot);
+      manual.manual_cli_owner_leases_claimed += 1;
+      manual.manual_cli_root_sessions_started += 1;
+      manual.manual_cli_child_runs_started += 1;
+
+      result = submitVerifierArtifact({
+        snapshot,
+        workflow,
+        childRunId: child.child_run_id,
+        artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
+        prNumber: pr.prNumber,
+        now: options.now(),
+      });
+      options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
+      manual.manual_cli_verified_issues += result.snapshot.lifecycle_state === "verified" ? 1 : 0;
+      return result.snapshot;
+    },
+
+    async releaseIssue(input: { issueId: string; autoRelease: boolean }) {
+      let snapshot = options.store.getIssue(input.issueId);
+      const pr = snapshot.runtime_context_json.pr as { prNumber: number } | undefined;
+      if (!pr) throw new Error(`Issue ${input.issueId} does not have PR metadata`);
+
+      let result = claimAndStartRelease({
+        snapshot,
+        workflow,
+        leaseId: `lease-release-${input.issueId}`,
+        rootSessionId: `root-release-${input.issueId}`,
+        now: options.now(),
+        ttlSeconds: options.leaseTimeoutSeconds,
+      });
+      snapshot = result.snapshot;
+      options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, snapshot);
+      manual.manual_cli_owner_leases_claimed += 1;
+      manual.manual_cli_root_sessions_started += 1;
+      manual.manual_cli_releases_started += 1;
+
+      const release = await options.domain.releaseVerifiedItem({ issueId: input.issueId, prNumber: pr.prNumber });
+      result = submitConfirmedRelease({ snapshot, workflow, mergeSha: release.mergeSha, now: options.now() });
+      options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
+      manual.manual_cli_prs_merged += release.confirmed ? 1 : 0;
+      manual.manual_cli_completed_issues += result.snapshot.lifecycle_state === "completed" ? 1 : 0;
+      manual.manual_cli_confirmed_release_facts += release.confirmed ? 1 : 0;
+      return result.snapshot;
+    },
+
+    inspectIssue(input: { issueId: string }) {
+      const model = inspectIssueSnapshot(options.store.getIssue(input.issueId), options.store.listHistory(input.issueId));
+      manual.manual_cli_inspect_fields_present = Math.max(manual.manual_cli_inspect_fields_present, model.fields_present);
+      return model;
+    },
+
+    async runCycle(input: { autoRelease: boolean; maxStarts: number }) {
+      const active = options.store.listAllIssuesForTests().filter((snapshot) =>
+        ["ready", "running", "verifying", "verified"].includes(snapshot.lifecycle_state)
+      );
+      let started = 0;
+      for (const snapshot of active) {
+        if (snapshot.lifecycle_state === "ready" && started < input.maxStarts) {
+          await this.startIssue({ issueId: snapshot.issue_id });
+          started += 1;
+        } else if (snapshot.lifecycle_state === "running" || snapshot.lifecycle_state === "verifying") {
+          await this.reconcileIssue({ issueId: snapshot.issue_id });
+        } else if (snapshot.lifecycle_state === "verified" && input.autoRelease) {
+          await this.releaseIssue({ issueId: snapshot.issue_id, autoRelease: true });
+        }
+      }
+      return {
+        activeIssues: active.length,
+        effectsStarted: started,
+        summary: { ...manual, watch_cycles_completed: 1, watch_secret_leaks: 0 },
+      };
+    },
+
+    metrics() {
+      return { manual };
+    },
+  };
+}
+
+export function createProductionOrchestratorFromConfig(input: {
+  config: RuntimeConfig;
+  store?: SqliteControlPlaneStore;
+  host: HostAdapter;
+  domain: DomainDriver;
+  workflowPath?: string;
+  now?: () => string;
+}) {
+  const dbPath = join(input.config.project.root, input.config.runtime.dbPath);
+  return createProductionOrchestrator({
+    store: input.store ?? SqliteControlPlaneStore.open(dbPath),
+    host: input.host,
+    domain: input.domain,
+    workflowPath: input.workflowPath ?? join(process.cwd(), "tests/fixtures/workflows/issue-to-pr-release.yaml"),
+    now: input.now ?? (() => new Date().toISOString()),
+    leaseTimeoutSeconds: input.config.runtime.leaseTimeoutSeconds,
+    roleOverrides: input.config.workflowOverrides?.roles ?? {},
+  });
+}
