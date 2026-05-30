@@ -1,4 +1,4 @@
-schema_version: "1.0"
+schema_version: "1.1"
 
 project:
   name: vocab1
@@ -19,6 +19,7 @@ workflow:
   package: northstar/workflows/issue-to-pr-release
   id: issue_to_pr_release
   version: "1.0"
+  domain: software_development
 
 workflow_overrides:
   roles:
@@ -47,6 +48,8 @@ github:
       - 30
       - 120
       - 600
+  project:
+    enabled: false
 
 git:
   base_branch: main
@@ -56,3 +59,13 @@ git:
 policy:
   github_sync_blocks_lifecycle: false
   quarantine_requires_operator: true
+
+credentials:
+  github:
+    token_env: GITHUB_TOKEN
+    allow_gh_token_fallback: true
+  host_sdk:
+    codex:
+      mode: sdk_default
+    opencode:
+      mode: sdk_default

@@ -14,7 +14,7 @@ const srcRoot = join(repoRoot, "src");
 test("loads and validates .northstar.yaml fixture", () => {
   const config = loadConfig(fixturePath);
 
-  assert.equal(config.schemaVersion, "1.0");
+  assert.equal(config.schemaVersion, "1.1");
   assert.equal(config.project.name, "vocab1");
   assert.equal(config.project.root, "/home/timmypai/apps/vocab1");
   assert.equal(config.runtime.dbPath, ".northstar/runtime/control-plane.sqlite3");
@@ -29,16 +29,55 @@ test("loads and validates .northstar.yaml fixture", () => {
   assert.equal(config.workflow.package, "northstar/workflows/issue-to-pr-release");
   assert.equal(config.workflow.id, "issue_to_pr_release");
   assert.equal(config.workflow.version, "1.0");
+  assert.equal(config.workflow.domain, "software_development");
   assert.equal(config.github.repo, "owner/name");
   assert.equal(config.github.intake.enabled, true);
   assert.equal(config.github.intake.label, "northstar:ready");
   assert.equal(config.github.sync.enabled, true);
   assert.deepEqual(config.github.sync.retryBackoffSeconds, [30, 120, 600]);
+  assert.equal(config.github.project?.enabled, false);
+  assert.equal(config.credentials?.github.tokenEnv, "GITHUB_TOKEN");
+  assert.equal(config.credentials?.github.allowGhTokenFallback, true);
+  assert.equal(config.credentials?.hostSdk.codex.mode, "sdk_default");
+  assert.equal(config.credentials?.hostSdk.opencode.mode, "sdk_default");
   assert.equal(config.git.baseBranch, "main");
   assert.equal(config.git.worktreesDir, ".northstar/runtime/worktrees");
   assert.equal(config.git.syncWorktreeDir, ".northstar/runtime/sync-worktrees/main");
   assert.equal(config.policy.githubSyncBlocksLifecycle, false);
   assert.equal(config.policy.quarantineRequiresOperator, true);
+});
+
+test("rejects unknown runtime host adapter", () => {
+  assert.throws(
+    () => validateRuntimeConfig({
+      schema_version: "1.1",
+      project: { name: "x", root: "/tmp/x" },
+      runtime: {
+        db_path: ".northstar/runtime/control-plane.sqlite3",
+        host_adapter: "unknown",
+        development_capacity: 1,
+        release_capacity: 1,
+        heartbeat_interval_seconds: 30,
+        lease_timeout_seconds: 180,
+        child_timeout_seconds: 7200,
+        auto_release: false,
+        session_scope: "stage_root",
+      },
+      workflow: { package: "northstar/workflows/issue-to-pr-release", id: "issue_to_pr_release", version: "1.0", domain: "software_development" },
+      github: {
+        repo: "owner/name",
+        intake: { enabled: true, label: "northstar:ready" },
+        sync: { enabled: true, retry_backoff_seconds: [30] },
+      },
+      git: { base_branch: "main", worktrees_dir: ".northstar/runtime/worktrees", sync_worktree_dir: ".northstar/runtime/sync-worktrees/main" },
+      policy: { github_sync_blocks_lifecycle: false, quarantine_requires_operator: true },
+      credentials: {
+        github: { token_env: "GITHUB_TOKEN", allow_gh_token_fallback: true },
+        host_sdk: { codex: { mode: "sdk_default" }, opencode: { mode: "sdk_default" } },
+      },
+    }),
+    /runtime.host_adapter must be codex or opencode/,
+  );
 });
 
 test("rejects missing required config fields with field names", () => {
