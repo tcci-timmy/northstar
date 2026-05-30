@@ -1,0 +1,50 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { main, createManualOrchestratorCommandRunner } from "../../src/cli/entrypoint.ts";
+
+test("manual orchestrator CLI commands require issue selector", async () => {
+  const errors: string[] = [];
+  const originalError = console.error;
+  console.error = (line?: unknown) => errors.push(String(line));
+  try {
+    const code = await main(["start", "--config", "tests/fixtures/.northstar.yaml"]);
+    assert.equal(code, 1);
+    assert.match(errors.join("\n"), /--issue is required/);
+  } finally {
+    console.error = originalError;
+  }
+});
+
+test("inspect command accepts issue selector and config", async () => {
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (line?: unknown) => logs.push(String(line));
+  try {
+    const code = await main(["inspect", "--issue", "101", "--config", "tests/fixtures/.northstar.yaml", "--dry-run"]);
+    assert.equal(code, 0);
+    assert.match(logs.join("\n"), /"type":"inspect"/);
+    assert.match(logs.join("\n"), /"issue":"101"/);
+  } finally {
+    console.log = originalLog;
+  }
+});
+
+test("manual command runner dispatches non-dry-run commands to orchestrator", async () => {
+  const calls: string[] = [];
+  const runner = createManualOrchestratorCommandRunner({
+    createOrchestrator: async () => ({
+      intakeIssue: async () => ({ ok: true }),
+      startIssue: async (input) => {
+        calls.push(`start:${input.issueId}`);
+        return { ok: true };
+      },
+      reconcileIssue: async () => ({ ok: true }),
+      releaseIssue: async () => ({ ok: true }),
+      inspectIssue: () => ({ ok: true }),
+    }),
+  });
+
+  const result = await runner(["start", "--issue", "101", "--config", "tests/fixtures/.northstar.yaml"]);
+  assert.deepEqual(result, { ok: true });
+  assert.deepEqual(calls, ["start:github:101"]);
+});

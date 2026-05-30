@@ -96,7 +96,13 @@ export function buildCliCommand(argv: string[]): BuiltCliCommand {
   };
 }
 
-function optionValue(args: string[], option: string): string | undefined {
+export function requireOption(args: string[], option: string): string {
+  const value = optionValue(args, option);
+  if (!value) throw new Error(`${option} is required`);
+  return value;
+}
+
+export function optionValue(args: string[], option: string): string | undefined {
   const index = args.indexOf(option);
   return index === -1 ? undefined : args[index + 1];
 }
