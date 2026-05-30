@@ -42,15 +42,23 @@ export function diagnoseRecovery(input = {}) {
 }
 
 export function recoveryReport(input) {
+  if (isDiagnosisInput(input)) {
+    const diagnoses = normalizeDiagnosisInput(input);
+    return {
+      text: diagnoses.map(recoveryDiagnosisText).join("\n\n"),
+      diagnoses,
+    };
+  }
+
   if (isSimpleRecoveryInput(input)) {
     const diagnosis = diagnoseSimpleInput(input);
     return {
-      text: recoveryReportText(diagnosis, commandPlan("inspect", diagnosis.issue).text),
+      text: recoveryReportText(diagnosis, commandPlan("inspect", diagnosis.issue)),
       diagnoses: [diagnosis],
     };
   }
 
-  const diagnoses = isDiagnosisInput(input) ? normalizeDiagnosisInput(input) : diagnoseRecovery(input);
+  const diagnoses = diagnoseRecovery(input);
 
   return {
     text: diagnoses.map(recoveryDiagnosisText).join("\n\n"),
@@ -154,14 +162,21 @@ function newSimpleDiagnosis({ issueNumber, state, diagnosis, action, commandPlan
   };
 }
 
-function recoveryReportText(diagnosis, commandText) {
-  return [
+function recoveryReportText(diagnosis, precheckCommandPlan) {
+  const lines = [
     `issue: #${diagnosis.issue}`,
     `state: ${diagnosis.state}`,
     `diagnosis: ${diagnosis.diagnosis}`,
     `requires_confirmation: ${diagnosis.requiresConfirmation ? "yes" : "no"}`,
-    commandText,
-  ].join("\n");
+  ];
+
+  if (precheckCommandPlan.text !== diagnosis.commandPlan.text) {
+    lines.push(`precheck_command: ${precheckCommandPlan.text}`);
+  }
+
+  lines.push(`recovery_command: ${diagnosis.commandPlan.text}`);
+
+  return lines.join("\n");
 }
 
 function recoveryDiagnosisText(diagnosis) {

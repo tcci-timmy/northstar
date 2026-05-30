@@ -260,6 +260,31 @@ test("northstar recovery report accepts simple raw input directly", async () => 
   assert.match(report.text, /northstar inspect --issue 123/);
 });
 
+test("northstar recovery report preserves simple diagnosis objects", async () => {
+  const { diagnoseRecovery, recoveryReport } = await import(recoveryModule);
+  const simpleInput = { issue: 1, lifecycle: "quarantined", leaseExpired: true };
+  const diagnosis = diagnoseRecovery(simpleInput);
+
+  const report = recoveryReport(diagnosis);
+
+  assert.equal(report.diagnoses.length, 1);
+  assert.equal(report.diagnoses[0], diagnosis);
+  assert.equal(report.diagnoses[0].diagnosis, diagnosis.diagnosis);
+  assert.deepEqual(report.diagnoses[0].commandPlan, diagnosis.commandPlan);
+  assert.match(report.text, /Command Plan: northstar resume --issue 1/);
+});
+
+test("northstar recovery report text aligns simple raw precheck and recovery commands", async () => {
+  const { recoveryReport } = await import(recoveryModule);
+
+  const report = recoveryReport({ issue: 123, lifecycle: "quarantined", leaseExpired: true });
+
+  assert.match(report.text, /precheck_command: northstar inspect --issue 123/);
+  assert.match(report.text, /recovery_command: northstar resume --issue 123/);
+  assert.equal(report.diagnoses[0].commandPlan.text, "northstar resume --issue 123");
+  assert.match(report.text, new RegExp(`recovery_command: ${report.diagnoses[0].commandPlan.text}`));
+});
+
 test("northstar recovery report accepts hydrated raw issue wrappers", async () => {
   const { recoveryReport } = await import(recoveryModule);
 
