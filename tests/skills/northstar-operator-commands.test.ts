@@ -19,6 +19,7 @@ test("northstar operator commands map issue intents to explicit argv plans", asy
   for (const intent of ["intake", "start", "reconcile", "release", "inspect"]) {
     assert.deepEqual(commandPlanForIntent({ intent, configPath, issue: 42 }), {
       argv: ["node", "--run", "northstar", "--", intent, "--config", configPath, "--issue", "42"],
+      metadata: { skill_operator_issue_commands_mapped: true },
     });
   }
 });
@@ -29,9 +30,15 @@ test("northstar operator commands support watch options without issue selectors"
 
   assert.deepEqual(commandPlanForIntent({ intent: "watch", configPath }), {
     argv: ["node", "--run", "northstar", "--", "watch", "--config", configPath],
+    metadata: { skill_operator_issue_commands_mapped: true },
   });
   assert.deepEqual(commandPlanForIntent({ intent: "watch", configPath, maxCycles: 3, logJson: true }), {
     argv: ["node", "--run", "northstar", "--", "watch", "--config", configPath, "--max-cycles", "3", "--log-json"],
+    metadata: { skill_operator_issue_commands_mapped: true },
+  });
+  assert.deepEqual(commandPlanForIntent({ intent: "watch", configPath, logJson: false }), {
+    argv: ["node", "--run", "northstar", "--", "watch", "--config", configPath],
+    metadata: { skill_operator_issue_commands_mapped: true },
   });
 });
 
@@ -43,6 +50,36 @@ test("northstar operator commands reject missing or invalid issue selectors", as
     assert.throws(
       () => commandPlanForIntent({ intent: "start", configPath, issue }),
       /NORTHSTAR_SKILL_ISSUE_REQUIRED/,
+    );
+  }
+});
+
+test("northstar operator commands reject missing or invalid config paths", async () => {
+  const { commandPlanForIntent } = await import(operatorCommandsModule);
+
+  for (const configPath of [undefined, null, "", "   ", { path: "/repo/.northstar.yaml" }]) {
+    assert.throws(
+      () => commandPlanForIntent({ intent: "start", configPath, issue: 42 }),
+      /NORTHSTAR_SKILL_CONFIG_REQUIRED/,
+    );
+  }
+});
+
+test("northstar operator commands reject invalid watch options", async () => {
+  const { commandPlanForIntent } = await import(operatorCommandsModule);
+  const configPath = "/repo/.northstar.yaml";
+
+  for (const maxCycles of [null, "", "4.5", 4.5, 0, -1]) {
+    assert.throws(
+      () => commandPlanForIntent({ intent: "watch", configPath, maxCycles }),
+      /NORTHSTAR_SKILL_INVALID_WATCH_OPTION/,
+    );
+  }
+
+  for (const logJson of [null, "", "true", 1, 0, {}]) {
+    assert.throws(
+      () => commandPlanForIntent({ intent: "watch", configPath, logJson }),
+      /NORTHSTAR_SKILL_INVALID_WATCH_OPTION/,
     );
   }
 });

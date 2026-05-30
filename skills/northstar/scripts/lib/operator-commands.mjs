@@ -1,7 +1,10 @@
 export const ISSUE_REQUIRED_ERROR = "NORTHSTAR_SKILL_ISSUE_REQUIRED";
+export const CONFIG_REQUIRED_ERROR = "NORTHSTAR_SKILL_CONFIG_REQUIRED";
+export const INVALID_WATCH_OPTION_ERROR = "NORTHSTAR_SKILL_INVALID_WATCH_OPTION";
 export const UNKNOWN_INTENT_ERROR = "NORTHSTAR_SKILL_UNKNOWN_INTENT";
 
 const issueIntents = ["intake", "start", "reconcile", "release", "inspect"];
+const operatorCommandMetadata = { skill_operator_issue_commands_mapped: true };
 
 export const supportedOperatorIntents = [...issueIntents, "watch"];
 
@@ -11,7 +14,8 @@ export function commandPlanForIntent(input = {}) {
     throw newOperatorCommandError(UNKNOWN_INTENT_ERROR);
   }
 
-  const argv = ["node", "--run", "northstar", "--", intent, "--config", String(input.configPath ?? "")];
+  const configPath = normalizeConfigPath(input.configPath);
+  const argv = ["node", "--run", "northstar", "--", intent, "--config", configPath];
 
   if (issueIntents.includes(intent)) {
     argv.push("--issue", normalizeIssue(input.issue));
@@ -19,15 +23,25 @@ export function commandPlanForIntent(input = {}) {
 
   if (intent === "watch") {
     if (input.maxCycles !== undefined) {
-      argv.push("--max-cycles", normalizePositiveInteger(input.maxCycles, ISSUE_REQUIRED_ERROR));
+      argv.push("--max-cycles", normalizePositiveInteger(input.maxCycles, INVALID_WATCH_OPTION_ERROR));
     }
 
     if (input.logJson === true) {
       argv.push("--log-json");
+    } else if (input.logJson !== undefined && input.logJson !== false) {
+      throw newOperatorCommandError(INVALID_WATCH_OPTION_ERROR);
     }
   }
 
-  return { argv };
+  return { argv, metadata: { ...operatorCommandMetadata } };
+}
+
+function normalizeConfigPath(configPath) {
+  if (typeof configPath === "string" && configPath.trim() !== "") {
+    return configPath;
+  }
+
+  throw newOperatorCommandError(CONFIG_REQUIRED_ERROR);
 }
 
 function normalizeIssue(issue) {
