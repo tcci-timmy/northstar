@@ -280,6 +280,26 @@ test("production orchestrator coverage matrix maps quantified production require
   }
 });
 
+test("domain driver registry coverage matrix maps registry and software-dev requirements", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/domain-driver-registry-coverage.md"), "utf8");
+  for (const required of [
+    "Domain registry",
+    "Deferred domains",
+    "Production SoftwareDevDriver",
+    "Production CLI/watch",
+    "Production-live E2E",
+    "tests/orchestrator/domain-registry.test.ts",
+    "tests/orchestrator/software-dev-driver.test.ts",
+    "tests/orchestrator/production-factory.test.ts",
+    "tests/e2e-production-live/production-live.test.ts",
+    "src/orchestrator/domain-registry.ts",
+    "src/orchestrator/software-dev-driver.ts",
+    "src/orchestrator/production-factory.ts",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(required)));
+  }
+});
+
 test("full coverage matrix maps AC-01 through AC-23", async () => {
   const matrix = await readFile(join(repoRoot, "docs/superpowers/full-ac-coverage.md"), "utf8");
   for (let ac = 1; ac <= 23; ac += 1) {

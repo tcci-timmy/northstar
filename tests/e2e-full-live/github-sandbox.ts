@@ -36,6 +36,14 @@ export class GitHubSandboxClient {
     return await this.request(`/issues`, "POST", input);
   }
 
+  async readIssue(number: number): Promise<SandboxIssue & { state?: string }> {
+    return await this.request(`/issues/${number}`, "GET");
+  }
+
+  async addLabels(number: number, labels: string[]): Promise<void> {
+    await this.request(`/issues/${number}/labels`, "POST", { labels });
+  }
+
   async createFixtureBranch(input: {
     branch: string;
     base: string;
@@ -92,6 +100,13 @@ export class GitHubSandboxClient {
 
   async createPullRequest(input: { title: string; head: string; base: string; body: string }): Promise<SandboxPullRequest> {
     return await this.request(`/pulls`, "POST", input);
+  }
+
+  async listPullRequests(input: { head: string; base: string; state?: "open" | "closed" | "all" }): Promise<SandboxPullRequest[]> {
+    return await this.request(
+      `/pulls?state=${input.state ?? "all"}&head=${encodeURIComponent(this.repo.split("/")[0] + ":" + input.head)}&base=${encodeURIComponent(input.base)}`,
+      "GET",
+    );
   }
 
   async listPullRequestFiles(number: number): Promise<Array<{ filename: string }>> {

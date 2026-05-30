@@ -1,3 +1,6 @@
+import type { RuntimeContext } from "../types/control-plane.ts";
+import type { RoleDefinition, WorkflowDefinition } from "../types/workflow.ts";
+
 export interface StagePreparation {
   worktreePath: string;
   branch: string;
@@ -15,38 +18,78 @@ export interface ReleaseResult {
   mergeSha: string;
 }
 
+export interface DomainIssueContext {
+  id: string;
+  number: number;
+  title: string;
+  body: string;
+  sourceUrl: string;
+}
+
+export interface DomainWorkflowContext {
+  id: string;
+  domain?: string;
+}
+
+export interface DomainStageContext {
+  name: string;
+}
+
+export interface DomainRoleContext {
+  name: string;
+  definition: RoleDefinition;
+}
+
+export interface DomainDriverContext {
+  issue: DomainIssueContext;
+  workflow: DomainWorkflowContext;
+  stage: DomainStageContext;
+  role: DomainRoleContext;
+  runtimeContext: RuntimeContext;
+}
+
+export interface FinalizeWorkerArtifactInput extends DomainDriverContext {
+  branch: string;
+  changedFiles: string[];
+}
+
+export interface ReleaseVerifiedItemInput extends DomainDriverContext {
+  releaseMetadata?: Record<string, unknown>;
+}
+
 export interface DomainDriver {
-  prepareStage(input: { issueId: string; issueNumber: number; stageName: string; roleName: string }): Promise<StagePreparation>;
-  finalizeWorkerArtifact(input: { issueId: string; branch: string; changedFiles: string[] }): Promise<PullRequestResult>;
-  releaseVerifiedItem(input: { issueId: string; prNumber: number }): Promise<ReleaseResult>;
+  prepareStage(input: DomainDriverContext): Promise<StagePreparation>;
+  finalizeWorkerArtifact(input: FinalizeWorkerArtifactInput): Promise<PullRequestResult>;
+  releaseVerifiedItem(input: ReleaseVerifiedItemInput): Promise<ReleaseResult>;
 }
 
 export class FakeDomainDriver implements DomainDriver {
   readonly metrics = { domain_driver_dispatches: 0 };
 
-  async prepareStage(input: { issueId: string; issueNumber: number; stageName: string; roleName: string }): Promise<StagePreparation> {
+  async prepareStage(input: DomainDriverContext): Promise<StagePreparation> {
     this.metrics.domain_driver_dispatches += 1;
     return {
-      worktreePath: `/tmp/northstar/${input.issueId.replace(/[^a-z0-9-]/gi, "-")}`,
-      branch: `northstar/${input.issueNumber}-${input.stageName}`,
+      worktreePath: `/tmp/northstar/${input.issue.id.replace(/[^a-z0-9-]/gi, "-")}`,
+      branch: `northstar/${input.issue.number}-${input.stage.name}`,
     };
   }
 
-  async finalizeWorkerArtifact(input: { issueId: string; branch: string; changedFiles: string[] }): Promise<PullRequestResult> {
+  async finalizeWorkerArtifact(input: FinalizeWorkerArtifactInput): Promise<PullRequestResult> {
     this.metrics.domain_driver_dispatches += 1;
     return {
       prNumber: 1,
-      prUrl: `https://github.test/${input.issueId}/pull/1`,
+      prUrl: `https://github.test/${input.issue.id}/pull/1`,
       branch: input.branch,
       commitSha: "fake-commit-sha",
     };
   }
 
-  async releaseVerifiedItem(input: { issueId: string; prNumber: number }): Promise<ReleaseResult> {
+  async releaseVerifiedItem(input: ReleaseVerifiedItemInput): Promise<ReleaseResult> {
     this.metrics.domain_driver_dispatches += 1;
+    const prNumber = Number(input.releaseMetadata?.prNumber ?? 1);
     return {
       confirmed: true,
-      mergeSha: `merge-${input.prNumber}`,
+      mergeSha: `merge-${prNumber}`,
     };
   }
 }

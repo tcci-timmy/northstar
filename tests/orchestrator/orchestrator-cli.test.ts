@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { SqliteControlPlaneStore } from "../../src/runtime/store.ts";
 import { FakeHostAdapter } from "../../src/adapters/host/fake.ts";
-import { FakeDomainDriver } from "../../src/orchestrator/domain-driver.ts";
+import { FakeDomainDriver, type DomainDriver, type PullRequestResult, type ReleaseResult, type StagePreparation } from "../../src/orchestrator/domain-driver.ts";
 import { createProductionOrchestrator } from "../../src/orchestrator/cycle.ts";
 import { formatManualCliSummary, assertManualCliMetrics } from "../../src/orchestrator/metrics.ts";
 
@@ -46,3 +46,69 @@ test("manual orchestrator runs one issue from intake to completed", async () => 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("orchestrator sends workflow-general context to domain driver", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-context-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const domain = new CapturingDomainDriver();
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain,
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 202,
+      title: "Workflow-general context",
+      body: "Issue body with acceptance details",
+      sourceUrl: "https://github.test/issues/202",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.startIssue({ issueId: "github:202" });
+
+    assert.equal(domain.prepareInput?.issue.id, "github:202");
+    assert.equal(domain.prepareInput?.issue.number, 202);
+    assert.equal(domain.prepareInput?.issue.title, "Workflow-general context");
+    assert.equal(domain.prepareInput?.issue.body, "Issue body with acceptance details");
+    assert.equal(domain.prepareInput?.issue.sourceUrl, "https://github.test/issues/202");
+    assert.equal(domain.prepareInput?.workflow.id, "issue_to_pr_release");
+    assert.equal(domain.prepareInput?.workflow.domain, "software_development");
+    assert.equal(domain.prepareInput?.stage.name, "implementation");
+    assert.equal(domain.prepareInput?.role.name, "issue_worker");
+    assert.equal(domain.prepareInput?.role.definition.agent, "build");
+    assert.deepEqual(domain.prepareInput?.runtimeContext.dependencies, []);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+class CapturingDomainDriver implements DomainDriver {
+  prepareInput?: Parameters<DomainDriver["prepareStage"]>[0];
+
+  async prepareStage(input: Parameters<DomainDriver["prepareStage"]>[0]): Promise<StagePreparation> {
+    this.prepareInput = input;
+    return {
+      worktreePath: `/tmp/northstar/${input.issue.id.replace(/[^a-z0-9-]/gi, "-")}`,
+      branch: `northstar/${input.issue.number}-${input.stage.name}`,
+    };
+  }
+
+  async finalizeWorkerArtifact(input: Parameters<DomainDriver["finalizeWorkerArtifact"]>[0]): Promise<PullRequestResult> {
+    return {
+      prNumber: 1,
+      prUrl: `https://github.test/${input.issue.id}/pull/1`,
+      branch: input.branch,
+      commitSha: "capture-commit-sha",
+    };
+  }
+
+  async releaseVerifiedItem(): Promise<ReleaseResult> {
+    return { confirmed: true, mergeSha: "capture-merge-sha" };
+  }
+}

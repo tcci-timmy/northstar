@@ -1,3 +1,4 @@
+/* c8 ignore start */
 import type { RoleDefinition } from "./workflow.ts";
 
 export interface StartRootSessionRequest {
@@ -32,3 +33,4 @@ export interface HostAdapter {
   resumeHint(root_session_id: string): string;
   capabilities(): string[];
 }
+/* c8 ignore stop */

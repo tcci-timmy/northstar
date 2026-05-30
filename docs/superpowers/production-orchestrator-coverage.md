@@ -14,7 +14,9 @@ Scope: production orchestrator, manual CLI command path, watch command integrati
 | Workflow generality | `workflow_generality_hardcoded_role_chain_matches=0`, `workflow_generality_hardcoded_release_merge_matches=0`; content workflow first stage starts as `writer` | `tests/orchestrator/workflow-generality.test.ts` | `src/orchestrator/cycle.ts`, `src/orchestrator/host-dispatch.ts`, `src/runtime/state-machine.ts` |
 | Stage root dispatch | stage-root host binding records root session, lease, role, child run, and role overrides | `tests/orchestrator/host-dispatch.test.ts` | `src/orchestrator/host-dispatch.ts`, `src/orchestrator/issue-flow.ts` |
 | Recovery metrics | `orchestrator_quarantined_detected>=1`, `orchestrator_resume_attempts>=1`, `orchestrator_retryable_effects_recorded>=1`, `orchestrator_terminal_failures_recorded>=1`, `orchestrator_completed_reversals=0` | `tests/orchestrator/error-recovery.test.ts` | `src/orchestrator/metrics.ts` |
-| Production live | `production_live_completed>=2`, `production_live_opencode_runs_completed>=1`, `production_live_codex_runs_completed>=1`, `production_live_secret_leaks=0`, `production_live_shell_fallbacks=0`; live gate is isolated from `npm test` and clear-skips without `NORTHSTAR_PRODUCTION_LIVE=1` | `tests/e2e-production-live/production-live.test.ts` | `src/orchestrator/cycle.ts`, `src/orchestrator/domain-driver.ts`, pending `src/orchestrator/software-dev-driver.ts` |
+| Production live | `production_live_completed>=2`, `production_live_opencode_runs_completed>=1`, `production_live_codex_runs_completed>=1`, `production_live_secret_leaks=0`, `production_live_shell_fallbacks=0`; live gate is isolated from `npm test` and clear-skips without `NORTHSTAR_PRODUCTION_LIVE=1` | `tests/e2e-production-live/production-live.test.ts` | `src/orchestrator/cycle.ts`, `src/orchestrator/domain-driver.ts`, `src/orchestrator/domain-registry.ts`, `src/orchestrator/production-factory.ts`, `src/orchestrator/software-dev-driver.ts` |
+| Domain driver registry | `domain_registry_registered_domains>=3`, deferred domains fail with `DOMAIN_DRIVER_NOT_IMPLEMENTED`, unknown domains fail with `DOMAIN_DRIVER_UNKNOWN` | `tests/orchestrator/domain-registry.test.ts` | `src/orchestrator/domain-registry.ts` |
+| Production factory | `production_cli_uses_registry=1`, `production_watch_uses_registry=1`, `production_paths_fake_domain_driver_usages=0` | `tests/orchestrator/production-factory.test.ts` | `src/orchestrator/production-factory.ts`, `src/cli/entrypoint.ts`, `src/cli/watch-command.ts` |
 
 ## Requirement Coverage
 
@@ -30,9 +32,9 @@ Mapped requirements:
 - Release lease role is derived from the workflow release stage rather than a fixed role name.
 - Recovery metrics quantify quarantine, resume, retryable effects, terminal failures, and completed reversal guards.
 - Production-live E2E is separated from offline tests and never runs from `npm test`.
-- Production-live E2E clear-skips without live flags and fails explicitly if real production SDK/GitHub driver wiring is requested before implementation.
+- Production-live E2E clear-skips without live flags and uses the production registry/factory/software-development driver when live flags are present.
 - Source scans verify no hard-coded `issue_worker -> pr_verifier -> release_worker` chain and no explicit release-equals-GitHub-merge coupling in orchestrator source.
 
 Deferred requirement:
 
-- Real production-live software-development driver for `src/orchestrator/software-dev-driver.ts` still needs implementation to satisfy the live metrics with real GitHub, OpenCode SDK, and Codex SDK through the production path.
+- Real `content_creation` and `office_automation` domain drivers remain deferred; the registry reserves both domains and fails explicitly until those drivers are implemented.

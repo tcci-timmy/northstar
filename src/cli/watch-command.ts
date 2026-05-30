@@ -38,6 +38,7 @@ export function createWatchOrchestratorRunner(options: {
 }
 
 export async function runWatchCycleWithProductionIntake(input: {
+  intakeEnabled?: boolean;
   listReadyIssues(): Promise<GitHubReadyIssue[]>;
   orchestrator: {
     intakeIssue(input: { issueNumber: number; title: string; body: string; sourceUrl: string; labels: string[] }): Promise<unknown>;
@@ -46,7 +47,7 @@ export async function runWatchCycleWithProductionIntake(input: {
   maxStarts: number;
   autoRelease: boolean;
 }): Promise<{ activeIssues: number; effectsStarted: number; historyRows?: number }> {
-  const issues = await input.listReadyIssues();
+  const issues = input.intakeEnabled === false ? [] : await input.listReadyIssues();
   for (const issue of [...issues].sort((a, b) => a.number - b.number)) {
     await input.orchestrator.intakeIssue({
       issueNumber: issue.number,
@@ -86,6 +87,7 @@ export async function runWatchCommand(args: string[], io: { log(line: string): v
           orchestrator: production.orchestrator,
           autoRelease: config.runtime.autoRelease,
           maxStarts: config.runtime.developmentCapacity,
+          intakeEnabled: config.github.intake.enabled,
         });
       },
     });

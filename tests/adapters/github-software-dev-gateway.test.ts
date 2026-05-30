@@ -29,6 +29,33 @@ test("creates or reuses pull request for branch", async () => {
   assert.equal(calls.some((call) => call.method === "POST"), false);
 });
 
+test("creates pull request when no existing branch PR is open", async () => {
+  const calls: Array<{ path: string; method: string; body?: unknown }> = [];
+  const gateway = new GitHubSoftwareDevGateway({
+    repo: "owner/repo",
+    token: "ghp_token",
+    fetch: async (url, init) => {
+      calls.push({
+        path: String(url),
+        method: init?.method ?? "GET",
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      });
+      if (String(url).includes("/pulls?")) return jsonResponse([]);
+      return jsonResponse({ number: 10, html_url: "https://github.com/owner/repo/pull/10" });
+    },
+  });
+
+  const pr = await gateway.createPullRequest({
+    title: "Issue 2",
+    head: "northstar/issue-2",
+    base: "main",
+    body: "body",
+  });
+
+  assert.equal(pr.number, 10);
+  assert.equal(calls.some((call) => call.path.endsWith("/pulls") && call.method === "POST"), true);
+});
+
 test("confirmed merge requires merge sha", async () => {
   const gateway = new GitHubSoftwareDevGateway({
     repo: "owner/repo",
@@ -37,6 +64,57 @@ test("confirmed merge requires merge sha", async () => {
   });
 
   await assert.rejects(() => gateway.mergePullRequest({ number: 1, commit_title: "merge" }), /MERGE_SHA_MISSING/);
+});
+
+test("github software gateway covers merge false, close, comments, labels, and request errors", async () => {
+  const calls: Array<{ path: string; method: string }> = [];
+  const gateway = new GitHubSoftwareDevGateway({
+    repo: "owner/repo",
+    token: "ghp_token",
+    fetch: async (url, init) => {
+      calls.push({ path: String(url), method: init?.method ?? "GET" });
+      if (String(url).includes("/git/ref/heads/existing")) {
+        return jsonResponse({ object: { sha: "existing-sha" } });
+      }
+      if (String(url).includes("/pulls/3/merge")) {
+        return jsonResponse({ merged: false });
+      }
+      if (String(url).includes("/fail")) {
+        return new Response("ghp_secret", { status: 500 });
+      }
+      return jsonResponse({});
+    },
+  });
+
+  const branch = await gateway.createFixtureBranch({
+    branch: "existing",
+    base: "main",
+    path: "fixture.json",
+    content: "{}",
+    message: "message",
+  });
+  const merge = await gateway.mergePullRequest({ number: 3, commit_title: "merge" });
+  await gateway.closeIssue(3);
+  await gateway.addIssueComment(3, "comment");
+  await gateway.updateIssueLabels(3, ["northstar:running"]);
+
+  assert.equal(branch.commit_sha, "existing-sha");
+  assert.deepEqual(merge, { merged: false, sha: "" });
+  assert.equal(calls.some((call) => call.path.includes("/issues/3/comments") && call.method === "POST"), true);
+  assert.equal(calls.some((call) => call.path.includes("/issues/3/labels") && call.method === "POST"), true);
+});
+
+test("github software gateway redacts request failures", async () => {
+  const gateway = new GitHubSoftwareDevGateway({
+    repo: "owner/repo",
+    token: "ghp_token",
+    fetch: async () => new Response("ghp_secret", { status: 500 }),
+  });
+
+  await assert.rejects(
+    () => gateway.closeIssue(9),
+    (error) => error instanceof Error && /failed with 500/.test(error.message) && !/ghp_secret/.test(error.message),
+  );
 });
 
 function jsonResponse(value: unknown): Response {

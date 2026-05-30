@@ -15,6 +15,7 @@
     "test:e2e:daemon": "node --disable-warning=ExperimentalWarning tests/e2e-daemon/index.test.ts",
     "test:e2e:exceptions": "node --disable-warning=ExperimentalWarning tests/e2e-exceptions/index.test.ts",
     "test:e2e:production-cli-watch": "node --disable-warning=ExperimentalWarning tests/e2e-production-cli-watch/index.test.ts",
+    "test:e2e:production-live-worktree": "node --disable-warning=ExperimentalWarning tests/e2e-production-live-worktree/index.test.ts",
     "test:e2e:full-live": "node --disable-warning=ExperimentalWarning tests/e2e-full-live/index.test.ts",
     "test:e2e:full-live:exceptions:github": "node --disable-warning=ExperimentalWarning tests/e2e-full-live-exceptions/github-exceptions.test.ts",
     "test:e2e:full-live:exceptions:codex": "node --disable-warning=ExperimentalWarning tests/e2e-full-live-exceptions/codex-exceptions.test.ts",

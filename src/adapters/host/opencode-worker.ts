@@ -26,7 +26,7 @@ export class OpenCodeSdkSoftwareDevWorker implements SoftwareDevWorker {
   }
 
   async runImplementation(input: SoftwareDevWorkerInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("implement", input.prompt, this.implementationTimeoutMs);
+    return await this.run("implement", input.prompt, this.implementationTimeoutMs, input.worktree_path);
   }
 
   async runVerification(input: SoftwareDevVerificationInput): Promise<SoftwareDevWorkerResult> {
@@ -37,10 +37,10 @@ export class OpenCodeSdkSoftwareDevWorker implements SoftwareDevWorker {
     this.closeClient?.();
   }
 
-  private async run(role: "implement" | "verify", prompt: string, timeoutMs: number): Promise<SoftwareDevWorkerResult> {
+  private async run(role: "implement" | "verify", prompt: string, timeoutMs: number, workingDirectory = this.workingDirectory): Promise<SoftwareDevWorkerResult> {
     const client = await this.client();
-    const root = await withTimeout(client.startRoot(prompt, this.workingDirectory), timeoutMs, `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} root session timed out or could not authenticate`);
-    const child = await withTimeout(client.startChild(root.id, prompt, this.workingDirectory), timeoutMs, `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} child run timed out or could not authenticate`);
+    const root = await withTimeout(client.startRoot(prompt, workingDirectory), timeoutMs, `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} root session timed out or could not authenticate`);
+    const child = await withTimeout(client.startChild(root.id, prompt, workingDirectory), timeoutMs, `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} child run timed out or could not authenticate`);
     return {
       root_session_id: root.id,
       child_run_id: child.id,

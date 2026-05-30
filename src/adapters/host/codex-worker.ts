@@ -25,14 +25,14 @@ export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
   }
 
   async runImplementation(input: SoftwareDevWorkerInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("implement", input.prompt, this.implementationTimeoutMs);
+    return await this.run("implement", input.prompt, this.implementationTimeoutMs, input.worktree_path);
   }
 
   async runVerification(input: SoftwareDevVerificationInput): Promise<SoftwareDevWorkerResult> {
     return await this.run("verify", input.prompt, this.verificationTimeoutMs);
   }
 
-  private async run(role: "implement" | "verify", prompt: string, timeoutMs: number): Promise<SoftwareDevWorkerResult> {
+  private async run(role: "implement" | "verify", prompt: string, timeoutMs: number, workingDirectory = this.workingDirectory): Promise<SoftwareDevWorkerResult> {
     const sdk = await this.loader();
     const Codex = (sdk as {
       Codex?: new () => {
@@ -48,7 +48,7 @@ export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
 
     const codex = new Codex();
     const root = codex.startThread({
-      workingDirectory: this.workingDirectory,
+      workingDirectory,
       skipGitRepoCheck: true,
       sandboxMode: "workspace-write",
       approvalPolicy: "never",

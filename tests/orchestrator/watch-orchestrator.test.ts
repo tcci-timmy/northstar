@@ -48,6 +48,29 @@ test("watch intakes ready github issues before running cycle", async () => {
   assert.equal(result.historyRows, 3);
 });
 
+test("watch skips github ready issue discovery when intake is disabled", async () => {
+  let listed = 0;
+  const result = await runWatchCycleWithProductionIntake({
+    intakeEnabled: false,
+    listReadyIssues: async () => {
+      listed += 1;
+      return [readyIssue({ number: 1, title: "Skipped" })];
+    },
+    orchestrator: {
+      intakeIssue: async () => {
+        throw new Error("intake should not run when disabled");
+      },
+      runCycle: async () => ({ activeIssues: 1, effectsStarted: 0, historyRows: 2 }),
+    },
+    maxStarts: 1,
+    autoRelease: false,
+  });
+
+  assert.equal(listed, 0);
+  assert.equal(result.activeIssues, 1);
+  assert.equal(result.historyRows, 2);
+});
+
 function readyIssue(input: { number: number; title: string }) {
   return {
     issueId: `github:${input.number}`,

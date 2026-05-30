@@ -72,7 +72,7 @@ export function sanitizeSlug(value: string): string {
 }
 
 function gitCommand(args: string[]): GitCommand {
-  const spec = commandSpec("git", args);
+  const spec = commandSpec("git", args)
   const [command, ...safeArgs] = spec.argv;
   return { command, args: safeArgs };
 }

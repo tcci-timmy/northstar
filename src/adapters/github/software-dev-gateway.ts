@@ -108,7 +108,7 @@ export class GitHubSoftwareDevGateway implements SoftwareDevGitHubGateway {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (!response.ok) {
-      throw new Error(`GitHub software-dev gateway failed with ${response.status}: ${redactSecrets(await response.text())}`);
+      throw new Error(`GitHub software-dev gateway failed with ${response.status}: ${redactTokenShapes(await response.text())}`);
     }
     return await response.json() as T;
   }
@@ -116,4 +116,8 @@ export class GitHubSoftwareDevGateway implements SoftwareDevGitHubGateway {
 
 function repoOwner(repo: string): string {
   return repo.split("/")[0] ?? repo;
+}
+
+function redactTokenShapes(value: string): string {
+  return redactSecrets(value).replace(/\b(?:ghp|gho|github_pat)_[A-Za-z0-9_]+\b/g, "[REDACTED]");
 }

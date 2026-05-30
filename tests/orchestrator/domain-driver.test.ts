@@ -5,17 +5,86 @@ import { FakeDomainDriver } from "../../src/orchestrator/domain-driver.ts";
 test("fake domain driver records software-dev PR release operations", async () => {
   const driver = new FakeDomainDriver();
   const prepared = await driver.prepareStage({
-    issueId: "github:1",
-    issueNumber: 1,
-    stageName: "implementation",
-    roleName: "issue_worker",
+    issue: {
+      id: "github:1",
+      number: 1,
+      title: "Fake issue",
+      body: "Fake body",
+      sourceUrl: "https://github.test/issues/1",
+    },
+    workflow: {
+      id: "issue_to_pr_release",
+      domain: "software_development",
+    },
+    stage: {
+      name: "implementation",
+    },
+    role: {
+      name: "issue_worker",
+      definition: {
+        run_mode: "background_child",
+        agent: "build",
+        load_skills: [],
+        timeout_seconds: 60,
+      },
+    },
+    runtimeContext: {},
   });
   const pr = await driver.finalizeWorkerArtifact({
-    issueId: "github:1",
+    issue: {
+      id: "github:1",
+      number: 1,
+      title: "Fake issue",
+      body: "Fake body",
+      sourceUrl: "https://github.test/issues/1",
+    },
+    workflow: {
+      id: "issue_to_pr_release",
+      domain: "software_development",
+    },
+    stage: {
+      name: "implementation",
+    },
+    role: {
+      name: "issue_worker",
+      definition: {
+        run_mode: "background_child",
+        agent: "build",
+        load_skills: [],
+        timeout_seconds: 60,
+      },
+    },
+    runtimeContext: {},
     branch: prepared.branch,
     changedFiles: ["src/example.ts"],
   });
-  const release = await driver.releaseVerifiedItem({ issueId: "github:1", prNumber: pr.prNumber });
+  const release = await driver.releaseVerifiedItem({
+    issue: {
+      id: "github:1",
+      number: 1,
+      title: "Fake issue",
+      body: "Fake body",
+      sourceUrl: "https://github.test/issues/1",
+    },
+    workflow: {
+      id: "issue_to_pr_release",
+      domain: "software_development",
+    },
+    stage: {
+      name: "release",
+    },
+    role: {
+      name: "release_worker",
+      definition: {
+        run_mode: "background_child",
+        agent: "release",
+        load_skills: [],
+        timeout_seconds: 60,
+      },
+    },
+    runtimeContext: {},
+    releaseMetadata: pr,
+  });
 
   assert.equal(prepared.worktreePath.endsWith("/github-1"), true);
   assert.equal(pr.prNumber, 1);

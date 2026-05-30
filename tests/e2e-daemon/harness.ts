@@ -108,7 +108,7 @@ async function writeDaemonConfig(dir: string): Promise<string> {
     `  root: ${dir}`,
     "runtime:",
     "  db_path: .northstar/runtime/control-plane.sqlite3",
-    "  host_adapter: fake",
+    "  host_adapter: opencode",
     "  development_capacity: 1",
     "  release_capacity: 1",
     "  heartbeat_interval_seconds: 30",
@@ -123,7 +123,7 @@ async function writeDaemonConfig(dir: string): Promise<string> {
     "github:",
     "  repo: owner/name",
     "  intake:",
-    "    enabled: true",
+    "    enabled: false",
     "    label: northstar:ready",
     "  sync:",
     "    enabled: false",
@@ -136,6 +136,15 @@ async function writeDaemonConfig(dir: string): Promise<string> {
     "policy:",
     "  github_sync_blocks_lifecycle: false",
     "  quarantine_requires_operator: true",
+    "credentials:",
+    "  github:",
+    "    token_env: NORTHSTAR_DAEMON_E2E_TOKEN",
+    "    allow_gh_token_fallback: false",
+    "  host_sdk:",
+    "    codex:",
+    "      mode: sdk_default",
+    "    opencode:",
+    "      mode: sdk_default",
     "",
   ].join("\n"));
   seedActiveRuntimeState(join(dir, ".northstar/runtime/control-plane.sqlite3"));
@@ -229,6 +238,10 @@ async function spawnLoggedProcess(args: string[]): Promise<{
   const stderrHandle = await open(stderrPath, "w+");
   const child = spawn(process.execPath, args, {
     cwd: process.cwd(),
+    env: {
+      ...process.env,
+      NORTHSTAR_DAEMON_E2E_TOKEN: "northstar-daemon-e2e-token",
+    },
     stdio: ["ignore", stdoutHandle.fd, stderrHandle.fd],
   }) as ChildProcessWithoutNullStreams;
   return {
