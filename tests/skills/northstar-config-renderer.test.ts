@@ -64,6 +64,31 @@ test("northstar config renderer draft requires githubRepo", async () => {
   }
 });
 
+test("northstar config renderer draft rejects malformed githubRepo values", async () => {
+  const { renderNorthstarConfigDraft } = await import(configRendererModule);
+  const dir = await mkdtemp(join(tmpdir(), "northstar-config-renderer-draft-invalid-repo-"));
+
+  try {
+    for (const githubRepo of [
+      "",
+      "   ",
+      "owner",
+      "owner/repo/extra",
+      "owner//repo",
+      "/owner/repo",
+      "owner/repo\nmalicious",
+      "https://github.com/owner/repo.git",
+    ]) {
+      await assert.rejects(
+        () => renderNorthstarConfigDraft({ projectRoot: dir, githubRepo }),
+        /NORTHSTAR_CONFIG_RENDER_GITHUB_REPO_REQUIRED/,
+      );
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("northstar config renderer requires a supplied or discoverable GitHub repo", async () => {
   const { renderConfigFromCwd } = await import(configRendererModule);
   const dir = await mkdtemp(join(tmpdir(), "northstar-config-renderer-no-repo-"));
@@ -91,6 +116,47 @@ test("northstar config renderer requires a supplied or discoverable GitHub repo"
       },
     );
     await assert.rejects(() => access(configPath), { code: "ENOENT" });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("northstar config renderer discovers repo from local origin inside a git repo", async () => {
+  const { renderConfigFromCwd } = await import(configRendererModule);
+  const dir = await mkdtemp(join(tmpdir(), "northstar-config-renderer-local-origin-"));
+
+  try {
+    await git(dir, ["init"]);
+    await git(dir, ["config", "--local", "remote.origin.url", "https://github.com/owner/repo.git"]);
+
+    const draft = await renderConfigFromCwd({ cwd: dir });
+
+    assert.match(draft.content, /repo: owner\/repo/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("northstar config renderer ignores global git origin inside a repo", async () => {
+  const { renderConfigFromCwd } = await import(configRendererModule);
+  const dir = await mkdtemp(join(tmpdir(), "northstar-config-renderer-inside-repo-global-origin-"));
+  const home = join(dir, "home");
+  const repo = join(dir, "repo");
+  const globalGitConfig = join(dir, "global-gitconfig");
+
+  try {
+    await mkdir(home);
+    await mkdir(repo);
+    await writeFile(globalGitConfig, '[remote "origin"]\n\turl = https://github.com/global/repo.git\n', "utf8");
+    await git(repo, ["init"], {
+      HOME: home,
+      GIT_CONFIG_GLOBAL: globalGitConfig,
+    });
+
+    await assert.rejects(
+      () => renderConfigFromCwd({ cwd: repo }),
+      /NORTHSTAR_CONFIG_RENDER_GITHUB_REPO_REQUIRED/,
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -162,3 +228,13 @@ test("northstar config renderer parseGitHubRemote supports GitHub remotes and ig
   assert.equal(parseGitHubRemote("https://example.com/owner/repo.git"), undefined);
   assert.equal(parseGitHubRemote("git@example.com:owner/repo.git"), undefined);
 });
+
+async function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = {}) {
+  return execFileAsync("git", args, {
+    cwd,
+    env: {
+      ...process.env,
+      ...env,
+    },
+  });
+}

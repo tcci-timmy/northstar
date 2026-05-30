@@ -24,6 +24,11 @@ export function parseGitHubRemote(remote) {
   return undefined;
 }
 
+export function parseGitHubRepo(repo) {
+  const value = String(repo ?? "");
+  return /^[^/\s]+\/[^/\s]+$/.test(value) ? value : undefined;
+}
+
 export async function renderNorthstarConfigDraft(input) {
   const configPath = input.path ?? resolve(input.projectRoot ?? input.cwd ?? process.cwd(), ".northstar.yaml");
   const projectRoot = input.projectRoot ?? input.cwd ?? dirname(configPath);
@@ -78,8 +83,7 @@ function normalizeGitHubRepo(repo) {
     return undefined;
   }
 
-  const trimmed = String(repo).trim();
-  return trimmed === "" ? undefined : trimmed;
+  return parseGitHubRepo(repo);
 }
 
 function newNorthstarConfigRenderError(code) {
