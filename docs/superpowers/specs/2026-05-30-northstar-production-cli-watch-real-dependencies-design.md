@@ -36,7 +36,6 @@ In scope:
 Out of scope:
 
 - Publishing `@northstar/runtime` to npm.
-- Native GitHub linked issue parsing beyond explicit issue-body dependency markers.
 - Production OS service installation.
 - Content creation and office automation driver implementations.
 
@@ -182,6 +181,11 @@ Rules:
 - Explicit dependency markers are parsed from issue body:
   - `Depends-On: #123`
   - `Blocked-By: #123`
+- Native GitHub linked issue dependency discovery is included:
+  - issue timeline `connected_event`, `cross-referenced`, or equivalent linked-reference events when available
+  - task-list style references in issue body such as `- [ ] #123`
+  - GitHub API permission or shape failures become retryable intake warnings
+- Marker and native dependency sources are merged, deduplicated, sorted, and persisted in runtime context/history.
 
 If a dependency is not completed or is not yet known to Northstar, the issue remains deferred with an auditable reason. This is not a lifecycle failure.
 
@@ -269,7 +273,7 @@ Project sync is observability, not core lifecycle, unless `policy.github_sync_bl
 3. Build production dependencies through `ProductionDependencyFactory`.
 4. Scan configured GitHub repo open issues.
 5. Intake eligible `northstar:ready` issues.
-6. Parse dependency markers.
+6. Parse dependency markers and native linked issue dependencies.
 7. Run scheduler:
    - completed dependencies only
    - issue number ascending
@@ -503,6 +507,7 @@ Coverage:
 - Host adapter default and role override.
 - Ready-label issue discovery.
 - Dependency marker parsing.
+- Native linked issue dependency discovery and retryable API failure behavior.
 - Worktree command generation through argv arrays.
 - No root checkout/switch.
 - Secret redaction.
@@ -566,6 +571,11 @@ github_ready_issues_discovered >= 2
 github_non_ready_issues_ignored >= 1
 dependency_blocked_dispatches >= 1
 dependency_order_violations = 0
+native_linked_issue_dependencies_discovered >= 1
+native_linked_issue_dependencies_merged_with_markers >= 1
+native_linked_issue_dependency_duplicates_removed >= 1
+native_linked_issue_api_failure_retryable >= 1
+native_linked_issue_api_failure_does_not_fail_lifecycle = 1
 role_host_default_resolutions >= 1
 role_host_override_resolutions >= 1
 github_token_env_used = 1
@@ -627,7 +637,6 @@ git status --short
 
 ## Deferred Work
 
-- Native GitHub linked issue dependency discovery.
 - Production OS service packaging.
 - npm package publishing.
 - `content_creation` production domain driver.
