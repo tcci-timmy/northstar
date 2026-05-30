@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { basename } from "node:path";
 import { FakeDomainDriver } from "../../src/orchestrator/domain-driver.ts";
 
 test("fake domain driver records software-dev PR release operations", async () => {
@@ -86,7 +87,7 @@ test("fake domain driver records software-dev PR release operations", async () =
     releaseMetadata: pr,
   });
 
-  assert.equal(prepared.worktreePath.endsWith("/github-1"), true);
+  assert.equal(basename(prepared.worktreePath), "github-1");
   assert.equal(pr.prNumber, 1);
   assert.equal(release.confirmed, true);
   assert.equal(driver.metrics.domain_driver_dispatches, 3);

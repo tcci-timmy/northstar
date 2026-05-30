@@ -17,7 +17,10 @@ export function commandSpec(command, args = []) {
 }
 
 export function runCommand(spec, options = {}) {
-  commandSpec(spec.command, spec.args ?? []);
+  commandSpec(
+    spec.command,
+    spec.args ?? [],
+  );
   return new Promise((resolve) => {
     execFile(spec.command, spec.args ?? [], {
       cwd: options.cwd,

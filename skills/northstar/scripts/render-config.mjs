@@ -18,6 +18,9 @@ export function parseRenderConfigArgs(args) {
       parsed.confirmed = true;
       continue;
     }
+    if (arg === "--json") {
+      continue;
+    }
 
     if (!["--cwd", "--github-repo", "--base-branch"].includes(arg)) {
       throw new Error(`Unknown argument: ${arg}`);

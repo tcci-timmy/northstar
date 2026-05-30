@@ -34,6 +34,19 @@ test("production source does not construct shell-chain runtime commands", async 
   assert.deepEqual(violations, []);
 });
 
+test("production source avoids host-specific absolute path literals", async () => {
+  const forbiddenPatterns = [/\/home\/timmypai\/apps\/northstar/, /\/tmp\/northstar/, /\/bin\/sh/, /\.sh\b/];
+  const violations: string[] = [];
+  for (const file of await listSourceFiles(join(repoRoot, "src"))) {
+    const content = await readFile(file, "utf8");
+    if (forbiddenPatterns.some((pattern) => pattern.test(content))) {
+      violations.push(file);
+    }
+  }
+
+  assert.deepEqual(violations, []);
+});
+
 test("host adapters are SDK-first and do not shell out to host CLIs", async () => {
   const opencode = await readFile(join(repoRoot, "src/adapters/host/opencode.ts"), "utf8");
   const codex = await readFile(join(repoRoot, "src/adapters/host/codex.ts"), "utf8");
@@ -297,6 +310,22 @@ test("domain driver registry coverage matrix maps registry and software-dev requ
     "src/orchestrator/production-factory.ts",
   ]) {
     assert.match(matrix, new RegExp(escapeRegExp(required)));
+  }
+});
+
+test("northstar global skill coverage matrix maps skill requirements", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/northstar-global-skill-coverage.md"), "utf8");
+  for (const requirement of [
+    "Bootstrap config draft requires confirmation",
+    "Global sync overwrites target",
+    "Doctor reports platform, SQLite, git, gh, CLI, SDK",
+    "Project setup requires confirmation and defines fields/views",
+    "Operator issue commands map to argv arrays",
+    "Recovery scenarios and risk gates",
+    "Linux/macOS/Windows path fixtures and no Unix-only hardcoding",
+    "Skill source instructions exist",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(requirement)));
   }
 });
 

@@ -1,3 +1,5 @@
+import { tmpdir } from "node:os";
+import path from "node:path";
 import type { RuntimeContext } from "../types/control-plane.ts";
 import type { RoleDefinition, WorkflowDefinition } from "../types/workflow.ts";
 
@@ -68,8 +70,9 @@ export class FakeDomainDriver implements DomainDriver {
 
   async prepareStage(input: DomainDriverContext): Promise<StagePreparation> {
     this.metrics.domain_driver_dispatches += 1;
+    const issueSlug = input.issue.id.replace(/[^a-z0-9-]/gi, "-");
     return {
-      worktreePath: `/tmp/northstar/${input.issue.id.replace(/[^a-z0-9-]/gi, "-")}`,
+      worktreePath: path.join(tmpdir(), "northstar", issueSlug),
       branch: `northstar/${input.issue.number}-${input.stage.name}`,
     };
   }

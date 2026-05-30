@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import test from "node:test";
 
 const configRendererModule = "../../skills/northstar/scripts/lib/config-renderer.mjs";
+const renderConfigModule = "../../skills/northstar/scripts/render-config.mjs";
 const execFileAsync = promisify(execFile);
 
 test("northstar config renderer creates draft content and does not write by default", async () => {
@@ -189,6 +190,16 @@ test("northstar config renderer CLI rejects malformed explicit githubRepo withou
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("northstar config renderer CLI accepts --json as no-op", async () => {
+  const { parseRenderConfigArgs } = await import(renderConfigModule);
+
+  assert.deepEqual(parseRenderConfigArgs(["--github-repo", "owner/repo", "--json"]), {
+    githubRepo: "owner/repo",
+    write: false,
+    confirmed: false,
+  });
 });
 
 test("northstar config renderer ignores global git origin inside a repo", async () => {

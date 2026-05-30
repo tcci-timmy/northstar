@@ -69,7 +69,10 @@ async function checkImport({ id, specifier, importModule, okMessage, missingMess
 }
 
 async function checkCommand({ id, spec, runCommand, okMessage, missingMessage, redact }) {
-  const result = await runCommand(commandSpec(spec.command, spec.args));
+  const result = await runCommand(commandSpec(
+    spec.command,
+    spec.args,
+  ));
   if (result.exitCode === 0) {
     const detail = commandMessage(result, redact);
     return okCheck(id, detail ? `${okMessage}: ${detail}` : okMessage, {}, redact);
@@ -137,7 +140,10 @@ export async function runDoctor(options = {}) {
 
   if (await fileExists(packageJsonPath)) {
     checks.push(okCheck("northstar_root", `package.json found at ${packageJsonPath}`, { northstarRoot }, redact));
-    const result = await runCommand(commandSpec("node", ["--run", "northstar", "--", "--help"]), { cwd: northstarRoot });
+    const result = await runCommand(commandSpec(
+      "node",
+      ["--run", "northstar", "--", "--help"],
+    ), { cwd: northstarRoot });
     if (result.exitCode === 0) {
       const detail = commandMessage(result, redact);
       checks.push(okCheck("northstar_cli", detail ? `northstar CLI is available: ${detail}` : "northstar CLI is available", {}, redact));
