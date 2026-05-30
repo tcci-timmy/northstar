@@ -1,0 +1,57 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+const operatorCommandsModule = "../../skills/northstar/scripts/lib/operator-commands.mjs";
+
+test("northstar operator commands advertise the supported operator intents", async () => {
+  const { supportedOperatorIntents } = await import(operatorCommandsModule);
+
+  assert.equal(supportedOperatorIntents.length >= 6, true);
+  for (const intent of ["intake", "start", "reconcile", "release", "inspect", "watch"]) {
+    assert.ok(supportedOperatorIntents.includes(intent), `missing supported intent ${intent}`);
+  }
+});
+
+test("northstar operator commands map issue intents to explicit argv plans", async () => {
+  const { commandPlanForIntent } = await import(operatorCommandsModule);
+  const configPath = "/repo/.northstar.yaml";
+
+  for (const intent of ["intake", "start", "reconcile", "release", "inspect"]) {
+    assert.deepEqual(commandPlanForIntent({ intent, configPath, issue: 42 }), {
+      argv: ["node", "--run", "northstar", "--", intent, "--config", configPath, "--issue", "42"],
+    });
+  }
+});
+
+test("northstar operator commands support watch options without issue selectors", async () => {
+  const { commandPlanForIntent } = await import(operatorCommandsModule);
+  const configPath = "/repo/.northstar.yaml";
+
+  assert.deepEqual(commandPlanForIntent({ intent: "watch", configPath }), {
+    argv: ["node", "--run", "northstar", "--", "watch", "--config", configPath],
+  });
+  assert.deepEqual(commandPlanForIntent({ intent: "watch", configPath, maxCycles: 3, logJson: true }), {
+    argv: ["node", "--run", "northstar", "--", "watch", "--config", configPath, "--max-cycles", "3", "--log-json"],
+  });
+});
+
+test("northstar operator commands reject missing or invalid issue selectors", async () => {
+  const { commandPlanForIntent } = await import(operatorCommandsModule);
+  const configPath = "/repo/.northstar.yaml";
+
+  for (const issue of [undefined, null, "", "12.5", 12.5, 0, -1]) {
+    assert.throws(
+      () => commandPlanForIntent({ intent: "start", configPath, issue }),
+      /NORTHSTAR_SKILL_ISSUE_REQUIRED/,
+    );
+  }
+});
+
+test("northstar operator commands reject unknown intents", async () => {
+  const { commandPlanForIntent } = await import(operatorCommandsModule);
+
+  assert.throws(
+    () => commandPlanForIntent({ intent: "deploy", configPath: "/repo/.northstar.yaml", issue: 42 }),
+    /NORTHSTAR_SKILL_UNKNOWN_INTENT/,
+  );
+});
