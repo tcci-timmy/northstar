@@ -23,5 +23,6 @@ import "./orchestrator/issue-flow.test.ts";
 import "./orchestrator/orchestrator-cli.test.ts";
 import "./orchestrator/watch-orchestrator.test.ts";
 import "./orchestrator/workflow-generality.test.ts";
+import "./orchestrator/error-recovery.test.ts";
 import "./spec/spec-compliance.test.ts";
 import "./coverage/coverage-config.test.ts";
