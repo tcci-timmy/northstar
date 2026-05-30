@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -45,6 +45,25 @@ test("northstar config renderer creates draft content and does not write by defa
   }
 });
 
+test("northstar config renderer draft requires githubRepo", async () => {
+  const { renderNorthstarConfigDraft } = await import(configRendererModule);
+  const dir = await mkdtemp(join(tmpdir(), "northstar-config-renderer-draft-repo-required-"));
+
+  try {
+    await assert.rejects(
+      () => renderNorthstarConfigDraft({ projectRoot: dir }),
+      /NORTHSTAR_CONFIG_RENDER_GITHUB_REPO_REQUIRED/,
+    );
+
+    await assert.rejects(
+      () => renderNorthstarConfigDraft({ projectRoot: dir, githubRepo: "   " }),
+      /NORTHSTAR_CONFIG_RENDER_GITHUB_REPO_REQUIRED/,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("northstar config renderer requires a supplied or discoverable GitHub repo", async () => {
   const { renderConfigFromCwd } = await import(configRendererModule);
   const dir = await mkdtemp(join(tmpdir(), "northstar-config-renderer-no-repo-"));
@@ -72,6 +91,46 @@ test("northstar config renderer requires a supplied or discoverable GitHub repo"
       },
     );
     await assert.rejects(() => access(configPath), { code: "ENOENT" });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("northstar config renderer ignores global git origin outside a repo", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-config-renderer-global-origin-"));
+  const home = join(dir, "home");
+  const globalGitConfig = join(dir, "global-gitconfig");
+  const script = `
+    import { renderConfigFromCwd } from ${JSON.stringify(resolve("skills/northstar/scripts/lib/config-renderer.mjs"))};
+
+    await assertRejects();
+
+    async function assertRejects() {
+      try {
+        await renderConfigFromCwd({ cwd: ${JSON.stringify(dir)} });
+      } catch (error) {
+        if (error?.code === "NORTHSTAR_CONFIG_RENDER_GITHUB_REPO_REQUIRED") {
+          return;
+        }
+
+        throw error;
+      }
+
+      throw new Error("renderConfigFromCwd accepted global git origin");
+    }
+  `;
+
+  try {
+    await mkdir(home);
+    await writeFile(globalGitConfig, '[remote "origin"]\n\turl = https://github.com/global/wrong.git\n', "utf8");
+
+    await execFileAsync(process.execPath, ["--input-type=module", "--eval", script], {
+      env: {
+        ...process.env,
+        HOME: home,
+        GIT_CONFIG_GLOBAL: globalGitConfig,
+      },
+    });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

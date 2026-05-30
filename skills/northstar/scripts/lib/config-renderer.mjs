@@ -27,11 +27,16 @@ export function parseGitHubRemote(remote) {
 export async function renderNorthstarConfigDraft(input) {
   const configPath = input.path ?? resolve(input.projectRoot ?? input.cwd ?? process.cwd(), ".northstar.yaml");
   const projectRoot = input.projectRoot ?? input.cwd ?? dirname(configPath);
+  const githubRepo = normalizeGitHubRepo(input.githubRepo);
+  if (githubRepo === undefined) {
+    throw newNorthstarConfigRenderError(GITHUB_REPO_REQUIRED_ERROR);
+  }
+
   const template = await loadTemplate(input.templatePath ?? defaultTemplatePath());
   const content = template
     .replaceAll("__PROJECT_NAME__", input.projectName ?? basename(projectRoot))
     .replaceAll("__PROJECT_ROOT__", projectRoot)
-    .replaceAll("__GITHUB_REPO__", input.githubRepo ?? "")
+    .replaceAll("__GITHUB_REPO__", githubRepo)
     .replaceAll("__BASE_BRANCH__", input.baseBranch ?? "main");
 
   return {
@@ -88,11 +93,20 @@ function defaultTemplatePath() {
 }
 
 async function readGitHubRepo(cwd) {
-  const remote = await new Promise((resolveRemote) => {
-    execFile("git", ["config", "--get", "remote.origin.url"], { cwd, encoding: "utf8" }, (error, stdout) => {
-      resolveRemote(error ? "" : stdout);
-    });
-  });
+  const repoRoot = await runGit(["rev-parse", "--show-toplevel"], cwd);
+  if (repoRoot === undefined) {
+    return undefined;
+  }
+
+  const remote = await runGit(["config", "--local", "--get", "remote.origin.url"], repoRoot.trim());
 
   return parseGitHubRemote(remote);
+}
+
+async function runGit(args, cwd) {
+  return new Promise((resolveOutput) => {
+    execFile("git", args, { cwd, encoding: "utf8" }, (error, stdout) => {
+      resolveOutput(error ? undefined : stdout);
+    });
+  });
 }
