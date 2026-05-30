@@ -3,8 +3,10 @@ import { join } from "node:path";
 import type { RuntimeConfig } from "../config/schema.ts";
 import { issuePacketId, type IssuePacket } from "../intake/types.ts";
 import { SqliteControlPlaneStore } from "../runtime/store.ts";
+import type { IssueSnapshot, RuntimeContext } from "../types/control-plane.ts";
 import type { HostAdapter } from "../types/host.ts";
-import { loadWorkflow, type WorkflowDefinition } from "../types/workflow.ts";
+import { loadWorkflow, type RoleDefinition, type WorkflowDefinition } from "../types/workflow.ts";
+import type { DomainDriverContext } from "./domain-driver.ts";
 import type { DomainDriver } from "./domain-driver.ts";
 import { parseIssueDependencyMetadata } from "./dependencies.ts";
 import { dispatchStageRoot } from "./host-dispatch.ts";
@@ -56,12 +58,12 @@ export function createProductionOrchestrator(options: {
       const issueNumber = Number((snapshot.runtime_context_json.issue_packet as { issue_number?: string } | undefined)?.issue_number ?? "0");
       const stageName = firstStageName(workflow);
       const roleName = roleNameForStage(workflow, stageName);
-      const prepared = await options.domain.prepareStage({
-        issueId: input.issueId,
-        issueNumber,
+      const prepared = await options.domain.prepareStage(domainContext({
+        snapshot,
+        workflow,
         stageName,
         roleName,
-      });
+      }));
       const dispatch = dispatchStageRoot({
         host: options.host,
         workflow,
@@ -82,6 +84,11 @@ export function createProductionOrchestrator(options: {
         ttlSeconds: options.leaseTimeoutSeconds,
       });
       result.snapshot.worktree_path = prepared.worktreePath;
+      result.snapshot.runtime_context_json = {
+        ...result.snapshot.runtime_context_json,
+        worktree_path: prepared.worktreePath,
+        branch: prepared.branch,
+      };
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
       manual.manual_cli_owner_leases_claimed += 1;
       manual.manual_cli_root_sessions_started += 1;
@@ -100,8 +107,13 @@ export function createProductionOrchestrator(options: {
       if (!implementationChild) throw new Error(`Issue ${input.issueId} does not have an implementation child run`);
 
       const pr = await options.domain.finalizeWorkerArtifact({
-        issueId: input.issueId,
-        branch: `northstar/${input.issueId}`,
+        ...domainContext({
+          snapshot,
+          workflow,
+          stageName: implementationStageName,
+          roleName: implementationRoleName,
+        }),
+        branch: String(snapshot.runtime_context_json.branch ?? `northstar/${input.issueId}`),
         changedFiles: ["northstar-orchestrator-smoke.txt"],
       });
       let result = submitWorkerArtifact({
@@ -185,7 +197,15 @@ export function createProductionOrchestrator(options: {
       manual.manual_cli_root_sessions_started += 1;
       manual.manual_cli_releases_started += 1;
 
-      const release = await options.domain.releaseVerifiedItem({ issueId: input.issueId, prNumber: pr.prNumber });
+      const release = await options.domain.releaseVerifiedItem({
+        ...domainContext({
+          snapshot,
+          workflow,
+          stageName: "release",
+          roleName: releaseRoleName(workflow),
+        }),
+        releaseMetadata: pr,
+      });
       result = submitConfirmedRelease({ snapshot, workflow, mergeSha: release.mergeSha, now: options.now() });
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
       manual.manual_cli_prs_merged += release.confirmed ? 1 : 0;
@@ -296,6 +316,41 @@ function releaseRoleName(workflow: WorkflowDefinition): string {
   const entry = Object.entries(workflow.stages).find(([, stage]) => stage.lifecycle_state === "release_pending");
   if (!entry) throw new Error(`Workflow ${workflow.id} has no release_pending stage`);
   return entry[1].role;
+}
+
+function domainContext(input: {
+  snapshot: IssueSnapshot;
+  workflow: WorkflowDefinition;
+  stageName: string;
+  roleName: string;
+}): DomainDriverContext {
+  const packet = issuePacket(input.snapshot.runtime_context_json);
+  return {
+    issue: {
+      id: input.snapshot.issue_id,
+      number: Number(packet.issue_number ?? "0"),
+      title: String(packet.title ?? ""),
+      body: String(packet.raw_text ?? ""),
+      sourceUrl: String(packet.source_url ?? ""),
+    },
+    workflow: {
+      id: input.workflow.id,
+      domain: input.workflow.domain,
+    },
+    stage: {
+      name: input.stageName,
+    },
+    role: {
+      name: input.roleName,
+      definition: input.workflow.roles[input.roleName] as RoleDefinition,
+    },
+    runtimeContext: input.snapshot.runtime_context_json,
+  };
+}
+
+function issuePacket(runtimeContext: RuntimeContext): Record<string, unknown> {
+  const packet = runtimeContext.issue_packet;
+  return typeof packet === "object" && packet !== null && !Array.isArray(packet) ? packet as Record<string, unknown> : {};
 }
 
 async function listSourceFiles(dir: string): Promise<string[]> {
