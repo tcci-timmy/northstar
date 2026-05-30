@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -29,17 +29,76 @@ test("northstar skill platform helpers copy directories by overwrite", async () 
   const target = join(dir, "target");
 
   try {
-    await writeFile(join(source, "missing-parent.txt"), "fails");
-  } catch {
-    await import("node:fs/promises").then(({ mkdir }) => mkdir(source, { recursive: true }));
+    await mkdir(source, { recursive: true });
     await writeFile(join(source, "a.txt"), "source");
-  }
-  await import("node:fs/promises").then(({ mkdir }) => mkdir(target, { recursive: true }));
-  await writeFile(join(target, "old.txt"), "old");
+    await mkdir(target, { recursive: true });
+    await writeFile(join(target, "old.txt"), "old");
 
-  await copyDirectoryOverwrite(source, target);
-  const { readFile, access } = await import("node:fs/promises");
-  assert.equal(await readFile(join(target, "a.txt"), "utf8"), "source");
-  await assert.rejects(() => access(join(target, "old.txt")));
-  await rm(dir, { recursive: true, force: true });
+    await copyDirectoryOverwrite(source, target);
+
+    assert.equal(await readFile(join(target, "a.txt"), "utf8"), "source");
+    await assert.rejects(() => access(join(target, "old.txt")));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("northstar skill platform helpers keep target intact when replacement copy fails", async () => {
+  const { copyDirectoryOverwrite } = await import(platformLib);
+  const dir = await mkdtemp(join(tmpdir(), "northstar-skill-platform-"));
+  const source = join(dir, "missing-source");
+  const target = join(dir, "target");
+
+  try {
+    await mkdir(target, { recursive: true });
+    await writeFile(join(target, "old.txt"), "old");
+
+    await assert.rejects(() => copyDirectoryOverwrite(source, target));
+
+    assert.equal(await readFile(join(target, "old.txt"), "utf8"), "old");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("northstar skill platform helpers capture command stdout and stderr", async () => {
+  const { runCommand } = await import(platformLib);
+
+  const result = await runCommand({
+    command: process.execPath,
+    args: ["-e", "process.stdout.write('out'), process.stderr.write('err')"],
+  });
+
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.stdout, "out");
+  assert.equal(result.stderr, "err");
+  assert.equal(result.errorCode, undefined);
+});
+
+test("northstar skill platform helpers propagate non-zero command exit codes", async () => {
+  const { runCommand } = await import(platformLib);
+
+  const result = await runCommand({
+    command: process.execPath,
+    args: ["-e", "process.stderr.write('boom'), process.exit(7)"],
+  });
+
+  assert.equal(result.exitCode, 7);
+  assert.equal(result.stdout, "");
+  assert.equal(result.stderr, "boom");
+  assert.equal(result.errorCode, undefined);
+});
+
+test("northstar skill platform helpers report missing command diagnostics", async () => {
+  const { runCommand } = await import(platformLib);
+
+  const result = await runCommand({
+    command: join(tmpdir(), "northstar-definitely-missing-command"),
+    args: [],
+  });
+
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.errorCode, "ENOENT");
+  assert.match(result.message, /ENOENT/);
+  assert.match(result.stderr, /ENOENT/);
 });
