@@ -1,0 +1,80 @@
+import type {
+  SoftwareDevVerificationInput,
+  SoftwareDevWorker,
+  SoftwareDevWorkerInput,
+  SoftwareDevWorkerResult,
+} from "../../orchestrator/software-dev-driver.ts";
+import { codexLoader } from "./sdk-loaders.ts";
+
+export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
+  private readonly loader: () => Promise<unknown>;
+  private readonly workingDirectory: string;
+  private readonly implementationTimeoutMs: number;
+  private readonly verificationTimeoutMs: number;
+
+  constructor(options: {
+    loader?: () => Promise<unknown>;
+    workingDirectory: string;
+    implementationTimeoutMs?: number;
+    verificationTimeoutMs?: number;
+  }) {
+    this.loader = options.loader ?? codexLoader;
+    this.workingDirectory = options.workingDirectory;
+    this.implementationTimeoutMs = options.implementationTimeoutMs ?? 300_000;
+    this.verificationTimeoutMs = options.verificationTimeoutMs ?? 180_000;
+  }
+
+  async runImplementation(input: SoftwareDevWorkerInput): Promise<SoftwareDevWorkerResult> {
+    return await this.run("implement", input.prompt, this.implementationTimeoutMs);
+  }
+
+  async runVerification(input: SoftwareDevVerificationInput): Promise<SoftwareDevWorkerResult> {
+    return await this.run("verify", input.prompt, this.verificationTimeoutMs);
+  }
+
+  private async run(role: "implement" | "verify", prompt: string, timeoutMs: number): Promise<SoftwareDevWorkerResult> {
+    const sdk = await this.loader();
+    const Codex = (sdk as {
+      Codex?: new () => {
+        startThread(options: Record<string, unknown>): {
+          id: string;
+          run(prompt: string): Promise<{ finalResponse?: string }>;
+        };
+      };
+    }).Codex;
+    if (!Codex) {
+      throw new Error("HOST_SDK_CONFIG_INVALID: @openai/codex-sdk does not export Codex");
+    }
+
+    const codex = new Codex();
+    const root = codex.startThread({
+      workingDirectory: this.workingDirectory,
+      skipGitRepoCheck: true,
+      sandboxMode: "workspace-write",
+      approvalPolicy: "never",
+      modelReasoningEffort: "low",
+    });
+    const turn = await withTimeout(root.run(prompt), timeoutMs, `CODEX_CREDENTIAL_MISSING: Codex ${role} worker timed out or could not authenticate`);
+    return {
+      root_session_id: root.id,
+      child_run_id: `${root.id}:${role}`,
+      session_id: root.id,
+      final_response: turn.finalResponse ?? "",
+      shell_fallbacks: 0,
+    };
+  }
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
