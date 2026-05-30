@@ -46,19 +46,16 @@ export function recoveryReport(input) {
     const diagnosis = diagnoseSimpleInput(input);
     return {
       text: recoveryReportText(diagnosis, commandPlan("inspect", diagnosis.issue).text),
-      diagnosis,
+      diagnoses: [diagnosis],
     };
   }
 
-  const diagnoses = Array.isArray(input) ? input : [input].filter(Boolean);
+  const diagnoses = isDiagnosisInput(input) ? normalizeDiagnosisInput(input) : diagnoseRecovery(input);
 
-  return diagnoses.map((diagnosis) => [
-    `Issue: ${diagnosis.issue_number}`,
-    `State: ${diagnosis.state}`,
-    `Diagnosis: ${diagnosis.diagnosis}`,
-    `Confirmation: ${diagnosis.confirmation}`,
-    `Command Plan: ${diagnosis.commandPlan.text}`,
-  ].join("\n")).join("\n\n");
+  return {
+    text: diagnoses.map(recoveryDiagnosisText).join("\n\n"),
+    diagnoses,
+  };
 }
 
 function diagnoseSimpleInput(input) {
@@ -165,6 +162,38 @@ function recoveryReportText(diagnosis, commandText) {
     `requires_confirmation: ${diagnosis.requiresConfirmation ? "yes" : "no"}`,
     commandText,
   ].join("\n");
+}
+
+function recoveryDiagnosisText(diagnosis) {
+  return [
+    `Issue: ${diagnosis.issue_number}`,
+    `State: ${diagnosis.state}`,
+    `Diagnosis: ${diagnosis.diagnosis}`,
+    `Confirmation: ${diagnosis.confirmation}`,
+    `Command Plan: ${diagnosis.commandPlan.text}`,
+  ].join("\n");
+}
+
+function isDiagnosisInput(input) {
+  if (Array.isArray(input)) {
+    return input.every(isDiagnosis);
+  }
+
+  return isDiagnosis(input);
+}
+
+function normalizeDiagnosisInput(input) {
+  return Array.isArray(input) ? input : [input];
+}
+
+function isDiagnosis(input) {
+  return input
+    && typeof input === "object"
+    && !Array.isArray(input)
+    && typeof input.diagnosis === "string"
+    && input.commandPlan
+    && typeof input.commandPlan === "object"
+    && typeof input.commandPlan.text === "string";
 }
 
 function isSimpleRecoveryInput(input) {

@@ -235,11 +235,14 @@ test("northstar recovery report includes issue state diagnosis gate and command 
 
   const report = recoveryReport(diagnosis);
 
-  assert.match(report, /Issue: 42/);
-  assert.match(report, /State: quarantined/);
-  assert.match(report, /Diagnosis: quarantined_expired_lease/);
-  assert.match(report, /Confirmation: confirm/);
-  assert.match(report, /Command Plan: northstar resume --issue 42/);
+  assert.equal(typeof report, "object");
+  assert.equal(report.diagnoses.length, 1);
+  assert.equal(report.diagnoses[0], diagnosis);
+  assert.match(report.text, /Issue: 42/);
+  assert.match(report.text, /State: quarantined/);
+  assert.match(report.text, /Diagnosis: quarantined_expired_lease/);
+  assert.match(report.text, /Confirmation: confirm/);
+  assert.match(report.text, /Command Plan: northstar resume --issue 42/);
 });
 
 test("northstar recovery report accepts simple raw input directly", async () => {
@@ -248,9 +251,48 @@ test("northstar recovery report accepts simple raw input directly", async () => 
   const report = recoveryReport({ issue: 123, lifecycle: "quarantined", leaseExpired: true });
 
   assert.equal(typeof report, "object");
+  assert.equal(report.diagnoses.length, 1);
+  assert.equal(report.diagnoses[0].issue, 123);
   assert.match(report.text, /issue: #123/);
   assert.match(report.text, /state: quarantined/);
   assert.match(report.text, /diagnosis: expired lease/);
   assert.match(report.text, /requires_confirmation: yes/);
   assert.match(report.text, /northstar inspect --issue 123/);
+});
+
+test("northstar recovery report accepts hydrated raw issue wrappers", async () => {
+  const { recoveryReport } = await import(recoveryModule);
+
+  const report = recoveryReport({
+    issue: issue({
+      lifecycle_state: "quarantined",
+      runtime_context_json: {
+        owner_lease: lease(),
+        projection_sync: [],
+      },
+    }),
+    now,
+  });
+
+  assert.equal(typeof report, "object");
+  assert.equal(report.diagnoses.length, 1);
+  assert.equal(report.diagnoses[0].diagnosis, "quarantined_expired_lease");
+  assert.match(report.text, /Issue: 42/);
+  assert.match(report.text, /State: quarantined/);
+  assert.match(report.text, /Diagnosis: quarantined_expired_lease/);
+  assert.match(report.text, /Command Plan: northstar resume --issue 42/);
+});
+
+test("northstar recovery report returns stable shape for diagnosis objects", async () => {
+  const { diagnoseRecovery, recoveryReport } = await import(recoveryModule);
+  const [diagnosis] = diagnoseRecovery({ issue: issue({ lifecycle_state: "failed" }), now });
+
+  const report = recoveryReport(diagnosis);
+
+  assert.deepEqual(Object.keys(report).sort(), ["diagnoses", "text"]);
+  assert.equal(report.diagnoses.length, 1);
+  assert.equal(report.diagnoses[0], diagnosis);
+  assert.match(report.text, /Issue: 42/);
+  assert.match(report.text, /Diagnosis: failed/);
+  assert.match(report.text, /Command Plan: northstar inspect --issue 42/);
 });
