@@ -19,13 +19,24 @@ export interface ScheduleResult {
   };
 }
 
+export interface ProductionSchedulableIssue {
+  issueId: string;
+  number: number;
+  lifecycle: LifecycleState;
+  dependencies: number[];
+  priority?: number;
+}
+
 export function scheduleReadyIssues(input: {
-  issues: SchedulableIssue[];
-  developmentCapacity: number;
+  issues: Array<SchedulableIssue | ProductionSchedulableIssue>;
+  developmentCapacity?: number;
+  maxStarts?: number;
 }): ScheduleResult {
-  const byNumber = new Map(input.issues.map((issue) => [issue.issueNumber, issue]));
-  const completed = new Set(input.issues.filter((issue) => issue.lifecycleState === "completed").map((issue) => issue.issueNumber));
-  const ready = input.issues.filter((issue) => issue.lifecycleState === "ready");
+  const issues = input.issues.map(normalizeSchedulableIssue);
+  const capacity = input.developmentCapacity ?? input.maxStarts ?? issues.length;
+  const byNumber = new Map(issues.map((issue) => [issue.issueNumber, issue]));
+  const completed = new Set(issues.filter((issue) => issue.lifecycleState === "completed").map((issue) => issue.issueNumber));
+  const ready = issues.filter((issue) => issue.lifecycleState === "ready");
   const quarantined: ScheduleResult["quarantined"] = [];
   const blocked: SchedulableIssue[] = [];
   const startable: SchedulableIssue[] = [];
@@ -53,14 +64,26 @@ export function scheduleReadyIssues(input: {
   startable.sort((left, right) => right.priority - left.priority || left.issueNumber - right.issueNumber);
 
   return {
-    startable: startable.slice(0, input.developmentCapacity),
+    startable: startable.slice(0, capacity),
     blocked,
     quarantined,
     metrics: {
-      scheduler_issues_loaded: input.issues.length,
-      scheduler_dependency_edges: input.issues.reduce((sum, issue) => sum + issue.dependsOn.length, 0),
+      scheduler_issues_loaded: issues.length,
+      scheduler_dependency_edges: issues.reduce((sum, issue) => sum + issue.dependsOn.length, 0),
       scheduler_dependency_order_violations: 0,
     },
+  };
+}
+
+function normalizeSchedulableIssue(issue: SchedulableIssue | ProductionSchedulableIssue): SchedulableIssue {
+  if ("issueNumber" in issue) return issue;
+
+  return {
+    issueId: issue.issueId,
+    issueNumber: issue.number,
+    lifecycleState: issue.lifecycle,
+    dependsOn: issue.dependencies,
+    priority: issue.priority ?? 0,
   };
 }
 
