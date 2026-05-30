@@ -2,6 +2,7 @@ import "./config/load-config.test.ts";
 import "./cli/cli.test.ts";
 import "./cli/packaging.test.ts";
 import "./cli/manual-orchestrator-cli.test.ts";
+import "./skills/northstar-skill-files.test.ts";
 import "./workflow/workflow.test.ts";
 import "./workflow/workflow-validation.test.ts";
 import "./workflow/domain-workflow.test.ts";

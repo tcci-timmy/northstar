@@ -30,7 +30,10 @@
     "test:coverage:code": "c8 node --disable-warning=ExperimentalWarning tests/coverage/code-coverage-runner.test.ts",
     "test:coverage:requirements": "node --disable-warning=ExperimentalWarning tests/coverage/requirement-coverage.test.ts",
     "test:coverage": "node --disable-warning=ExperimentalWarning tests/coverage/run-coverage-gates.ts",
-    "northstar": "node src/cli/entrypoint.ts"
+    "northstar": "node src/cli/entrypoint.ts",
+    "skill:sync": "node skills/northstar/scripts/sync-global.mjs",
+    "skill:doctor": "node skills/northstar/scripts/doctor.mjs",
+    "skill:render-config": "node skills/northstar/scripts/render-config.mjs"
   },
   "c8": {
     "all": true,
