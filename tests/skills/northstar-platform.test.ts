@@ -169,6 +169,57 @@ test("northstar skill platform helpers restore target when final replacement ren
   }
 });
 
+test("northstar skill platform helpers preserve backup when final rename and rollback fail", async () => {
+  const { copyDirectoryOverwrite } = await import(platformLib);
+  const dir = await mkdtemp(join(tmpdir(), "northstar-skill-platform-"));
+  const source = join(dir, "source");
+  const target = join(dir, "target");
+
+  try {
+    await mkdir(source, { recursive: true });
+    await writeFile(join(source, "a.txt"), "source");
+    await mkdir(target, { recursive: true });
+    await writeFile(join(target, "old.txt"), "old");
+
+    let backupPath: string | undefined;
+    let finalRenameFailed = false;
+
+    await assert.rejects(
+      () => copyDirectoryOverwrite(source, target, {
+        fs: {
+          cp,
+          mkdtemp,
+          rename: async (from: string, to: string) => {
+            if (from === target && to.includes(".target.backup-")) {
+              backupPath = to;
+            }
+            if (from.includes(".target.tmp-") && to === target) {
+              finalRenameFailed = true;
+              throw new Error("final rename failed");
+            }
+            if (finalRenameFailed && from === backupPath && to === target) {
+              throw new Error("rollback rename failed");
+            }
+            await rename(from, to);
+          },
+          rm,
+        },
+      }),
+      (error: Error & { backupPath?: string }) => {
+        assert.match(error.message, /final rename failed/);
+        assert.equal(error.backupPath, backupPath);
+        return true;
+      },
+    );
+
+    assert.ok(backupPath);
+    assert.equal(await readFile(join(backupPath, "old.txt"), "utf8"), "old");
+    await assert.rejects(() => access(target));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("northstar skill platform helpers capture command stdout and stderr", async () => {
   const { runCommand } = await import(platformLib);
 

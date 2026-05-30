@@ -68,6 +68,7 @@ export async function copyDirectoryOverwrite(source, target, options = {}) {
   let replacement = await fs.mkdtemp(path.join(parent, `.${name}.tmp-`));
   let backup;
   let backupActive = false;
+  let preserveBackup = false;
 
   try {
     await fs.cp(source, replacement, {
@@ -97,8 +98,11 @@ export async function copyDirectoryOverwrite(source, target, options = {}) {
           await fs.rename(backup, target);
           backupActive = false;
           backup = undefined;
-        } catch {
+        } catch (rollbackError) {
           // Preserve the original replacement failure when rollback also fails.
+          error.backupPath = backup;
+          error.rollbackError = rollbackError;
+          preserveBackup = true;
         }
       }
       throw error;
@@ -113,7 +117,7 @@ export async function copyDirectoryOverwrite(source, target, options = {}) {
     if (replacement) {
       await removeBestEffort(replacement);
     }
-    if (backup) {
+    if (backup && !preserveBackup) {
       await removeBestEffort(backup);
     }
   }
