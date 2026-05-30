@@ -17,6 +17,7 @@ import "./runtime/repair-inspect.test.ts";
 import "./intake/intake.test.ts";
 import "./adapters/adapters.test.ts";
 import "./adapters/github-issues.test.ts";
+import "./adapters/github-software-dev-gateway.test.ts";
 import "./adapters/git-software-dev-worktree.test.ts";
 import "./orchestrator/dependencies.test.ts";
 import "./orchestrator/scheduler.test.ts";

@@ -1,0 +1,119 @@
+import { redactSecrets } from "../../runtime/redaction.ts";
+import type { SoftwareDevGitHubGateway } from "../../orchestrator/software-dev-driver.ts";
+
+interface GatewayOptions {
+  repo: string;
+  token: string;
+  fetch?: typeof fetch;
+}
+
+interface GitHubPullRequest {
+  number: number;
+  html_url: string;
+}
+
+export class GitHubSoftwareDevGateway implements SoftwareDevGitHubGateway {
+  private readonly options: GatewayOptions;
+
+  constructor(options: GatewayOptions) {
+    this.options = options;
+  }
+
+  async createOrReusePullRequest(input: {
+    title: string;
+    head: string;
+    base: string;
+    body: string;
+  }): Promise<GitHubPullRequest & { reused: boolean }> {
+    const existing = await this.request<GitHubPullRequest[]>(
+      `/pulls?state=open&head=${encodeURIComponent(repoOwner(this.options.repo) + ":" + input.head)}&base=${encodeURIComponent(input.base)}`,
+      "GET",
+    );
+    if (existing[0]) return { ...existing[0], reused: true };
+
+    const created = await this.request<GitHubPullRequest>("/pulls", "POST", input);
+    return { ...created, reused: false };
+  }
+
+  async createPullRequest(input: {
+    title: string;
+    head: string;
+    base: string;
+    body: string;
+  }): Promise<GitHubPullRequest> {
+    return await this.createOrReusePullRequest(input);
+  }
+
+  async mergePullRequest(input: { number: number; commit_title: string }): Promise<{ merged: boolean; sha: string }> {
+    const result = await this.request<{ merged?: boolean; sha?: string }>(`/pulls/${input.number}/merge`, "PUT", {
+      commit_title: input.commit_title,
+      merge_method: "squash",
+    });
+    if (result.merged === true && !result.sha) {
+      throw new Error("MERGE_SHA_MISSING");
+    }
+    return { merged: result.merged === true, sha: result.sha ?? "" };
+  }
+
+  async closeIssue(issueNumber: number): Promise<void> {
+    await this.request(`/issues/${issueNumber}`, "PATCH", { state: "closed" });
+  }
+
+  async readBranchCommit(input: { branch: string }): Promise<{ branch: string; commit_sha: string }> {
+    const ref = await this.request<{ object?: { sha?: string } }>(`/git/ref/heads/${encodeURI(input.branch)}`, "GET");
+    return { branch: input.branch, commit_sha: ref.object?.sha ?? "" };
+  }
+
+  async createFixtureBranch(input: {
+    branch: string;
+    base: string;
+    path: string;
+    content: string;
+    message: string;
+  }): Promise<{ branch: string; commit_sha: string }> {
+    const existing = await this.readBranchCommit({ branch: input.branch }).catch(() => undefined);
+    if (existing?.commit_sha) return existing;
+
+    const base = await this.readBranchCommit({ branch: input.base });
+    await this.request("/git/refs", "POST", {
+      ref: `refs/heads/${input.branch}`,
+      sha: base.commit_sha,
+    });
+    const content = btoa(input.content);
+    const result = await this.request<{ commit?: { sha?: string } }>(
+      `/contents/${input.path.split("/").map(encodeURIComponent).join("/")}`,
+      "PUT",
+      { message: input.message, content, branch: input.branch },
+    );
+    return { branch: input.branch, commit_sha: result.commit?.sha ?? base.commit_sha };
+  }
+
+  async addIssueComment(issueNumber: number, body: string): Promise<void> {
+    await this.request(`/issues/${issueNumber}/comments`, "POST", { body });
+  }
+
+  async updateIssueLabels(issueNumber: number, labels: string[]): Promise<void> {
+    await this.request(`/issues/${issueNumber}/labels`, "POST", { labels });
+  }
+
+  private async request<T = unknown>(path: string, method: string, body?: unknown): Promise<T> {
+    const response = await (this.options.fetch ?? fetch)(`https://api.github.com/repos/${this.options.repo}${path}`, {
+      method,
+      headers: {
+        "accept": "application/vnd.github+json",
+        "authorization": `Bearer ${this.options.token}`,
+        "content-type": "application/json",
+        "x-github-api-version": "2022-11-28",
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    if (!response.ok) {
+      throw new Error(`GitHub software-dev gateway failed with ${response.status}: ${redactSecrets(await response.text())}`);
+    }
+    return await response.json() as T;
+  }
+}
+
+function repoOwner(repo: string): string {
+  return repo.split("/")[0] ?? repo;
+}
