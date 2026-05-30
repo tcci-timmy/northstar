@@ -7,6 +7,7 @@ import "./skills/northstar-platform.test.ts";
 import "./skills/northstar-sync.test.ts";
 import "./skills/northstar-config-renderer.test.ts";
 import "./skills/northstar-doctor.test.ts";
+import "./skills/northstar-project-viewer.test.ts";
 import "./workflow/workflow.test.ts";
 import "./workflow/workflow-validation.test.ts";
 import "./workflow/domain-workflow.test.ts";
