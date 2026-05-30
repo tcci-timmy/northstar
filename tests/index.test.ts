@@ -16,5 +16,6 @@ import "./intake/intake.test.ts";
 import "./adapters/adapters.test.ts";
 import "./orchestrator/dependencies.test.ts";
 import "./orchestrator/scheduler.test.ts";
+import "./orchestrator/domain-driver.test.ts";
 import "./spec/spec-compliance.test.ts";
 import "./coverage/coverage-config.test.ts";
