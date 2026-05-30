@@ -137,6 +137,60 @@ test("northstar config renderer discovers repo from local origin inside a git re
   }
 });
 
+test("northstar config renderer rejects malformed explicit githubRepo inside a git repo", async () => {
+  const { renderConfigFromCwd } = await import(configRendererModule);
+  const dir = await mkdtemp(join(tmpdir(), "northstar-config-renderer-invalid-explicit-origin-"));
+
+  try {
+    await git(dir, ["init"]);
+    await git(dir, ["config", "--local", "remote.origin.url", "https://github.com/local/origin.git"]);
+
+    for (const githubRepo of [
+      "owner/repo/extra",
+      "https://github.com/owner/repo.git",
+      "owner/repo\nmalicious",
+    ]) {
+      await assert.rejects(
+        () => renderConfigFromCwd({ cwd: dir, githubRepo }),
+        /NORTHSTAR_CONFIG_RENDER_GITHUB_REPO_REQUIRED/,
+      );
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("northstar config renderer CLI rejects malformed explicit githubRepo without writing", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-config-renderer-cli-invalid-explicit-"));
+  const configPath = join(dir, ".northstar.yaml");
+
+  try {
+    await git(dir, ["init"]);
+    await git(dir, ["config", "--local", "remote.origin.url", "https://github.com/local/origin.git"]);
+
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [
+        resolve("skills/northstar/scripts/render-config.mjs"),
+        "--cwd",
+        dir,
+        "--github-repo",
+        "owner/repo/extra",
+        "--write",
+        "--confirmed",
+      ]),
+      (error: unknown) => {
+        assert.equal(typeof error, "object");
+        assert.notEqual(error, null);
+        assert.match(String((error as { stderr?: unknown }).stderr), /NORTHSTAR_CONFIG_RENDER_GITHUB_REPO_REQUIRED/);
+        return true;
+      },
+    );
+    await assert.rejects(() => access(configPath), { code: "ENOENT" });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("northstar config renderer ignores global git origin inside a repo", async () => {
   const { renderConfigFromCwd } = await import(configRendererModule);
   const dir = await mkdtemp(join(tmpdir(), "northstar-config-renderer-inside-repo-global-origin-"));

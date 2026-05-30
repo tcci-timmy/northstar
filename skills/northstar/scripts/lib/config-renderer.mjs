@@ -64,7 +64,9 @@ export async function maybeWriteConfig({ path, content, confirmed }) {
 
 export async function renderConfigFromCwd({ cwd, githubRepo, baseBranch = "main" } = {}) {
   const projectRoot = resolve(cwd ?? process.cwd());
-  const repo = normalizeGitHubRepo(githubRepo) ?? await readGitHubRepo(projectRoot);
+  const repo = githubRepo === undefined
+    ? await readGitHubRepo(projectRoot)
+    : normalizeGitHubRepo(githubRepo);
   if (repo === undefined) {
     throw newNorthstarConfigRenderError(GITHUB_REPO_REQUIRED_ERROR);
   }
