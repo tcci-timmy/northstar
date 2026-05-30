@@ -8,6 +8,17 @@ export interface GitHubReadyIssue {
   sourceUrl: string;
   labels: string[];
   dependencies: number[];
+  dependencyDiscovery: DependencyDiscovery;
+}
+
+export interface DependencyDiscovery {
+  markerDependencies: number[];
+  nativeLinkedIssueDependencies: number[];
+  nativeLinkedIssueDependenciesDiscovered: number;
+  duplicatesRemoved: number;
+  nativeLinkedIssueApiFailureRetryable: number;
+  nativeLinkedIssueApiFailureDoesNotFailLifecycle: 1;
+  warning?: string;
 }
 
 interface GitHubApiIssue {
@@ -47,11 +58,12 @@ export class GitHubIssueIntakeAdapter {
   }
 
   async readIssue(number: number): Promise<GitHubReadyIssue> {
-    return this.normalize(await this.request<GitHubApiIssue>(`/issues/${number}`));
+    return await this.enrichIssueDependencies(this.normalize(await this.request<GitHubApiIssue>(`/issues/${number}`)));
   }
 
   private normalize(item: GitHubApiIssue): GitHubReadyIssue {
     const body = item.body ?? "";
+    const markerDependencies = parseIssueDependencies(body);
     return {
       issueId: `github:${item.number}`,
       number: item.number,
@@ -59,7 +71,63 @@ export class GitHubIssueIntakeAdapter {
       body,
       sourceUrl: item.html_url,
       labels: item.labels.map((label) => label.name),
-      dependencies: parseIssueDependencies(body),
+      dependencies: markerDependencies,
+      dependencyDiscovery: {
+        markerDependencies,
+        nativeLinkedIssueDependencies: [],
+        nativeLinkedIssueDependenciesDiscovered: 0,
+        duplicatesRemoved: 0,
+        nativeLinkedIssueApiFailureRetryable: 0,
+        nativeLinkedIssueApiFailureDoesNotFailLifecycle: 1,
+      },
+    };
+  }
+
+  private async enrichIssueDependencies(issue: GitHubReadyIssue): Promise<GitHubReadyIssue> {
+    const native = await this.discoverNativeLinkedDependencies(issue.number);
+    const dependencies = [...new Set([...issue.dependencyDiscovery.markerDependencies, ...native.dependencies])].sort((a, b) => a - b);
+    const duplicatesRemoved = issue.dependencyDiscovery.markerDependencies.length + native.dependencies.length - dependencies.length;
+    return {
+      ...issue,
+      dependencies,
+      dependencyDiscovery: {
+        markerDependencies: issue.dependencyDiscovery.markerDependencies,
+        nativeLinkedIssueDependencies: native.dependencies,
+        nativeLinkedIssueDependenciesDiscovered: native.dependencies.length,
+        duplicatesRemoved,
+        nativeLinkedIssueApiFailureRetryable: native.apiFailureRetryable,
+        nativeLinkedIssueApiFailureDoesNotFailLifecycle: 1,
+        ...(native.warning === undefined ? {} : { warning: native.warning }),
+      },
+    };
+  }
+
+  private async discoverNativeLinkedDependencies(issueNumber: number): Promise<{
+    dependencies: number[];
+    warning?: string;
+    apiFailureRetryable: number;
+  }> {
+    const response = await this.fetchImpl(`https://api.github.com/repos/${this.repo}/issues/${issueNumber}/timeline?per_page=100`, {
+      method: "GET",
+      headers: {
+        "accept": "application/vnd.github.mockingbird-preview+json",
+        "authorization": `Bearer ${this.token}`,
+        "x-github-api-version": "2022-11-28",
+      },
+    });
+
+    if (!response.ok) {
+      return {
+        dependencies: [],
+        warning: `native linked issue discovery failed with ${response.status}: ${redactGitHubWarning(await response.text())}`,
+        apiFailureRetryable: 1,
+      };
+    }
+
+    const events = await response.json();
+    return {
+      dependencies: Array.isArray(events) ? parseNativeLinkedIssueEvents(events as Array<Record<string, unknown>>) : [],
+      apiFailureRetryable: 0,
     };
   }
 
@@ -85,5 +153,25 @@ export function parseIssueDependencies(body: string): number[] {
   for (const match of body.matchAll(dependencyPattern)) {
     result.add(Number(match[1]));
   }
+  const taskListPattern = /-\s+\[[ xX]\]\s+(?:[\w.-]+\/[\w.-]+)?#(\d+)/g;
+  for (const match of body.matchAll(taskListPattern)) {
+    result.add(Number(match[1]));
+  }
   return [...result].sort((a, b) => a - b);
+}
+
+export function parseNativeLinkedIssueEvents(events: Array<Record<string, unknown>>): number[] {
+  const result = new Set<number>();
+  for (const event of events) {
+    const source = event.source as { issue?: { number?: unknown } } | undefined;
+    const number = source?.issue?.number;
+    if (typeof number === "number" && Number.isInteger(number)) {
+      result.add(number);
+    }
+  }
+  return [...result].sort((a, b) => a - b);
+}
+
+function redactGitHubWarning(value: string): string {
+  return redactSecrets(value).replace(/\b(?:ghp|gho|github_pat|sk|xoxb|xoxp)_[^\s]+/g, "[REDACTED]");
 }
