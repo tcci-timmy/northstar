@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { createProductionOrchestratorFromDefaultFactory } from "../orchestrator/production-factory.ts";
+import type { GitHubReadyIssue } from "../adapters/github/issues.ts";
 import type { BuiltCliCommand } from "./northstar.ts";
 import { buildCliCommand, formatNorthstarHelp, formatNorthstarVersion, formatNorthstarWatchHelp, optionValue, requireOption } from "./northstar.ts";
 import { runWatchCommand } from "./watch-command.ts";
@@ -14,6 +15,7 @@ export interface ManualOrchestratorCommandTarget {
 
 export function createManualOrchestratorCommandRunner(options: {
   createOrchestrator(command: BuiltCliCommand): Promise<ManualOrchestratorCommandTarget>;
+  readIssue?: (issueNumber: number, command: BuiltCliCommand) => Promise<GitHubReadyIssue>;
 }) {
   return async (argv: string[]): Promise<unknown> => {
     const command = buildCliCommand(argv);
@@ -35,12 +37,15 @@ export function createManualOrchestratorCommandRunner(options: {
     if (command.command === "inspect") return orchestrator.inspectIssue({ issueId: issueId(issue) });
     if (command.command === "intake") {
       const issueNumber = Number(issue);
+      const githubIssue = issue && Number.isFinite(issueNumber)
+        ? await options.readIssue?.(issueNumber, command)
+        : undefined;
       return await orchestrator.intakeIssue({
         issueNumber,
-        title: optionValue(command.args, "--title") ?? `Issue ${issue}`,
-        body: optionValue(command.args, "--body") ?? "",
-        sourceUrl: optionValue(command.args, "--source-url") ?? `https://github.com/${command.config.github.repo}/issues/${issue}`,
-        labels: [optionValue(command.args, "--label") ?? command.config.github.intake.label],
+        title: githubIssue?.title ?? optionValue(command.args, "--title") ?? `Issue ${issue}`,
+        body: githubIssue?.body ?? optionValue(command.args, "--body") ?? "",
+        sourceUrl: githubIssue?.sourceUrl ?? optionValue(command.args, "--source-url") ?? `https://github.com/${command.config.github.repo}/issues/${issue}`,
+        labels: githubIssue?.labels ?? [optionValue(command.args, "--label") ?? command.config.github.intake.label],
       });
     }
     return command.engineCommand;
@@ -68,12 +73,17 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   }
 
   if (["intake", "start", "reconcile", "release", "inspect"].includes(argv[0] ?? "")) {
+    let builtPromise: ReturnType<typeof createProductionOrchestratorFromDefaultFactory> | undefined;
+    const builtFor = (command: BuiltCliCommand) => {
+      builtPromise ??= createProductionOrchestratorFromDefaultFactory({
+        config: command.config,
+        usage: "cli",
+      });
+      return builtPromise;
+    };
     const runner = createManualOrchestratorCommandRunner({
-      createOrchestrator: async (command) =>
-        (await createProductionOrchestratorFromDefaultFactory({
-          config: command.config,
-          usage: "cli",
-        })).orchestrator,
+      createOrchestrator: async (command) => (await builtFor(command)).orchestrator,
+      readIssue: async (issueNumber, command) => await (await builtFor(command)).dependencies.issueIntake.readIssue(issueNumber),
     });
     try {
       const result = await runner(argv);

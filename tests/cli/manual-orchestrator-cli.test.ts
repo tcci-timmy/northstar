@@ -48,3 +48,46 @@ test("manual command runner dispatches non-dry-run commands to orchestrator", as
   assert.deepEqual(result, { ok: true });
   assert.deepEqual(calls, ["start:github:101"]);
 });
+
+test("manual intake reads issue details from production github intake adapter", async () => {
+  const calls: unknown[] = [];
+  const runner = createManualOrchestratorCommandRunner({
+    createOrchestrator: async () => ({
+      intakeIssue: async (input) => {
+        calls.push(input);
+        return { ok: true };
+      },
+      startIssue: async () => ({ ok: true }),
+      reconcileIssue: async () => ({ ok: true }),
+      releaseIssue: async () => ({ ok: true }),
+      inspectIssue: () => ({ ok: true }),
+    }),
+    readIssue: async (issueNumber) => ({
+      issueId: `github:${issueNumber}`,
+      number: issueNumber,
+      title: "GitHub title",
+      body: "GitHub body",
+      sourceUrl: "https://github.com/owner/repo/issues/55",
+      labels: ["northstar:ready"],
+      dependencies: [],
+      dependencyDiscovery: {
+        markerDependencies: [],
+        nativeLinkedIssueDependencies: [],
+        nativeLinkedIssueDependenciesDiscovered: 0,
+        duplicatesRemoved: 0,
+        nativeLinkedIssueApiFailureRetryable: 0,
+        nativeLinkedIssueApiFailureDoesNotFailLifecycle: 1,
+      },
+    }),
+  });
+
+  await runner(["intake", "--issue", "55", "--config", "tests/fixtures/.northstar.yaml"]);
+
+  assert.deepEqual(calls[0], {
+    issueNumber: 55,
+    title: "GitHub title",
+    body: "GitHub body",
+    sourceUrl: "https://github.com/owner/repo/issues/55",
+    labels: ["northstar:ready"],
+  });
+});
