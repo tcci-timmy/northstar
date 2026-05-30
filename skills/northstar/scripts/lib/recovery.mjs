@@ -1,0 +1,252 @@
+export const recoveryRiskPolicy = Object.freeze({
+  low: Object.freeze({
+    confirmation: "auto",
+    actions: Object.freeze(["inspect", "reconcile", "projection_retry"]),
+  }),
+  medium: Object.freeze({
+    confirmation: "confirm",
+    actions: Object.freeze(["resume", "create_pr", "update_runtime_metadata", "release"]),
+  }),
+  high: Object.freeze({
+    confirmation: "second_confirmation",
+    actions: Object.freeze(["force_push", "delete_branch", "merge", "close_pr", "rewrite_runtime_metadata"]),
+  }),
+});
+
+const actionRisk = new Map(
+  Object.entries(recoveryRiskPolicy).flatMap(([risk, policy]) => policy.actions.map((action) => [action, risk])),
+);
+
+const defaultNow = "1970-01-01T00:00:00.000Z";
+
+export function recoveryRiskForAction(action) {
+  const normalizedAction = typeof action === "string" && action.trim() !== "" ? action : "unknown";
+  const risk = actionRisk.get(normalizedAction) ?? "high";
+
+  return {
+    action: normalizedAction,
+    risk,
+    confirmation: recoveryRiskPolicy[risk].confirmation,
+  };
+}
+
+export function diagnoseRecovery(input = {}) {
+  const issues = Array.isArray(input.issues) ? input.issues : input.issue ? [input.issue] : [];
+  const now = normalizeNow(input.now);
+
+  return issues.flatMap((issue) => diagnoseIssue(issue, now));
+}
+
+export function recoveryReport(input) {
+  const diagnoses = Array.isArray(input) ? input : [input].filter(Boolean);
+
+  return diagnoses.map((diagnosis) => [
+    `Issue: ${diagnosis.issue_number}`,
+    `State: ${diagnosis.state}`,
+    `Diagnosis: ${diagnosis.diagnosis}`,
+    `Confirmation: ${diagnosis.confirmation}`,
+    `Command Plan: ${diagnosis.commandPlan.text}`,
+  ].join("\n")).join("\n\n");
+}
+
+function diagnoseIssue(issue, now) {
+  if (!issue || typeof issue !== "object") {
+    return [];
+  }
+
+  const issueNumber = normalizeIssueNumber(issue);
+  const state = String(issue.lifecycle_state ?? issue.state ?? "unknown");
+  const runtimeContext = objectOrEmpty(issue.runtime_context_json);
+  const diagnoses = [];
+
+  if (state === "quarantined" && leaseExpired(runtimeContext.owner_lease, now)) {
+    diagnoses.push(newDiagnosis({
+      issueNumber,
+      state,
+      diagnosis: "quarantined_expired_lease",
+      action: "resume",
+      commandPlan: commandPlan("resume", issueNumber),
+      detail: "Quarantined issue has an expired owner lease and needs an operator-confirmed resume.",
+    }));
+  }
+
+  if (state === "failed") {
+    diagnoses.push(newDiagnosis({
+      issueNumber,
+      state,
+      diagnosis: "failed",
+      action: "inspect",
+      commandPlan: commandPlan("inspect", issueNumber),
+      detail: "Issue is terminally failed; inspect before selecting a recovery path.",
+    }));
+  }
+
+  for (const projection of retryableProjectionFailures(runtimeContext, now)) {
+    diagnoses.push(newDiagnosis({
+      issueNumber,
+      state,
+      diagnosis: "retryable_projection_failure",
+      action: "reconcile",
+      commandPlan: commandPlan("reconcile", issueNumber, ["--projection", String(projection.projection_target)]),
+      detail: `Projection ${String(projection.projection_target)} failed and is ready for retry.`,
+    }));
+  }
+
+  if (hasBranch(issue, runtimeContext) && !hasPullRequest(issue, runtimeContext)) {
+    diagnoses.push(newDiagnosis({
+      issueNumber,
+      state,
+      diagnosis: "branch_without_pr",
+      action: "create_pr",
+      commandPlan: commandPlan("start", issueNumber),
+      detail: "Issue branch exists without an associated pull request.",
+    }));
+  }
+
+  const prNumber = externalPullRequestNumber(issue);
+  if (prNumber !== undefined && runtimePullRequestNumber(runtimeContext) === undefined) {
+    diagnoses.push(newDiagnosis({
+      issueNumber,
+      state,
+      diagnosis: "pr_without_runtime_metadata",
+      action: "update_runtime_metadata",
+      commandPlan: commandPlan("reconcile", issueNumber, ["--pr", String(prNumber)]),
+      detail: "Pull request exists but runtime metadata does not record it.",
+    }));
+  }
+
+  if (state === "verified" && autoReleaseEnabled(issue, runtimeContext)) {
+    const releasePrNumber = prNumber ?? runtimePullRequestNumber(runtimeContext);
+    diagnoses.push(newDiagnosis({
+      issueNumber,
+      state,
+      diagnosis: "verified_auto_release",
+      action: "release",
+      commandPlan: commandPlan("release", issueNumber, releasePrNumber === undefined ? [] : ["--pr", String(releasePrNumber)]),
+      detail: "Issue is verified with auto-release enabled.",
+    }));
+  }
+
+  return diagnoses;
+}
+
+function newDiagnosis({ issueNumber, state, diagnosis, action, commandPlan, detail }) {
+  return {
+    issue_number: issueNumber,
+    state,
+    diagnosis,
+    action,
+    detail,
+    ...recoveryRiskForAction(action),
+    commandPlan,
+  };
+}
+
+function commandPlan(intent, issueNumber, extraArgs = []) {
+  const argv = ["northstar", intent, "--issue", String(issueNumber), ...extraArgs];
+  return {
+    argv,
+    text: argv.join(" "),
+  };
+}
+
+function normalizeIssueNumber(issue) {
+  return issue.issue_number ?? issue.issue_id ?? issue.number ?? "unknown";
+}
+
+function normalizeNow(now) {
+  return typeof now === "string" && !Number.isNaN(Date.parse(now)) ? now : defaultNow;
+}
+
+function objectOrEmpty(value) {
+  return value && typeof value === "object" ? value : {};
+}
+
+function leaseExpired(lease, now) {
+  if (!lease || typeof lease !== "object" || typeof lease.expires_at !== "string") {
+    return false;
+  }
+
+  const expiresAt = Date.parse(lease.expires_at);
+  const nowTime = Date.parse(now);
+  return !Number.isNaN(expiresAt) && !Number.isNaN(nowTime) && expiresAt <= nowTime;
+}
+
+function retryableProjectionFailures(runtimeContext, now) {
+  const projectionSync = Array.isArray(runtimeContext.projection_sync) ? runtimeContext.projection_sync : [];
+  const nowTime = Date.parse(now);
+
+  return projectionSync.filter((projection) => {
+    if (!projection || typeof projection !== "object" || projection.status !== "failed") {
+      return false;
+    }
+
+    if (projection.next_retry_at === undefined) {
+      return true;
+    }
+
+    const nextRetryAt = Date.parse(String(projection.next_retry_at));
+    return !Number.isNaN(nextRetryAt) && !Number.isNaN(nowTime) && nextRetryAt <= nowTime;
+  });
+}
+
+function hasBranch(issue, runtimeContext) {
+  return nonEmptyString(issue.branch)
+    || nonEmptyString(issue.head_ref)
+    || nonEmptyString(issue.worktree_branch)
+    || nonEmptyString(runtimeContext.branch)
+    || nonEmptyString(runtimeContext.head_ref)
+    || nonEmptyString(runtimeContext.worktree_branch);
+}
+
+function hasPullRequest(issue, runtimeContext) {
+  return externalPullRequestNumber(issue) !== undefined || runtimePullRequestNumber(runtimeContext) !== undefined;
+}
+
+function externalPullRequestNumber(issue) {
+  if (positiveIntegerLike(issue.pr_number)) {
+    return Number(issue.pr_number);
+  }
+
+  if (positiveIntegerLike(issue.pull_request?.number)) {
+    return Number(issue.pull_request.number);
+  }
+
+  if (positiveIntegerLike(issue.pr?.number)) {
+    return Number(issue.pr.number);
+  }
+
+  return undefined;
+}
+
+function runtimePullRequestNumber(runtimeContext) {
+  if (positiveIntegerLike(runtimeContext.pr_number)) {
+    return Number(runtimeContext.pr_number);
+  }
+
+  if (positiveIntegerLike(runtimeContext.pull_request?.number)) {
+    return Number(runtimeContext.pull_request.number);
+  }
+
+  if (positiveIntegerLike(runtimeContext.github?.pr_number)) {
+    return Number(runtimeContext.github.pr_number);
+  }
+
+  return undefined;
+}
+
+function autoReleaseEnabled(issue, runtimeContext) {
+  return issue.auto_release === true
+    || runtimeContext.auto_release === true
+    || runtimeContext.release?.auto_release === true
+    || runtimeContext.runtime?.auto_release === true;
+}
+
+function nonEmptyString(value) {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+function positiveIntegerLike(value) {
+  return typeof value === "number" && Number.isInteger(value) && value > 0
+    || typeof value === "string" && /^[1-9]\d*$/.test(value);
+}

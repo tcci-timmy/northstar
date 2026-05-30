@@ -1,0 +1,220 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+const recoveryModule = "../../skills/northstar/scripts/lib/recovery.mjs";
+const now = "2026-05-30T12:00:00.000Z";
+
+function issue(overrides = {}) {
+  return {
+    issue_number: 42,
+    lifecycle_state: "running",
+    runtime_context_json: {
+      child_runs: [],
+      projection_sync: [],
+    },
+    ...overrides,
+  };
+}
+
+function lease(expires_at = "2026-05-30T11:00:00.000Z") {
+  return {
+    lease_id: "lease-1",
+    root_session_id: "root-1",
+    role: "issue_worker",
+    generation: 1,
+    heartbeat_seq: 0,
+    last_heartbeat_at: "2026-05-30T10:00:00.000Z",
+    expires_at,
+  };
+}
+
+test("northstar recovery diagnoses quarantined expired leases", async () => {
+  const { diagnoseRecovery } = await import(recoveryModule);
+
+  const diagnoses = diagnoseRecovery({
+    issue: issue({
+      lifecycle_state: "quarantined",
+      runtime_context_json: {
+        owner_lease: lease(),
+        stage_cursor: "implementation",
+        projection_sync: [],
+      },
+    }),
+    now,
+  });
+
+  assert.equal(diagnoses[0].diagnosis, "quarantined_expired_lease");
+  assert.equal(diagnoses[0].issue_number, 42);
+  assert.equal(diagnoses[0].confirmation, "confirm");
+});
+
+test("northstar recovery diagnoses failed issues", async () => {
+  const { diagnoseRecovery } = await import(recoveryModule);
+
+  const diagnoses = diagnoseRecovery({ issue: issue({ lifecycle_state: "failed" }), now });
+
+  assert.equal(diagnoses[0].diagnosis, "failed");
+  assert.equal(diagnoses[0].commandPlan.text, "northstar inspect --issue 42");
+});
+
+test("northstar recovery diagnoses retryable projection failures", async () => {
+  const { diagnoseRecovery } = await import(recoveryModule);
+
+  const diagnoses = diagnoseRecovery({
+    issue: issue({
+      runtime_context_json: {
+        projection_sync: [
+          {
+            projection_target: "github_project",
+            status: "failed",
+            attempt: 2,
+            last_error: "rate limited",
+            next_retry_at: "2026-05-30T11:55:00.000Z",
+          },
+        ],
+      },
+    }),
+    now,
+  });
+
+  assert.equal(diagnoses[0].diagnosis, "retryable_projection_failure");
+  assert.equal(diagnoses[0].confirmation, "auto");
+  assert.equal(diagnoses[0].commandPlan.text, "northstar reconcile --issue 42 --projection github_project");
+});
+
+test("northstar recovery diagnoses branch-without-PR", async () => {
+  const { diagnoseRecovery } = await import(recoveryModule);
+
+  const diagnoses = diagnoseRecovery({
+    issue: issue({
+      branch: "northstar/issue-42",
+      pull_request: null,
+    }),
+    now,
+  });
+
+  assert.equal(diagnoses[0].diagnosis, "branch_without_pr");
+  assert.equal(diagnoses[0].confirmation, "confirm");
+});
+
+test("northstar recovery diagnoses PR-without-runtime metadata", async () => {
+  const { diagnoseRecovery } = await import(recoveryModule);
+
+  const diagnoses = diagnoseRecovery({
+    issue: issue({
+      pull_request: { number: 108, state: "open" },
+      runtime_context_json: {
+        projection_sync: [],
+      },
+    }),
+    now,
+  });
+
+  assert.equal(diagnoses[0].diagnosis, "pr_without_runtime_metadata");
+  assert.equal(diagnoses[0].issue_number, 42);
+  assert.equal(diagnoses[0].state, "running");
+});
+
+test("northstar recovery diagnoses verified auto-release", async () => {
+  const { diagnoseRecovery } = await import(recoveryModule);
+
+  const diagnoses = diagnoseRecovery({
+    issue: issue({
+      lifecycle_state: "verified",
+      auto_release: true,
+      pull_request: { number: 108, state: "open" },
+      runtime_context_json: {
+        pr_number: 108,
+        projection_sync: [],
+      },
+    }),
+    now,
+  });
+
+  assert.equal(diagnoses[0].diagnosis, "verified_auto_release");
+  assert.equal(diagnoses[0].confirmation, "confirm");
+  assert.equal(diagnoses[0].commandPlan.text, "northstar release --issue 42 --pr 108");
+});
+
+test("northstar recovery detects all six canonical recovery cases", async () => {
+  const { diagnoseRecovery } = await import(recoveryModule);
+
+  const diagnoses = diagnoseRecovery({
+    issues: [
+      issue({
+        issue_number: 1,
+        lifecycle_state: "quarantined",
+        runtime_context_json: { owner_lease: lease(), projection_sync: [] },
+      }),
+      issue({ issue_number: 2, lifecycle_state: "failed" }),
+      issue({
+        issue_number: 3,
+        runtime_context_json: {
+          projection_sync: [{ projection_target: "github_project", status: "failed", next_retry_at: "2026-05-30T11:55:00.000Z" }],
+        },
+      }),
+      issue({ issue_number: 4, branch: "northstar/issue-4" }),
+      issue({ issue_number: 5, pull_request: { number: 105, state: "open" } }),
+      issue({
+        issue_number: 6,
+        lifecycle_state: "verified",
+        auto_release: true,
+        pull_request: { number: 106, state: "open" },
+        runtime_context_json: { pr_number: 106, projection_sync: [] },
+      }),
+    ],
+    now,
+  });
+
+  assert.deepEqual(diagnoses.map((diagnosis) => diagnosis.diagnosis).sort(), [
+    "branch_without_pr",
+    "failed",
+    "pr_without_runtime_metadata",
+    "quarantined_expired_lease",
+    "retryable_projection_failure",
+    "verified_auto_release",
+  ]);
+});
+
+test("northstar recovery risk gates explicit and unknown actions", async () => {
+  const { recoveryRiskForAction } = await import(recoveryModule);
+
+  assert.deepEqual(recoveryRiskForAction("force_push"), {
+    action: "force_push",
+    risk: "high",
+    confirmation: "second_confirmation",
+  });
+  assert.deepEqual(recoveryRiskForAction("inspect"), {
+    action: "inspect",
+    risk: "low",
+    confirmation: "auto",
+  });
+  assert.deepEqual(recoveryRiskForAction("unknown-action"), {
+    action: "unknown-action",
+    risk: "high",
+    confirmation: "second_confirmation",
+  });
+});
+
+test("northstar recovery report includes issue state diagnosis gate and command plan", async () => {
+  const { diagnoseRecovery, recoveryReport } = await import(recoveryModule);
+
+  const [diagnosis] = diagnoseRecovery({
+    issue: issue({
+      lifecycle_state: "quarantined",
+      runtime_context_json: {
+        owner_lease: lease(),
+        projection_sync: [],
+      },
+    }),
+    now,
+  });
+
+  const report = recoveryReport(diagnosis);
+
+  assert.match(report, /Issue: 42/);
+  assert.match(report, /State: quarantined/);
+  assert.match(report, /Diagnosis: quarantined_expired_lease/);
+  assert.match(report, /Confirmation: confirm/);
+  assert.match(report, /Command Plan: northstar resume --issue 42/);
+});
