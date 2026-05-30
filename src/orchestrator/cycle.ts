@@ -189,12 +189,16 @@ export function createProductionOrchestrator(options: {
       const active = options.store.listAllIssuesForTests().filter((snapshot) =>
         ["ready", "running", "verifying", "verified"].includes(snapshot.lifecycle_state)
       );
+      const historyRows = active.reduce((total, snapshot) => total + options.store.listRecentHistory(snapshot.issue_id, 20).length, 0);
       let started = 0;
       for (const snapshot of active) {
         if (snapshot.lifecycle_state === "ready" && started < input.maxStarts) {
           await this.startIssue({ issueId: snapshot.issue_id });
           started += 1;
-        } else if (snapshot.lifecycle_state === "running" || snapshot.lifecycle_state === "verifying") {
+        } else if (
+          (snapshot.lifecycle_state === "running" || snapshot.lifecycle_state === "verifying") &&
+          snapshot.runtime_context_json.child_runs?.some((run) => run.role === "issue_worker")
+        ) {
           await this.reconcileIssue({ issueId: snapshot.issue_id });
         } else if (snapshot.lifecycle_state === "verified" && input.autoRelease) {
           await this.releaseIssue({ issueId: snapshot.issue_id, autoRelease: true });
@@ -203,7 +207,8 @@ export function createProductionOrchestrator(options: {
       return {
         activeIssues: active.length,
         effectsStarted: started,
-        summary: { ...manual, watch_cycles_completed: 1, watch_secret_leaks: 0 },
+        historyRows,
+        summary: { ...manual, watch_cycles_completed: 1, watch_secret_leaks: 0, watch_history_rows: historyRows },
       };
     },
 

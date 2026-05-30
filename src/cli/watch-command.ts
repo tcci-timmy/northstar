@@ -1,9 +1,11 @@
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { FakeHostAdapter } from "../adapters/host/fake.ts";
 import { loadConfig } from "../config/load-config.ts";
+import { createProductionOrchestratorFromConfig } from "../orchestrator/cycle.ts";
+import { FakeDomainDriver } from "../orchestrator/domain-driver.ts";
 import { compactWatchLogLine } from "../runtime/watch-logger.ts";
 import { acquireFileWatchWriter } from "../runtime/watch-lock.ts";
-import { SqliteControlPlaneStore } from "../runtime/store.ts";
 import { createWatchLoop } from "../runtime/watch.ts";
 
 export interface WatchCommandOptions {
@@ -22,6 +24,20 @@ export function parseWatchOptions(args: string[]): WatchCommandOptions {
   };
 }
 
+export function createWatchOrchestratorRunner(options: {
+  runCycle(): Promise<{ activeIssues: number; effectsStarted: number; historyRows?: number; summary?: Record<string, unknown> }>;
+}) {
+  return async () => {
+    const result = await options.runCycle();
+    return {
+      activeIssues: result.activeIssues,
+      effectsStarted: result.effectsStarted,
+      historyRows: result.historyRows ?? 0,
+      summary: result.summary ?? {},
+    };
+  };
+}
+
 export async function runWatchCommand(args: string[], io: { log(line: string): void } = { log: console.log }): Promise<number> {
   const options = parseWatchOptions(args);
   const config = loadConfig(options.configPath);
@@ -35,25 +51,32 @@ export async function runWatchCommand(args: string[], io: { log(line: string): v
   };
   process.once("SIGTERM", onSigterm);
   try {
+    const runner = createWatchOrchestratorRunner({
+      runCycle: async () => {
+        const orchestrator = createProductionOrchestratorFromConfig({
+          config,
+          host: new FakeHostAdapter(),
+          domain: new FakeDomainDriver(),
+        });
+        return await orchestrator.runCycle({
+          autoRelease: config.runtime.autoRelease,
+          maxStarts: config.runtime.developmentCapacity,
+        });
+      },
+    });
     const loop = createWatchLoop({
       intervalMs: options.intervalMs,
       maxCycles: options.maxCycles,
       acquireWriter: async () => await acquireFileWatchWriter(lockPath),
       runCycle: async () => {
-        const store = SqliteControlPlaneStore.open(dbPath);
-        try {
-          const activeIssues = store.listActiveIssues();
-          const historyRows = activeIssues.reduce((total, issue) => total + store.listRecentHistory(issue.issue_id, 20).length, 0);
-          io.log(compactWatchLogLine({
-            event: "watch_cycle",
-            active_issues: activeIssues.length,
-            history_rows: historyRows,
-            effects_started: 0,
-          }));
-          return { activeIssues: activeIssues.length, effectsStarted: 0 };
-        } finally {
-          store.close();
-        }
+        const result = await runner();
+        io.log(compactWatchLogLine({
+          event: "watch_cycle",
+          active_issues: result.activeIssues,
+          history_rows: result.historyRows,
+          effects_started: result.effectsStarted,
+        }));
+        return { activeIssues: result.activeIssues, effectsStarted: result.effectsStarted };
       },
       sleep: async (ms) => await new Promise((resolveSleep) => setTimeout(resolveSleep, ms)),
       shouldStop: () => stopping,

@@ -114,12 +114,17 @@ async function writeDaemonConfig(dir: string): Promise<string> {
     "  heartbeat_interval_seconds: 30",
     "  lease_timeout_seconds: 180",
     "  child_timeout_seconds: 7200",
+    "  auto_release: false",
+    "  session_scope: stage_root",
     "workflow:",
     "  package: northstar/workflows/issue-to-pr-release",
     "  id: issue_to_pr_release",
     '  version: "1.0"',
     "github:",
     "  repo: owner/name",
+    "  intake:",
+    "    enabled: true",
+    "    label: northstar:ready",
     "  sync:",
     "    enabled: false",
     "    retry_backoff_seconds:",
@@ -178,7 +183,7 @@ async function runDaemon(configPath: string, extraArgs: string[]): Promise<{ cod
 
 async function runDaemonAndTerminate(configPath: string): Promise<{ code: number | null; stdout: string; stderr: string; exitMs: number }> {
   const daemon = await spawnLoggedProcess(northstarWatchArgs(configPath, ["--interval-ms", "50", "--log-json"]));
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await daemon.waitForStdout("watch_cycle", 5_000);
   const started = Date.now();
   daemon.child.kill("SIGTERM");
   const code = await waitForExit(daemon.child, 5_000);
@@ -214,6 +219,7 @@ async function runProcess(args: string[], timeoutMs: number): Promise<{ code: nu
 
 async function spawnLoggedProcess(args: string[]): Promise<{
   child: ChildProcessWithoutNullStreams;
+  waitForStdout(pattern: string, timeoutMs: number): Promise<void>;
   readLogs(): Promise<{ stdout: string; stderr: string }>;
 }> {
   const dir = await mkdtemp(join(tmpdir(), "northstar-daemon-process-"));
@@ -227,6 +233,15 @@ async function spawnLoggedProcess(args: string[]): Promise<{
   }) as ChildProcessWithoutNullStreams;
   return {
     child,
+    async waitForStdout(pattern: string, timeoutMs: number) {
+      const started = Date.now();
+      while (Date.now() - started < timeoutMs) {
+        const content = await readFile(stdoutPath, "utf8").catch(() => "");
+        if (content.includes(pattern)) return;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      throw new Error(`daemon stdout did not include ${pattern} within ${timeoutMs}ms`);
+    },
     async readLogs() {
       await stdoutHandle.close();
       await stderrHandle.close();
