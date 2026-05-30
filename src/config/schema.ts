@@ -18,6 +18,8 @@ export interface RuntimeConfig {
     heartbeatIntervalSeconds: number;
     leaseTimeoutSeconds: number;
     childTimeoutSeconds: number;
+    autoRelease: boolean;
+    sessionScope: "stage_root";
   };
   workflow: {
     package: string;
@@ -29,6 +31,10 @@ export interface RuntimeConfig {
   };
   github: {
     repo: string;
+    intake: {
+      enabled: boolean;
+      label: string;
+    };
     sync: {
       enabled: boolean;
       retryBackoffSeconds: number[];
@@ -56,10 +62,14 @@ const requiredFields = [
   "runtime.heartbeat_interval_seconds",
   "runtime.lease_timeout_seconds",
   "runtime.child_timeout_seconds",
+  "runtime.auto_release",
+  "runtime.session_scope",
   "workflow.package",
   "workflow.id",
   "workflow.version",
   "github.repo",
+  "github.intake.enabled",
+  "github.intake.label",
   "github.sync.enabled",
   "github.sync.retry_backoff_seconds",
   "git.base_branch",
@@ -80,6 +90,11 @@ export function validateRuntimeConfig(value: unknown): RuntimeConfig {
     throw new Error("github.sync.retry_backoff_seconds must be an array of numbers");
   }
 
+  const sessionScope = stringField(value, "runtime.session_scope");
+  if (sessionScope !== "stage_root") {
+    throw new Error("runtime.session_scope must be stage_root");
+  }
+
   return {
     schemaVersion: stringField(value, "schema_version"),
     project: {
@@ -94,6 +109,8 @@ export function validateRuntimeConfig(value: unknown): RuntimeConfig {
       heartbeatIntervalSeconds: numberField(value, "runtime.heartbeat_interval_seconds"),
       leaseTimeoutSeconds: numberField(value, "runtime.lease_timeout_seconds"),
       childTimeoutSeconds: numberField(value, "runtime.child_timeout_seconds"),
+      autoRelease: booleanField(value, "runtime.auto_release"),
+      sessionScope,
     },
     workflow: {
       package: stringField(value, "workflow.package"),
@@ -103,6 +120,10 @@ export function validateRuntimeConfig(value: unknown): RuntimeConfig {
     workflowOverrides: normalizeWorkflowOverrides(getConfigValue(value, "workflow_overrides")),
     github: {
       repo: stringField(value, "github.repo"),
+      intake: {
+        enabled: booleanField(value, "github.intake.enabled"),
+        label: stringField(value, "github.intake.label"),
+      },
       sync: {
         enabled: booleanField(value, "github.sync.enabled"),
         retryBackoffSeconds,

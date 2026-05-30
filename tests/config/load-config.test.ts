@@ -24,10 +24,14 @@ test("loads and validates .northstar.yaml fixture", () => {
   assert.equal(config.runtime.heartbeatIntervalSeconds, 30);
   assert.equal(config.runtime.leaseTimeoutSeconds, 180);
   assert.equal(config.runtime.childTimeoutSeconds, 7200);
+  assert.equal(config.runtime.autoRelease, false);
+  assert.equal(config.runtime.sessionScope, "stage_root");
   assert.equal(config.workflow.package, "northstar/workflows/issue-to-pr-release");
   assert.equal(config.workflow.id, "issue_to_pr_release");
   assert.equal(config.workflow.version, "1.0");
   assert.equal(config.github.repo, "owner/name");
+  assert.equal(config.github.intake.enabled, true);
+  assert.equal(config.github.intake.label, "northstar:ready");
   assert.equal(config.github.sync.enabled, true);
   assert.deepEqual(config.github.sync.retryBackoffSeconds, [30, 120, 600]);
   assert.equal(config.git.baseBranch, "main");
@@ -41,6 +45,35 @@ test("rejects missing required config fields with field names", () => {
   assert.throws(
     () => validateRuntimeConfig({}),
     /schema_version|project.name|runtime.db_path|workflow.id/,
+  );
+});
+
+test("rejects unsupported runtime session scope", () => {
+  assert.throws(
+    () => validateRuntimeConfig({
+      schema_version: "1.0",
+      project: { name: "x", root: "/tmp/x" },
+      runtime: {
+        db_path: ".northstar/runtime/control-plane.sqlite3",
+        host_adapter: "opencode",
+        development_capacity: 1,
+        release_capacity: 1,
+        heartbeat_interval_seconds: 30,
+        lease_timeout_seconds: 180,
+        child_timeout_seconds: 7200,
+        auto_release: false,
+        session_scope: "workflow_root",
+      },
+      workflow: { package: "northstar/workflows/issue-to-pr-release", id: "issue_to_pr_release", version: "1.0" },
+      github: {
+        repo: "owner/name",
+        intake: { enabled: true, label: "northstar:ready" },
+        sync: { enabled: true, retry_backoff_seconds: [30] },
+      },
+      git: { base_branch: "main", worktrees_dir: ".northstar/runtime/worktrees", sync_worktree_dir: ".northstar/runtime/sync-worktrees/main" },
+      policy: { github_sync_blocks_lifecycle: false, quarantine_requires_operator: true },
+    }),
+    /runtime.session_scope must be stage_root/,
   );
 });
 
