@@ -8,6 +8,9 @@ export function parseDoctorArgs(args) {
   };
 
   for (const arg of args) {
+    if (arg === "--json") {
+      continue;
+    }
     if (arg === "--require-ready") {
       parsed.requireReady = true;
       continue;

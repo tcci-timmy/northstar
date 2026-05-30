@@ -3,22 +3,34 @@ import path from "node:path";
 import { commandSpec, runCommand as defaultRunCommand } from "./platform.mjs";
 
 const TOKEN_PATTERN = /\b(?:gh[opsu]_[A-Za-z0-9_-]+|github_pat_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]+)/g;
+const SENSITIVE_ENV_KEY_PATTERN = /(?:TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY|PRIVATE_KEY)/i;
 
-export function redactSecrets(value) {
-  return String(value ?? "").replace(TOKEN_PATTERN, "[REDACTED]");
+function sensitiveEnvValues(env) {
+  return Object.entries(env)
+    .filter(([key, value]) => SENSITIVE_ENV_KEY_PATTERN.test(key) && typeof value === "string" && value.length >= 4)
+    .map(([, value]) => value)
+    .sort((left, right) => right.length - left.length);
 }
 
-function commandMessage(result) {
+export function redactSecrets(value, knownSecrets = []) {
+  let redacted = String(value ?? "").replace(TOKEN_PATTERN, "[REDACTED]");
+  for (const secret of knownSecrets) {
+    redacted = redacted.replaceAll(secret, "[REDACTED]");
+  }
+  return redacted;
+}
+
+function commandMessage(result, redact) {
   const detail = result.stderr || result.stdout || result.message || "";
-  return redactSecrets(detail.trim());
+  return redact(detail.trim());
 }
 
-function okCheck(id, message, extra = {}) {
-  return { id, status: "ok", message: redactSecrets(message), ...extra };
+function okCheck(id, message, extra = {}, redact = redactSecrets) {
+  return { id, status: "ok", message: redact(message), ...extra };
 }
 
-function problemCheck(id, status, message, extra = {}) {
-  return { id, status, message: redactSecrets(message), ...extra };
+function problemCheck(id, status, message, extra = {}, redact = redactSecrets) {
+  return { id, status, message: redact(message), ...extra };
 }
 
 async function defaultFileExists(filePath) {
@@ -30,25 +42,25 @@ async function defaultFileExists(filePath) {
   }
 }
 
-async function checkImport({ id, specifier, importModule, okMessage, missingMessage }) {
+async function checkImport({ id, specifier, importModule, okMessage, missingMessage, redact }) {
   try {
     await importModule(specifier);
-    return okCheck(id, okMessage);
+    return okCheck(id, okMessage, {}, redact);
   } catch (error) {
     const suffix = error instanceof Error && error.message ? `: ${error.message}` : "";
-    return problemCheck(id, "missing", `${missingMessage}${suffix}`);
+    return problemCheck(id, "missing", `${missingMessage}${suffix}`, {}, redact);
   }
 }
 
-async function checkCommand({ id, spec, runCommand, okMessage, missingMessage }) {
+async function checkCommand({ id, spec, runCommand, okMessage, missingMessage, redact }) {
   const result = await runCommand(commandSpec(spec.command, spec.args));
   if (result.exitCode === 0) {
-    const detail = commandMessage(result);
-    return okCheck(id, detail ? `${okMessage}: ${detail}` : okMessage);
+    const detail = commandMessage(result, redact);
+    return okCheck(id, detail ? `${okMessage}: ${detail}` : okMessage, {}, redact);
   }
 
-  const detail = commandMessage(result);
-  return problemCheck(id, "missing", detail ? `${missingMessage}: ${detail}` : missingMessage);
+  const detail = commandMessage(result, redact);
+  return problemCheck(id, "missing", detail ? `${missingMessage}: ${detail}` : missingMessage, {}, redact);
 }
 
 export async function runDoctor(options = {}) {
@@ -62,13 +74,15 @@ export async function runDoctor(options = {}) {
   const fileExists = options.fileExists ?? defaultFileExists;
   const northstarRoot = env.NORTHSTAR_ROOT || cwd;
   const packageJsonPath = path.join(northstarRoot, "package.json");
+  const knownSecrets = sensitiveEnvValues(env);
+  const redact = (value) => redactSecrets(value, knownSecrets);
   const checks = [];
 
   checks.push(okCheck("platform", `${platform}/${arch} node ${nodeVersion}`, {
     platform,
     arch,
     nodeVersion,
-  }));
+  }, redact));
 
   checks.push(await checkImport({
     id: "node_sqlite",
@@ -76,6 +90,7 @@ export async function runDoctor(options = {}) {
     importModule,
     okMessage: "node:sqlite is available",
     missingMessage: "node:sqlite is unavailable",
+    redact,
   }));
 
   checks.push(await checkCommand({
@@ -84,6 +99,7 @@ export async function runDoctor(options = {}) {
     runCommand,
     okMessage: "git is available",
     missingMessage: "git is unavailable",
+    redact,
   }));
 
   checks.push(await checkCommand({
@@ -92,33 +108,36 @@ export async function runDoctor(options = {}) {
     runCommand,
     okMessage: "gh is available",
     missingMessage: "gh is unavailable",
+    redact,
   }));
 
   if (env.GITHUB_TOKEN) {
-    checks.push(okCheck("github_credential", "GITHUB_TOKEN is set"));
+    checks.push(okCheck("github_credential", "GITHUB_TOKEN is set", {}, redact));
   } else {
     checks.push(problemCheck("github_credential", "missing", "GITHUB_TOKEN is not set", {
       code: "NORTHSTAR_GITHUB_CREDENTIAL_MISSING",
-    }));
+    }, redact));
   }
 
   if (await fileExists(packageJsonPath)) {
-    checks.push(okCheck("northstar_root", `package.json found at ${packageJsonPath}`, { northstarRoot }));
+    checks.push(okCheck("northstar_root", `package.json found at ${packageJsonPath}`, { northstarRoot }, redact));
     const result = await runCommand(commandSpec("node", ["--run", "northstar", "--", "--help"]), { cwd: northstarRoot });
     if (result.exitCode === 0) {
-      const detail = commandMessage(result);
-      checks.push(okCheck("northstar_cli", detail ? `northstar CLI is available: ${detail}` : "northstar CLI is available"));
+      const detail = commandMessage(result, redact);
+      checks.push(okCheck("northstar_cli", detail ? `northstar CLI is available: ${detail}` : "northstar CLI is available", {}, redact));
     } else {
-      const detail = commandMessage(result);
+      const detail = commandMessage(result, redact);
       checks.push(problemCheck(
         "northstar_cli",
         "missing",
         detail ? `northstar CLI is unavailable: ${detail}` : "northstar CLI is unavailable",
+        {},
+        redact,
       ));
     }
   } else {
-    checks.push(problemCheck("northstar_root", "missing", `package.json not found at ${packageJsonPath}`, { northstarRoot }));
-    checks.push(problemCheck("northstar_cli", "missing", "northstar CLI check requires package.json"));
+    checks.push(problemCheck("northstar_root", "missing", `package.json not found at ${packageJsonPath}`, { northstarRoot }, redact));
+    checks.push(problemCheck("northstar_cli", "missing", "northstar CLI check requires package.json", {}, redact));
   }
 
   checks.push(await checkImport({
@@ -127,6 +146,7 @@ export async function runDoctor(options = {}) {
     importModule,
     okMessage: "@openai/codex-sdk is available",
     missingMessage: "@openai/codex-sdk is unavailable",
+    redact,
   }));
 
   const metrics = {

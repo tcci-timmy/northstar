@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 
 const doctorLib = "../../skills/northstar/scripts/lib/doctor.mjs";
+const doctorWrapper = resolve("skills/northstar/scripts/doctor.mjs");
+const execFileAsync = promisify(execFile);
 
 type CommandSpec = { command: string; args?: string[] };
 
@@ -98,3 +105,85 @@ test("northstar skill doctor redacts secrets and reports missing GitHub credenti
   assert.doesNotMatch(JSON.stringify(result), /ghp_secret|gho_secret|ghu_secret|ghs_secret|github_pat_secret|sk-secret/);
   assert.match(JSON.stringify(result), /\[REDACTED\]/);
 });
+
+test("northstar skill doctor redacts known sensitive env values even when not token-shaped", async () => {
+  const { runDoctor } = await import(doctorLib);
+
+  const result = await runDoctor({
+    env: { GITHUB_TOKEN: "LEAK", NORTHSTAR_ROOT: "/repo" },
+    importModule: async (specifier: string) => {
+      throw new Error(`${specifier} echoed LEAK`);
+    },
+    fileExists: async () => true,
+    runCommand: async (spec: CommandSpec) => ({
+      exitCode: 1,
+      stdout: "",
+      stderr: `${spec.command} echoed LEAK`,
+    }),
+  });
+
+  assert.doesNotMatch(JSON.stringify(result), /LEAK/);
+  assert.match(JSON.stringify(result), /\[REDACTED\]/);
+});
+
+test("northstar skill doctor wrapper accepts --json and exits zero without require-ready", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-doctor-json-"));
+
+  try {
+    const { stdout } = await execFileAsync(process.execPath, [doctorWrapper, "--json"], {
+      env: isolatedDoctorEnv(dir),
+    });
+
+    const result = JSON.parse(stdout);
+    assert.equal(typeof result.ready, "boolean");
+    assert.ok(Array.isArray(result.checks));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("northstar skill doctor wrapper exits nonzero for unknown arguments", async () => {
+  await assert.rejects(
+    () => execFileAsync(process.execPath, [doctorWrapper, "--wat"], {
+      env: isolatedDoctorEnv(tmpdir()),
+    }),
+    (error: unknown) => {
+      assert.equal(typeof error, "object");
+      assert.notEqual(error, null);
+      assert.match(String((error as { stderr?: unknown }).stderr), /Unknown argument: --wat/);
+      return true;
+    },
+  );
+});
+
+test("northstar skill doctor wrapper exits nonzero with --require-ready when checks include errors", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-doctor-require-ready-"));
+
+  try {
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [doctorWrapper, "--require-ready"], {
+        env: isolatedDoctorEnv(dir),
+      }),
+      (error: unknown) => {
+        assert.equal(typeof error, "object");
+        assert.notEqual(error, null);
+        const result = JSON.parse(String((error as { stdout?: unknown }).stdout));
+        assert.equal(result.ready, false);
+        assert.ok(result.checks.some((check: { status: string }) => check.status !== "ok"));
+        return true;
+      },
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+function isolatedDoctorEnv(northstarRoot: string): NodeJS.ProcessEnv {
+  return {
+    HOME: northstarRoot,
+    NORTHSTAR_ROOT: northstarRoot,
+    PATH: process.env.PATH ?? "",
+    TMPDIR: tmpdir(),
+    USERPROFILE: northstarRoot,
+  };
+}
