@@ -448,6 +448,149 @@ Use failed lifecycle for terminal workflow failures:
 
 ## Testing And Acceptance
 
+### Quantitative Acceptance Gates
+
+The implementation is not complete until these metrics are produced by deterministic tests and, where marked live, by full live production E2E. Metrics must be emitted in compact summary lines so `/goal` can verify them without reading raw logs.
+
+#### Manual CLI Flow Metrics
+
+The manual flow must run against one deterministic offline issue and one live GitHub issue.
+
+```text
+manual_cli_issues_intaken >= 1
+manual_cli_ready_snapshots >= 1
+manual_cli_dependency_edges_parsed >= 1
+manual_cli_dependency_order_violations = 0
+manual_cli_owner_leases_claimed >= 3
+manual_cli_root_sessions_started >= 3
+manual_cli_child_runs_started >= 2
+manual_cli_worktrees_created >= 1
+manual_cli_branches_created >= 1
+manual_cli_commits_created >= 1
+manual_cli_branches_pushed >= 1
+manual_cli_prs_created >= 1
+manual_cli_verified_issues >= 1
+manual_cli_releases_started >= 1
+manual_cli_prs_merged >= 1
+manual_cli_completed_issues >= 1
+manual_cli_confirmed_release_facts >= 1
+manual_cli_inspect_fields_present >= 8
+manual_cli_secret_leaks = 0
+manual_cli_shell_fallbacks = 0
+```
+
+`manual_cli_inspect_fields_present` must count at least lifecycle, dependencies, owner lease, root sessions, child runs, PR metadata, retryable effects, and next action.
+
+#### Watch/Daemon Metrics
+
+The watch flow must be tested with `auto_release=false` and `auto_release=true`.
+
+```text
+watch_cycles_completed >= 6
+watch_intake_processed >= 2
+watch_ready_issues_loaded >= 2
+watch_dependency_order_violations = 0
+watch_issues_started >= 2
+watch_root_sessions_started >= 4
+watch_child_runs_started >= 4
+watch_verified_issues >= 2
+watch_stops_at_verified >= 1
+watch_auto_release_completed >= 1
+watch_duplicate_dispatches = 0
+watch_writer_lock_collisions >= 1
+watch_sigterms_handled >= 1
+watch_sigterm_exit_ms <= 5000
+watch_secret_leaks = 0
+```
+
+#### Dependency Scheduling Metrics
+
+Deterministic scheduler tests must cover sequential and parallel cases.
+
+```text
+scheduler_issues_loaded >= 5
+scheduler_dependency_edges >= 3
+scheduler_sequential_order_passes >= 1
+scheduler_parallel_batches >= 1
+scheduler_priority_tiebreak_passes >= 1
+scheduler_issue_number_tiebreak_passes >= 1
+scheduler_cycle_quarantines >= 1
+scheduler_missing_dependency_quarantines >= 1
+scheduler_dependency_order_violations = 0
+```
+
+#### Workflow Generality Metrics
+
+The orchestrator core must prove it is not hard-coded to the software-development chain.
+
+```text
+workflow_generality_workflows_tested >= 3
+workflow_generality_non_dev_workflows_passed >= 2
+workflow_generality_hardcoded_role_chain_matches = 0
+workflow_generality_hardcoded_release_merge_matches = 0
+workflow_generality_domain_driver_dispatches >= 3
+```
+
+The three workflows must include:
+
+- `issue_to_pr_release`
+- one content creation workflow
+- one office automation workflow
+
+#### Error And Recovery Metrics
+
+```text
+orchestrator_retryable_effect_failures >= 3
+orchestrator_quarantined_issues >= 3
+orchestrator_failed_issues >= 1
+orchestrator_resume_successes >= 1
+orchestrator_invalid_resume_rejections >= 1
+orchestrator_artifact_rejections >= 1
+orchestrator_post_merge_cleanup_failures_preserved >= 1
+orchestrator_completed_reversals = 0
+orchestrator_secret_leaks = 0
+```
+
+#### Full Live Production Metrics
+
+Full live production E2E must use real GitHub and real OpenCode/Codex SDK paths. Fake host adapters cannot satisfy these metrics.
+
+```text
+production_live_issues_created >= 2
+production_live_intake_packets = production_live_issues_created
+production_live_dependency_edges_parsed >= 1
+production_live_dependencies_resolved >= 1
+production_live_root_sessions_started >= 6
+production_live_child_runs_started >= 4
+production_live_worktrees_created >= 2
+production_live_branches_created >= 2
+production_live_commits_created >= 2
+production_live_branches_pushed >= 2
+production_live_prs_created >= 2
+production_live_prs_merged >= 2
+production_live_completed >= 2
+production_live_confirmed_merge_facts >= 2
+production_live_opencode_runs_completed >= 1
+production_live_codex_runs_completed >= 1
+production_live_secret_leaks = 0
+production_live_shell_fallbacks = 0
+production_live_duration_seconds <= 1800
+```
+
+#### Coverage And Source Safety Metrics
+
+```text
+production_orchestrator_requirement_coverage_percent >= 90
+production_orchestrator_code_coverage_lines >= 85
+production_orchestrator_code_coverage_branches >= 85
+production_orchestrator_code_coverage_functions >= 85
+production_orchestrator_code_coverage_statements >= 85
+forbidden_autodev_script_matches = 0
+forbidden_python_runtime_matches = 0
+production_shell_chain_matches = 0
+runtime_state_machine_side_effect_matches = 0
+```
+
 ### Offline Deterministic Tests
 
 Offline tests must not require GitHub token, OpenCode/Codex credentials, network, or host CLIs.
