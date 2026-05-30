@@ -176,6 +176,29 @@ test("northstar recovery detects all six canonical recovery cases", async () => 
   ]);
 });
 
+test("northstar recovery supports simple raw recovery inputs", async () => {
+  const { diagnoseRecovery } = await import(recoveryModule);
+
+  const cases = [
+    diagnoseRecovery({ issue: 1, lifecycle: "quarantined", leaseExpired: true }),
+    diagnoseRecovery({ issue: 2, lifecycle: "failed" }),
+    diagnoseRecovery({ issue: 3, lifecycle: "running", projectionRetryable: true }),
+    diagnoseRecovery({ issue: 4, lifecycle: "running", branchExists: true, prExists: false }),
+    diagnoseRecovery({ issue: 5, lifecycle: "running", prExists: true, runtimeHasPr: false }),
+    diagnoseRecovery({ issue: 6, lifecycle: "verified", autoRelease: true }),
+  ];
+
+  assert.equal(cases.filter((item) => item.detected).length, 6);
+  assert.equal(cases[0].issue, 1);
+  assert.equal(cases[0].state, "quarantined");
+  assert.equal(cases[0].diagnosis, "expired lease");
+  assert.equal(cases[0].message, "expired lease");
+  assert.equal(cases[0].detected, true);
+  assert.equal(cases[0].requiresConfirmation, true);
+  assert.equal(cases[0].commandPlan.text, "northstar resume --issue 1");
+  assert.equal(cases[2].requiresConfirmation, false);
+});
+
 test("northstar recovery risk gates explicit and unknown actions", async () => {
   const { recoveryRiskForAction } = await import(recoveryModule);
 
@@ -217,4 +240,17 @@ test("northstar recovery report includes issue state diagnosis gate and command 
   assert.match(report, /Diagnosis: quarantined_expired_lease/);
   assert.match(report, /Confirmation: confirm/);
   assert.match(report, /Command Plan: northstar resume --issue 42/);
+});
+
+test("northstar recovery report accepts simple raw input directly", async () => {
+  const { recoveryReport } = await import(recoveryModule);
+
+  const report = recoveryReport({ issue: 123, lifecycle: "quarantined", leaseExpired: true });
+
+  assert.equal(typeof report, "object");
+  assert.match(report.text, /issue: #123/);
+  assert.match(report.text, /state: quarantined/);
+  assert.match(report.text, /diagnosis: expired lease/);
+  assert.match(report.text, /requires_confirmation: yes/);
+  assert.match(report.text, /northstar inspect --issue 123/);
 });

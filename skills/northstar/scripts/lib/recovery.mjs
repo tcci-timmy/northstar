@@ -31,6 +31,10 @@ export function recoveryRiskForAction(action) {
 }
 
 export function diagnoseRecovery(input = {}) {
+  if (isSimpleRecoveryInput(input)) {
+    return diagnoseSimpleInput(input);
+  }
+
   const issues = Array.isArray(input.issues) ? input.issues : input.issue ? [input.issue] : [];
   const now = normalizeNow(input.now);
 
@@ -38,6 +42,14 @@ export function diagnoseRecovery(input = {}) {
 }
 
 export function recoveryReport(input) {
+  if (isSimpleRecoveryInput(input)) {
+    const diagnosis = diagnoseSimpleInput(input);
+    return {
+      text: recoveryReportText(diagnosis, commandPlan("inspect", diagnosis.issue).text),
+      diagnosis,
+    };
+  }
+
   const diagnoses = Array.isArray(input) ? input : [input].filter(Boolean);
 
   return diagnoses.map((diagnosis) => [
@@ -47,6 +59,129 @@ export function recoveryReport(input) {
     `Confirmation: ${diagnosis.confirmation}`,
     `Command Plan: ${diagnosis.commandPlan.text}`,
   ].join("\n")).join("\n\n");
+}
+
+function diagnoseSimpleInput(input) {
+  const issueNumber = input.issue ?? input.issue_number ?? "unknown";
+  const state = String(input.lifecycle ?? input.lifecycle_state ?? input.state ?? "unknown");
+
+  if (state === "quarantined" && input.leaseExpired === true) {
+    return newSimpleDiagnosis({
+      issueNumber,
+      state,
+      diagnosis: "expired lease",
+      action: "resume",
+      commandPlan: commandPlan("resume", issueNumber),
+    });
+  }
+
+  if (state === "failed") {
+    return newSimpleDiagnosis({
+      issueNumber,
+      state,
+      diagnosis: "failed",
+      action: "inspect",
+      commandPlan: commandPlan("inspect", issueNumber),
+    });
+  }
+
+  if (state === "running" && input.projectionRetryable === true) {
+    return newSimpleDiagnosis({
+      issueNumber,
+      state,
+      diagnosis: "retryable projection",
+      action: "projection_retry",
+      commandPlan: commandPlan("reconcile", issueNumber),
+    });
+  }
+
+  if (state === "running" && input.branchExists === true && input.prExists === false) {
+    return newSimpleDiagnosis({
+      issueNumber,
+      state,
+      diagnosis: "branch without pr",
+      action: "create_pr",
+      commandPlan: commandPlan("start", issueNumber),
+    });
+  }
+
+  if (state === "running" && input.prExists === true && input.runtimeHasPr === false) {
+    return newSimpleDiagnosis({
+      issueNumber,
+      state,
+      diagnosis: "pr without runtime metadata",
+      action: "update_runtime_metadata",
+      commandPlan: commandPlan("reconcile", issueNumber),
+    });
+  }
+
+  if (state === "verified" && input.autoRelease === true) {
+    return newSimpleDiagnosis({
+      issueNumber,
+      state,
+      diagnosis: "verified auto release",
+      action: "release",
+      commandPlan: commandPlan("release", issueNumber),
+    });
+  }
+
+  return {
+    issue: issueNumber,
+    issue_number: issueNumber,
+    state,
+    diagnosis: "none",
+    message: "none",
+    detected: false,
+    requiresConfirmation: false,
+    action: "inspect",
+    ...recoveryRiskForAction("inspect"),
+    commandPlan: commandPlan("inspect", issueNumber),
+  };
+}
+
+function newSimpleDiagnosis({ issueNumber, state, diagnosis, action, commandPlan }) {
+  const risk = recoveryRiskForAction(action);
+
+  return {
+    issue: issueNumber,
+    issue_number: issueNumber,
+    state,
+    diagnosis,
+    message: diagnosis,
+    detected: true,
+    requiresConfirmation: risk.confirmation !== "auto",
+    action,
+    risk: risk.risk,
+    confirmation: risk.confirmation,
+    commandPlan,
+  };
+}
+
+function recoveryReportText(diagnosis, commandText) {
+  return [
+    `issue: #${diagnosis.issue}`,
+    `state: ${diagnosis.state}`,
+    `diagnosis: ${diagnosis.diagnosis}`,
+    `requires_confirmation: ${diagnosis.requiresConfirmation ? "yes" : "no"}`,
+    commandText,
+  ].join("\n");
+}
+
+function isSimpleRecoveryInput(input) {
+  return input
+    && typeof input === "object"
+    && !Array.isArray(input)
+    && (
+      typeof input.issue === "number"
+      || typeof input.issue === "string"
+      || Object.hasOwn(input, "lifecycle")
+      || Object.hasOwn(input, "leaseExpired")
+      || Object.hasOwn(input, "projectionRetryable")
+      || Object.hasOwn(input, "branchExists")
+      || Object.hasOwn(input, "prExists")
+      || Object.hasOwn(input, "runtimeHasPr")
+      || Object.hasOwn(input, "autoRelease")
+    );
 }
 
 function diagnoseIssue(issue, now) {
