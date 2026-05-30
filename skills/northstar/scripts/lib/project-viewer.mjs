@@ -91,7 +91,7 @@ export function projectSetupPlan({ mode, confirmed }) {
 
   return {
     mode,
-    canMutate: Boolean(wantsMutation && confirmed),
+    canMutate: wantsMutation && confirmed === true,
     skill_project_setup_requires_confirmation: 1,
     skill_project_fields_defined: northstarProjectFields.length,
     skill_project_views_defined: northstarProjectViews.length,
