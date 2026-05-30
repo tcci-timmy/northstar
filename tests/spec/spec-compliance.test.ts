@@ -260,6 +260,26 @@ test("opencode full live e2e coverage matrix maps happy path and OCX requirement
   }
 });
 
+test("production orchestrator coverage matrix maps quantified production requirements", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/production-orchestrator-coverage.md"), "utf8");
+  for (const required of [
+    "Manual CLI",
+    "Watch daemon",
+    "Dependency scheduling",
+    "Workflow generality",
+    "Recovery metrics",
+    "Production live",
+    "production_orchestrator_requirement_coverage_percent",
+    "tests/orchestrator/orchestrator-cli.test.ts",
+    "tests/orchestrator/watch-orchestrator.test.ts",
+    "tests/orchestrator/workflow-generality.test.ts",
+    "tests/e2e-production-live/production-live.test.ts",
+    "src/orchestrator/cycle.ts",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(required)));
+  }
+});
+
 test("full coverage matrix maps AC-01 through AC-23", async () => {
   const matrix = await readFile(join(repoRoot, "docs/superpowers/full-ac-coverage.md"), "utf8");
   for (let ac = 1; ac <= 23; ac += 1) {
