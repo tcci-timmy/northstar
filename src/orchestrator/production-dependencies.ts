@@ -84,11 +84,20 @@ export async function createProductionDependencies(input: {
     runCommand,
   });
   const host = new QueuedHostSessionBridge();
+  const sdkWorkerTimeoutMs = input.config.runtime.childTimeoutSeconds * 1000;
   const workerFactory = new HostWorkerFactory({
     defaultHost: input.config.runtime.hostAdapter,
     roleOverrides: input.config.workflowOverrides?.roles ?? {},
-    codexWorker: input.sdkWorkers?.codex ?? (() => new CodexSdkSoftwareDevWorker({ workingDirectory: input.config.project.root })),
-    opencodeWorker: input.sdkWorkers?.opencode ?? (() => new OpenCodeSdkSoftwareDevWorker({ workingDirectory: input.config.project.root })),
+    codexWorker: input.sdkWorkers?.codex ?? (() => new CodexSdkSoftwareDevWorker({
+      workingDirectory: input.config.project.root,
+      implementationTimeoutMs: sdkWorkerTimeoutMs,
+      verificationTimeoutMs: sdkWorkerTimeoutMs,
+    })),
+    opencodeWorker: input.sdkWorkers?.opencode ?? (() => new OpenCodeSdkSoftwareDevWorker({
+      workingDirectory: input.config.project.root,
+      implementationTimeoutMs: sdkWorkerTimeoutMs,
+      verificationTimeoutMs: sdkWorkerTimeoutMs,
+    })),
   });
   const softwareMetrics = emptySoftwareMetrics();
   const worker = new RoleDelegatingSoftwareDevWorker(workerFactory);

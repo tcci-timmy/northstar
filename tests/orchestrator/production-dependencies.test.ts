@@ -9,6 +9,7 @@ import {
 } from "../../src/orchestrator/production-dependencies.ts";
 import type { RuntimeConfig } from "../../src/config/schema.ts";
 import type { SoftwareDevWorker } from "../../src/orchestrator/software-dev-driver.ts";
+import { loadWorkflow } from "../../src/types/workflow.ts";
 
 test("default production factory creates real dependency composition", async () => {
   const created = await createProductionDependencies({
@@ -41,6 +42,37 @@ test("production factory writes runtime state under consumer root", () => {
   });
 
   assert.equal(result, resolve("/consumer/.northstar/runtime/control-plane.sqlite3"));
+});
+
+test("production factory configures SDK worker timeouts from runtime child timeout", async () => {
+  const config = fixtureConfig({
+    projectRoot: "/repo",
+    repo: "owner/repo",
+    hostAdapter: "codex",
+  });
+  config.runtime.childTimeoutSeconds = 1234;
+  const created = await createProductionDependencies({
+    config,
+    usage: "watch",
+    env: { GITHUB_TOKEN: "ghp_token" },
+    runCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    fetch: async () => jsonResponse([]),
+  });
+
+  const driver = created.registry.resolve({
+    workflow: loadWorkflow("tests/fixtures/workflows/issue-to-pr-release.yaml"),
+    config,
+    dependencies: {},
+  }) as unknown as {
+    worker: { factory: { input: { codexWorker: () => unknown; opencodeWorker: () => unknown } } };
+  };
+  const codex = driver.worker.factory.input.codexWorker() as { implementationTimeoutMs: number; verificationTimeoutMs: number };
+  const opencode = driver.worker.factory.input.opencodeWorker() as { implementationTimeoutMs: number; verificationTimeoutMs: number };
+
+  assert.equal(codex.implementationTimeoutMs, 1_234_000);
+  assert.equal(codex.verificationTimeoutMs, 1_234_000);
+  assert.equal(opencode.implementationTimeoutMs, 1_234_000);
+  assert.equal(opencode.verificationTimeoutMs, 1_234_000);
 });
 
 function fixtureConfig(input: {
