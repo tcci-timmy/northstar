@@ -19,6 +19,14 @@ export interface ManualCliMetrics {
   manual_cli_inspect_fields_present: number;
   manual_cli_secret_leaks: number;
   manual_cli_shell_fallbacks: number;
+  github_project_items_synced: number;
+  github_project_lifecycle_completed: number;
+  github_project_status_done: number;
+  github_project_pr_urls_synced: number;
+  github_project_merge_shas_synced: number;
+  github_project_status_mismatches: number;
+  github_projection_failures_retryable: number;
+  github_projection_failures_do_not_mutate_lifecycle: number;
 }
 
 export function emptyManualCliMetrics(): ManualCliMetrics {
@@ -43,6 +51,14 @@ export function emptyManualCliMetrics(): ManualCliMetrics {
     manual_cli_inspect_fields_present: 0,
     manual_cli_secret_leaks: 0,
     manual_cli_shell_fallbacks: 0,
+    github_project_items_synced: 0,
+    github_project_lifecycle_completed: 0,
+    github_project_status_done: 0,
+    github_project_pr_urls_synced: 0,
+    github_project_merge_shas_synced: 0,
+    github_project_status_mismatches: 0,
+    github_projection_failures_retryable: 0,
+    github_projection_failures_do_not_mutate_lifecycle: 0,
   };
 }
 

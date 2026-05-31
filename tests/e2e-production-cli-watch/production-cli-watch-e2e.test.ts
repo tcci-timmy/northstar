@@ -81,8 +81,12 @@ test("production CLI/watch resumes from SQLite and reuses worktree, branch, and 
     assert.equal(metrics.github_issue_status_marker_updated >= 1, true);
     assert.equal(metrics.github_pr_body_contains_source_issue, 1);
     assert.equal(metrics.github_pr_verifier_comment_created >= 1, true);
-    assert.equal(metrics.github_project_lifecycle_field_synced >= 1, true);
-    assert.equal(metrics.github_project_pr_url_field_synced >= 1, true);
+    assert.equal(metrics.github_project_items_synced >= 1, true);
+    assert.equal(metrics.github_project_lifecycle_completed, 1);
+    assert.equal(metrics.github_project_status_done, 1);
+    assert.equal(metrics.github_project_pr_urls_synced >= 1, true);
+    assert.equal(metrics.github_project_merge_shas_synced, 1);
+    assert.equal(metrics.github_project_status_mismatches, 0);
     assert.equal(metrics.github_projection_failures_retryable >= 1, true);
     assert.equal(metrics.github_projection_failures_do_not_mutate_lifecycle, 1);
     secondStore.close();
@@ -104,8 +108,12 @@ interface ResumeMetrics {
   github_issue_status_marker_updated: number;
   github_pr_body_contains_source_issue: number;
   github_pr_verifier_comment_created: number;
-  github_project_lifecycle_field_synced: number;
-  github_project_pr_url_field_synced: number;
+  github_project_items_synced: number;
+  github_project_lifecycle_completed: number;
+  github_project_status_done: number;
+  github_project_pr_urls_synced: number;
+  github_project_merge_shas_synced: number;
+  github_project_status_mismatches: number;
   github_projection_failures_retryable: number;
   github_projection_failures_do_not_mutate_lifecycle: number;
 }
@@ -124,8 +132,12 @@ function createResumeMetrics(): ResumeMetrics {
     github_issue_status_marker_updated: 0,
     github_pr_body_contains_source_issue: 0,
     github_pr_verifier_comment_created: 0,
-    github_project_lifecycle_field_synced: 0,
-    github_project_pr_url_field_synced: 0,
+    github_project_items_synced: 0,
+    github_project_lifecycle_completed: 0,
+    github_project_status_done: 0,
+    github_project_pr_urls_synced: 0,
+    github_project_merge_shas_synced: 0,
+    github_project_status_mismatches: 0,
     github_projection_failures_retryable: 0,
     github_projection_failures_do_not_mutate_lifecycle: 0,
   };
@@ -280,9 +292,12 @@ class ResumeObservability {
     this.metrics.github_pr_verifier_comment_created += 1;
   }
 
-  async syncProjectFields(input: { lifecycleState: string; fields?: Record<string, string> }) {
-    if (input.lifecycleState) this.metrics.github_project_lifecycle_field_synced += 1;
-    if (input.fields?.pr_url) this.metrics.github_project_pr_url_field_synced += 1;
+  async syncProjectFields(input: { lifecycleState: string; fields?: Record<string, unknown> }) {
+    this.metrics.github_project_items_synced += 1;
+    if (input.fields?.["Northstar Lifecycle"] === "completed") this.metrics.github_project_lifecycle_completed += 1;
+    if (input.fields?.Status === "Done") this.metrics.github_project_status_done += 1;
+    if (input.fields?.["PR URL"]) this.metrics.github_project_pr_urls_synced += 1;
+    if (input.fields?.["Merge SHA"]) this.metrics.github_project_merge_shas_synced += 1;
     return {
       type: "projection_result",
       status: "success",

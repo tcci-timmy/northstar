@@ -1,5 +1,6 @@
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { projectStatusForLifecycle } from "../adapters/github/project-v2.ts";
 import type { RuntimeConfig } from "../config/schema.ts";
 import { issuePacketId, type IssuePacket } from "../intake/types.ts";
 import { SqliteControlPlaneStore } from "../runtime/store.ts";
@@ -50,6 +51,7 @@ export function createProductionOrchestrator(options: {
       snapshot.runtime_context_json.dependencies = metadata.dependsOn;
       snapshot.runtime_context_json.priority = metadata.priority;
       options.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, [], snapshot);
+      await syncProjectProjection(options.observability, manual, snapshot, workflow);
       manual.manual_cli_issues_intaken += 1;
       manual.manual_cli_ready_snapshots += snapshot.lifecycle_state === "ready" ? 1 : 0;
       manual.manual_cli_dependency_edges_parsed += metadata.dependsOn.length;
@@ -94,6 +96,7 @@ export function createProductionOrchestrator(options: {
       };
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
       await syncIssueProgress(options.observability, result.snapshot, options.now(), "Implementation started");
+      await syncProjectProjection(options.observability, manual, result.snapshot, workflow);
       manual.manual_cli_owner_leases_claimed += 1;
       manual.manual_cli_root_sessions_started += 1;
       manual.manual_cli_child_runs_started += 1;
@@ -163,6 +166,7 @@ export function createProductionOrchestrator(options: {
       });
       snapshot = result.snapshot;
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, snapshot);
+      await syncProjectProjection(options.observability, manual, snapshot, workflow);
       manual.manual_cli_owner_leases_claimed += 1;
       manual.manual_cli_root_sessions_started += 1;
       manual.manual_cli_child_runs_started += 1;
@@ -180,7 +184,7 @@ export function createProductionOrchestrator(options: {
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
       await syncIssueProgress(options.observability, result.snapshot, options.now(), `Verification passed for PR #${pr.prNumber}`);
       await syncPrProgress(options.observability, pr.prNumber, `Northstar verifier passed for ${input.issueId}`);
-      await syncProjectFields(options.observability, issueNumberFromSnapshot(result.snapshot), result.snapshot.lifecycle_state, pr.prUrl);
+      await syncProjectProjection(options.observability, manual, result.snapshot, workflow);
       manual.manual_cli_verified_issues += result.snapshot.lifecycle_state === "verified" ? 1 : 0;
       return result.snapshot;
     },
@@ -203,6 +207,7 @@ export function createProductionOrchestrator(options: {
         });
         snapshot = result.snapshot;
         options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, snapshot);
+        await syncProjectProjection(options.observability, manual, snapshot, workflow);
         manual.manual_cli_owner_leases_claimed += 1;
         manual.manual_cli_root_sessions_started += 1;
         manual.manual_cli_releases_started += 1;
@@ -220,12 +225,7 @@ export function createProductionOrchestrator(options: {
       result = submitConfirmedRelease({ snapshot, workflow, mergeSha: release.mergeSha, now: options.now() });
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
       await syncIssueProgress(options.observability, result.snapshot, options.now(), `Release completed with merge ${release.mergeSha}`);
-      await syncProjectFields(
-        options.observability,
-        issueNumberFromSnapshot(result.snapshot),
-        result.snapshot.lifecycle_state,
-        String((result.snapshot.runtime_context_json.pr as { prUrl?: string } | undefined)?.prUrl ?? ""),
-      );
+      await syncProjectProjection(options.observability, manual, result.snapshot, workflow);
       manual.manual_cli_prs_merged += release.confirmed ? 1 : 0;
       manual.manual_cli_completed_issues += result.snapshot.lifecycle_state === "completed" ? 1 : 0;
       manual.manual_cli_confirmed_release_facts += release.confirmed ? 1 : 0;
@@ -303,7 +303,7 @@ export interface ProductionObservability {
     statusMarkdown: string;
   }): Promise<{ status?: string; mutates_lifecycle?: boolean } | unknown>;
   syncPrProgress?(input: { prNumber: number; body: string }): Promise<void>;
-  syncProjectFields?(input: { issueNumber: number; lifecycleState: string; fields?: Record<string, string> }): Promise<unknown>;
+  syncProjectFields?(input: { issueNumber: number; lifecycleState: string; fields?: Record<string, unknown> }): Promise<unknown>;
 }
 
 export function createProductionOrchestratorFromConfig(input: {
@@ -361,20 +361,26 @@ async function syncPrProgress(
   await ignoreProjectionFailure(() => observability.syncPrProgress!({ prNumber, body }));
 }
 
-async function syncProjectFields(
+async function syncProjectProjection(
   observability: ProductionObservability | undefined,
-  issueNumber: number,
-  lifecycle: string,
-  prUrl: string,
+  metrics: ReturnType<typeof emptyManualCliMetrics>,
+  snapshot: IssueSnapshot,
+  workflow: WorkflowDefinition,
 ): Promise<void> {
+  const issueNumber = issueNumberFromSnapshot(snapshot);
   if (!observability?.syncProjectFields || !Number.isInteger(issueNumber) || issueNumber <= 0) return;
-  await ignoreProjectionFailure(() => observability.syncProjectFields!({
-    issueNumber,
-    lifecycleState: lifecycle,
-    fields: {
-      ...(prUrl ? { pr_url: prUrl } : {}),
-    },
-  }));
+  const fields = projectFieldsForSnapshot(snapshot, workflow);
+  try {
+    const result = await observability.syncProjectFields({
+      issueNumber,
+      lifecycleState: snapshot.lifecycle_state,
+      fields,
+    });
+    recordProjectProjectionResult(metrics, result, fields);
+  } catch {
+    metrics.github_projection_failures_retryable += 1;
+    metrics.github_projection_failures_do_not_mutate_lifecycle += 1;
+  }
 }
 
 async function ignoreProjectionFailure(action: () => Promise<unknown>): Promise<void> {
@@ -383,6 +389,75 @@ async function ignoreProjectionFailure(action: () => Promise<unknown>): Promise<
   } catch {
     // Projection errors are retryable observability failures and must not mutate lifecycle.
   }
+}
+
+function projectFieldsForSnapshot(snapshot: IssueSnapshot, workflow: WorkflowDefinition): Record<string, unknown> {
+  const lifecycle = snapshot.lifecycle_state;
+  const { status } = projectStatusForLifecycle(lifecycle);
+  return {
+    "Northstar Lifecycle": lifecycle,
+    Status: status,
+    "PR URL": prUrlForSnapshot(snapshot),
+    "Merge SHA": mergeShaForSnapshot(snapshot),
+    "Current Stage": currentStageName(snapshot, workflow),
+    "Last Error": lastErrorForSnapshot(snapshot),
+    "Retry Count": retryCountForSnapshot(snapshot),
+    "Blocked By": blockedByForSnapshot(snapshot),
+  };
+}
+
+function recordProjectProjectionResult(
+  metrics: ReturnType<typeof emptyManualCliMetrics>,
+  result: unknown,
+  fields: Record<string, unknown>,
+): void {
+  const record = typeof result === "object" && result !== null ? result as Record<string, unknown> : {};
+  if (record.status === "failed") {
+    metrics.github_projection_failures_retryable += 1;
+    metrics.github_projection_failures_do_not_mutate_lifecycle += record.mutates_lifecycle === true ? 0 : 1;
+    return;
+  }
+
+  const payload = typeof record.payload === "object" && record.payload !== null ? record.payload as Record<string, unknown> : {};
+  const resultMetrics = typeof payload.metrics === "object" && payload.metrics !== null ? payload.metrics as Record<string, unknown> : {};
+  metrics.github_project_items_synced += numericMetric(resultMetrics.github_project_items_synced, 1);
+  metrics.github_project_lifecycle_completed += numericMetric(resultMetrics.github_project_lifecycle_completed, fields["Northstar Lifecycle"] === "completed" ? 1 : 0);
+  metrics.github_project_status_done += numericMetric(resultMetrics.github_project_status_done, fields.Status === "Done" ? 1 : 0);
+  metrics.github_project_pr_urls_synced += numericMetric(resultMetrics.github_project_pr_urls_synced, fields["PR URL"] ? 1 : 0);
+  metrics.github_project_merge_shas_synced += numericMetric(resultMetrics.github_project_merge_shas_synced, fields["Merge SHA"] ? 1 : 0);
+  metrics.github_project_status_mismatches += numericMetric(resultMetrics.github_project_status_mismatches, 0);
+}
+
+function numericMetric(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function prUrlForSnapshot(snapshot: IssueSnapshot): string {
+  const pr = snapshot.runtime_context_json.pr;
+  return typeof pr === "object" && pr !== null && "prUrl" in pr ? String((pr as { prUrl?: unknown }).prUrl ?? "") : "";
+}
+
+function mergeShaForSnapshot(snapshot: IssueSnapshot): string {
+  const release = snapshot.runtime_context_json.release;
+  return typeof release === "object" && release !== null && "merge_sha" in release
+    ? String((release as { merge_sha?: unknown }).merge_sha ?? "")
+    : "";
+}
+
+function lastErrorForSnapshot(snapshot: IssueSnapshot): string {
+  const value = snapshot.runtime_context_json.last_error;
+  return value === undefined || value === null ? "" : String(value);
+}
+
+function retryCountForSnapshot(snapshot: IssueSnapshot): number {
+  const value = snapshot.runtime_context_json.retry_count;
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function blockedByForSnapshot(snapshot: IssueSnapshot): string {
+  const value = snapshot.runtime_context_json.blocked_by;
+  if (Array.isArray(value)) return value.map(String).join(", ");
+  return value === undefined || value === null ? "" : String(value);
 }
 
 export interface WorkflowGeneralityScan {
