@@ -1,8 +1,8 @@
 {
   "uat_consumer_repos_created": 1,
-  "uat_project_created_or_reused": 0,
-  "uat_project_fields_configured": 0,
-  "uat_project_views_configured": 0,
+  "uat_project_created_or_reused": 1,
+  "uat_project_fields_configured": 35,
+  "uat_project_views_configured": 5,
   "uat_issues_created": 0,
   "uat_dependency_edges_created": 0,
   "uat_dependency_order_violations": 0,
