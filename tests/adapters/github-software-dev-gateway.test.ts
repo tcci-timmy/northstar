@@ -106,6 +106,46 @@ test("software dev gateway classifies merge blocked and permission errors with s
   }
 });
 
+test("software dev gateway classifies generic 405 merge failure as unknown", async () => {
+  const gateway = new GitHubSoftwareDevGateway({
+    repo: "owner/repo",
+    token: "token",
+    fetch: async () => new Response("Method not allowed", { status: 405 }),
+  });
+
+  await assert.rejects(
+    () => gateway.mergePullRequest({ number: 12, commit_title: "merge" }),
+    (error) => {
+      assert.equal((error as { code?: string }).code, "PR_MERGE_UNKNOWN_FAILURE");
+      return true;
+    },
+  );
+});
+
+test("software dev gateway does not classify not-mergeable text on non-405 statuses as readiness", async () => {
+  const cases = [
+    { status: 500, code: "PR_MERGE_UNKNOWN_FAILURE" },
+    { status: 403, code: "PR_MERGE_PERMISSION_DENIED" },
+    { status: 409, code: "PR_MERGE_CONFLICT" },
+  ];
+
+  for (const mergeCase of cases) {
+    const gateway = new GitHubSoftwareDevGateway({
+      repo: "owner/repo",
+      token: "token",
+      fetch: async () => new Response("Pull Request is not mergeable", { status: mergeCase.status }),
+    });
+
+    await assert.rejects(
+      () => gateway.mergePullRequest({ number: 12, commit_title: "merge" }),
+      (error) => {
+        assert.equal((error as { code?: string }).code, mergeCase.code);
+        return true;
+      },
+    );
+  }
+});
+
 test("github software gateway covers merge false, close, comments, labels, and request errors", async () => {
   const calls: Array<{ path: string; method: string }> = [];
   const gateway = new GitHubSoftwareDevGateway({
