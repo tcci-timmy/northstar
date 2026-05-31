@@ -4,8 +4,9 @@ export const INVALID_WATCH_OPTION_ERROR = "NORTHSTAR_SKILL_INVALID_WATCH_OPTION"
 export const UNKNOWN_INTENT_ERROR = "NORTHSTAR_SKILL_UNKNOWN_INTENT";
 
 const issueIntents = Object.freeze(["intake", "start", "reconcile", "release", "inspect"]);
+const skillIntents = Object.freeze(["setup", "plan issues", "run", "status", "recover"]);
 
-export const supportedOperatorIntents = Object.freeze([...issueIntents, "watch"]);
+export const supportedOperatorIntents = Object.freeze([...skillIntents, ...issueIntents, "watch"]);
 
 const supportedOperatorIntentSet = new Set(supportedOperatorIntents);
 const issueIntentSet = new Set(issueIntents);
@@ -18,7 +19,7 @@ export function commandPlanForIntent(input = {}) {
   }
 
   const configPath = normalizeConfigPath(input.configPath);
-  const argv = ["node", "--run", "northstar", "--", intent, "--config", configPath];
+  const argv = argvForIntent(intent, configPath);
 
   if (issueIntentSet.has(intent)) {
     argv.push("--issue", normalizeIssue(input.issue));
@@ -37,6 +38,30 @@ export function commandPlanForIntent(input = {}) {
   }
 
   return { argv, metadata: { ...operatorCommandMetadata } };
+}
+
+function argvForIntent(intent, configPath) {
+  if (intent === "setup") {
+    return ["node", "--run", "northstar", "--", "doctor", "--config", configPath];
+  }
+
+  if (intent === "plan issues") {
+    return ["node", "--run", "northstar", "--", "plan-issues", "--config", configPath, "--dry-run"];
+  }
+
+  if (intent === "run") {
+    return ["node", "--run", "northstar", "--", "watch", "--config", configPath];
+  }
+
+  if (intent === "status") {
+    return ["node", "--run", "northstar", "--", "inspect", "--config", configPath, "--summary"];
+  }
+
+  if (intent === "recover") {
+    return ["node", "--run", "northstar", "--", "repair-runtime", "--config", configPath];
+  }
+
+  return ["node", "--run", "northstar", "--", intent, "--config", configPath];
 }
 
 function normalizeConfigPath(configPath) {

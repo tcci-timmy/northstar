@@ -29,8 +29,10 @@ Use this skill when the user asks to set up, operate, observe, or recover Norths
 - "Release issue #123."
 - "Plan issues from this spec and implementation plan."
 - "Show Northstar progress."
+- "Show Northstar status."
 - "Recover issue #123."
 - "Recover stuck issues."
+- "Open the Northstar Project viewer."
 - "Sync the Northstar skill globally."
 
 ## Workflows
@@ -40,8 +42,10 @@ Use this skill when the user asks to set up, operate, observe, or recover Norths
 1. Run doctor checks.
 2. Detect git root, GitHub remote, default branch, and existing `.northstar.yaml`.
 3. Render a config draft with `runtime.auto_release: true`, `runtime.host_adapter: codex`, and `github.project.enabled: false`.
-4. Show the draft summary.
-5. Ask before writing `.northstar.yaml`.
+4. Plan labels and Project fields/views.
+5. Show the draft summary, label plan, Project plan, and doctor command argv arrays.
+6. Ask before writing `.northstar.yaml`.
+7. Ask separately before creating or mutating Project fields/views.
 
 ### Operate
 
@@ -53,6 +57,9 @@ Map issue operations to Northstar CLI command plans:
 - `release`
 - `inspect`
 - `watch`
+- `run` maps to `watch`
+- `status` maps to `inspect --summary`
+- `recover` maps to `repair-runtime`
 
 ### Plan Issues
 
@@ -66,5 +73,22 @@ Map issue operations to Northstar CLI command plans:
 
 1. Inspect runtime and GitHub state.
 2. Diagnose stuck state.
-3. Produce a recovery report.
+3. Produce recovery options for stale locks, merge conflicts, failed or quarantined issues, stale branches or PRs, and Project projection failures.
 4. Ask before medium or high-risk actions.
+
+### Status
+
+1. Read runtime status, GitHub issue/PR status, and Project status.
+2. Summarize active issues, quarantined issues, stale locks, ready issues, open PRs, Project mismatches, blocked items, and release evidence.
+3. Keep the report read-only.
+
+### Project Viewer
+
+Project viewer setup uses `Northstar Lifecycle`, `Status`, `PR URL`, `Merge SHA`, `Current Stage`, `Last Error`, `Retry Count`, and `Blocked By`.
+
+Required views:
+
+- `Northstar Board` grouped by `Status`.
+- `Active Runs` filtered to active `Status` values.
+- `Blocked Recovery` filtered to blocked and failed items.
+- `Release Evidence` showing `PR URL` and `Merge SHA`.

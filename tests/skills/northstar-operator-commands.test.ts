@@ -6,8 +6,8 @@ const operatorCommandsModule = "../../skills/northstar/scripts/lib/operator-comm
 test("northstar operator commands advertise the supported operator intents", async () => {
   const { supportedOperatorIntents } = await import(operatorCommandsModule);
 
-  assert.equal(supportedOperatorIntents.length >= 6, true);
-  for (const intent of ["intake", "start", "reconcile", "release", "inspect", "watch"]) {
+  assert.equal(supportedOperatorIntents.length >= 11, true);
+  for (const intent of ["setup", "plan issues", "run", "status", "recover", "intake", "start", "reconcile", "release", "inspect", "watch"]) {
     assert.ok(supportedOperatorIntents.includes(intent), `missing supported intent ${intent}`);
   }
 });
@@ -22,6 +22,36 @@ test("northstar operator commands map issue intents to explicit argv plans", asy
       metadata: { skill_operator_issue_commands_mapped: supportedOperatorIntents.length },
     });
   }
+});
+
+test("northstar operator commands map setup, run, status, and recover intents to exact argv arrays", async () => {
+  const { commandPlanForIntent, supportedOperatorIntents } = await import(operatorCommandsModule);
+  const configPath = "/repo/.northstar.yaml";
+
+  assert.deepEqual(commandPlanForIntent({ intent: "setup", configPath }), {
+    argv: ["node", "--run", "northstar", "--", "doctor", "--config", configPath],
+    metadata: { skill_operator_issue_commands_mapped: supportedOperatorIntents.length },
+  });
+  assert.deepEqual(commandPlanForIntent({ intent: "run", configPath }), {
+    argv: ["node", "--run", "northstar", "--", "watch", "--config", configPath],
+    metadata: { skill_operator_issue_commands_mapped: supportedOperatorIntents.length },
+  });
+  assert.deepEqual(commandPlanForIntent({ intent: "status", configPath }), {
+    argv: ["node", "--run", "northstar", "--", "inspect", "--config", configPath, "--summary"],
+    metadata: { skill_operator_issue_commands_mapped: supportedOperatorIntents.length },
+  });
+  assert.deepEqual(commandPlanForIntent({ intent: "recover", configPath }), {
+    argv: ["node", "--run", "northstar", "--", "repair-runtime", "--config", configPath],
+    metadata: { skill_operator_issue_commands_mapped: supportedOperatorIntents.length },
+  });
+});
+
+test("northstar operator commands map plan issues without shell strings", async () => {
+  const { commandPlanForIntent } = await import(operatorCommandsModule);
+  const plan = commandPlanForIntent({ intent: "plan issues", configPath: "/repo/.northstar.yaml" });
+
+  assert.deepEqual(plan.argv, ["node", "--run", "northstar", "--", "plan-issues", "--config", "/repo/.northstar.yaml", "--dry-run"]);
+  assert.ok(plan.argv.every((part) => !part.includes(" ")), "argv parts must not be shell command strings");
 });
 
 test("northstar operator commands support watch options without issue selectors", async () => {

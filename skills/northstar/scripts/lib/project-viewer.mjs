@@ -5,50 +5,33 @@ export const northstarProjectFields = [
     options: ["ready", "running", "verifying", "verified", "release_pending", "completed", "failed", "quarantined"],
   },
   {
-    name: "Northstar Stage",
+    name: "Status",
     type: "single_select",
-    options: ["intake", "implementation", "verification", "release", "recovery"],
+    options: ["Todo", "In Progress", "In Review", "Ready to Release", "Releasing", "Done", "Failed", "Blocked"],
   },
   {
-    name: "Northstar Role",
-    type: "single_select",
-    options: ["issue_worker", "pr_verifier", "release_worker"],
-  },
-  {
-    name: "Northstar Host",
-    type: "single_select",
-    options: ["codex", "opencode"],
-  },
-  {
-    name: "Northstar PR",
+    name: "PR URL",
     type: "text",
   },
   {
-    name: "Northstar Branch",
+    name: "Merge SHA",
     type: "text",
   },
   {
-    name: "Northstar Dependency",
-    type: "single_select",
-    options: ["unblocked", "blocked", "cycle", "missing", "completed"],
+    name: "Current Stage",
+    type: "text",
   },
   {
-    name: "Northstar Attention",
-    type: "single_select",
-    options: ["none", "needs_operator", "retrying", "failed", "quarantined"],
+    name: "Last Error",
+    type: "text",
   },
   {
-    name: "Northstar Last Update",
-    type: "date",
-  },
-  {
-    name: "Northstar Retry Count",
+    name: "Retry Count",
     type: "number",
   },
   {
-    name: "Northstar Auto Release",
-    type: "single_select",
-    options: ["enabled", "disabled", "issue_override"],
+    name: "Blocked By",
+    type: "text",
   },
 ];
 
@@ -56,33 +39,27 @@ export const northstarProjectViews = [
   {
     name: "Northstar Board",
     layout: "board",
-    groupBy: "Northstar Lifecycle",
+    groupBy: "Status",
   },
   {
     name: "Active Runs",
     layout: "table",
-    filter: "Northstar Lifecycle:ready,running,verifying,verified,release_pending",
+    filter: "Status:In Progress,In Review,Ready to Release,Releasing",
   },
   {
-    name: "Needs Attention",
+    name: "Blocked Recovery",
     layout: "table",
-    filter: "Northstar Attention:needs_operator,retrying,failed,quarantined",
+    filter: "Status:Blocked,Failed",
   },
   {
-    name: "Release Queue",
+    name: "Release Evidence",
     layout: "table",
-    filter: "Northstar Lifecycle:verified,release_pending",
+    fields: ["PR URL", "Merge SHA"],
   },
   {
     name: "Completed",
     layout: "table",
-    filter: "Northstar Lifecycle:completed",
-    sortBy: "Northstar Last Update desc",
-  },
-  {
-    name: "Dependencies",
-    layout: "table",
-    groupBy: "Northstar Dependency",
+    filter: "Status:Done",
   },
 ];
 
