@@ -59,6 +59,8 @@ const NUMBER_CONFIG_FIELDS = Object.freeze([
   "runtime.heartbeat_interval_seconds",
   "runtime.lease_timeout_seconds",
   "runtime.child_timeout_seconds",
+]);
+const NON_NEGATIVE_INTEGER_CONFIG_FIELDS = Object.freeze([
   "runtime.watch_lock_stale_seconds",
   "runtime.max_recovery_attempts",
   "cleanup.keep_last",
@@ -470,9 +472,11 @@ function validateNorthstarConfig(content) {
     }
   }
 
-  const keepLast = configValue(parsed, "cleanup.keep_last");
-  if (!Number.isInteger(keepLast) || keepLast < 0) {
-    throw new Error("cleanup.keep_last must be a non-negative integer");
+  for (const field of NON_NEGATIVE_INTEGER_CONFIG_FIELDS) {
+    const value = configValue(parsed, field);
+    if (!Number.isInteger(value) || value < 0) {
+      throw new Error(`${field} must be a non-negative integer`);
+    }
   }
 
   for (const field of BOOLEAN_CONFIG_FIELDS) {

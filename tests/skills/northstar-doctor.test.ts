@@ -295,6 +295,34 @@ test("northstar skill doctor rejects invalid cleanup policy values", async () =>
   }
 });
 
+test("northstar skill doctor rejects invalid runtime hardening values", async () => {
+  const { runDoctor } = await import(doctorLib);
+
+  for (const [config, message] of [
+    [
+      validConsumerConfig.replace("  watch_lock_stale_seconds: 120", "  watch_lock_stale_seconds: -1"),
+      /runtime.watch_lock_stale_seconds must be a non-negative integer/,
+    ],
+    [
+      validConsumerConfig.replace("  max_recovery_attempts: 2", "  max_recovery_attempts: 1.5"),
+      /runtime.max_recovery_attempts must be a non-negative integer/,
+    ],
+  ] as const) {
+    const result = await runDoctor({
+      cwd: "/consumer",
+      env: { GITHUB_TOKEN: "ghp_secret-token", NORTHSTAR_ROOT: "/northstar" },
+      importModule: async () => ({}),
+      fileExists: async (path: string) => path === "/northstar/package.json" || path === "/consumer/.northstar.yaml",
+      readFile: async () => config,
+      runCommand: async () => ({ exitCode: 0, stdout: "ok", stderr: "" }),
+    });
+
+    assert.equal(byId(result, "config").status, "invalid");
+    assert.match(byId(result, "config").message, message);
+    assert.equal(result.ready, false);
+  }
+});
+
 test("northstar skill doctor verifies configured GitHub Project access", async () => {
   const { runDoctor } = await import(doctorLib);
   const commands: Array<CommandSpec> = [];
