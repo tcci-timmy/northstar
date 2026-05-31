@@ -24,6 +24,8 @@ const validConsumerConfig = [
   "  heartbeat_interval_seconds: 30",
   "  lease_timeout_seconds: 600",
   "  child_timeout_seconds: 7200",
+  "  watch_lock_stale_seconds: 120",
+  "  max_recovery_attempts: 2",
   "  auto_release: true",
   "  session_scope: stage_root",
   "workflow:",
@@ -45,6 +47,10 @@ const validConsumerConfig = [
   "  base_branch: main",
   "  worktrees_dir: .northstar/runtime/worktrees",
   "  sync_worktree_dir: .northstar/runtime/sync-worktrees/main",
+  "cleanup:",
+  "  completed_worktrees: archive",
+  "  keep_last: 5",
+  "  failed_or_quarantined: keep",
   "policy:",
   "  github_sync_blocks_lifecycle: false",
   "  quarantine_requires_operator: true",
@@ -54,6 +60,43 @@ const projectConsumerConfig = validConsumerConfig.replace(
   "  project:\n    enabled: false",
   "  project:\n    enabled: true\n    project_id: PROJECT_NODE_ID",
 );
+
+const consumerConfigMissingHardeningFields = [
+  'schema_version: "1.1"',
+  "project:",
+  "  name: consumer",
+  "  root: /consumer",
+  "runtime:",
+  "  db_path: .northstar/runtime/control-plane.sqlite3",
+  "  host_adapter: codex",
+  "  development_capacity: 1",
+  "  release_capacity: 1",
+  "  heartbeat_interval_seconds: 30",
+  "  lease_timeout_seconds: 600",
+  "  child_timeout_seconds: 7200",
+  "  auto_release: true",
+  "  session_scope: stage_root",
+  "workflow:",
+  "  package: builtin",
+  "  id: issue_to_pr_release",
+  '  version: "1.0"',
+  "github:",
+  "  repo: owner/repo",
+  "  intake:",
+  "    enabled: true",
+  "    label: northstar:ready",
+  "  sync:",
+  "    enabled: true",
+  "    retry_backoff_seconds:",
+  "      - 30",
+  "git:",
+  "  base_branch: main",
+  "  worktrees_dir: .northstar/runtime/worktrees",
+  "  sync_worktree_dir: .northstar/runtime/sync-worktrees/main",
+  "policy:",
+  "  github_sync_blocks_lifecycle: false",
+  "  quarantine_requires_operator: true",
+].join("\n");
 
 function byId(result: { checks: Array<{ id: string }> }, id: string) {
   const check = result.checks.find((item) => item.id === id);
@@ -197,6 +240,59 @@ test("northstar skill doctor rejects incomplete consumer config as invalid", asy
   assert.match(byId(result, "config").message, /Missing required config fields/);
   assert.equal(byId(result, "github_repo_access").status, "skipped");
   assert.equal(result.ready, false);
+});
+
+test("northstar skill doctor requires runtime hardening and cleanup policy config", async () => {
+  const { runDoctor } = await import(doctorLib);
+
+  const result = await runDoctor({
+    cwd: "/consumer",
+    env: { GITHUB_TOKEN: "ghp_secret-token", NORTHSTAR_ROOT: "/northstar" },
+    importModule: async () => ({}),
+    fileExists: async (path: string) => path === "/northstar/package.json" || path === "/consumer/.northstar.yaml",
+    readFile: async () => consumerConfigMissingHardeningFields,
+    runCommand: async () => ({ exitCode: 0, stdout: "ok", stderr: "" }),
+  });
+
+  assert.equal(byId(result, "config").status, "invalid");
+  assert.match(byId(result, "config").message, /runtime.watch_lock_stale_seconds/);
+  assert.match(byId(result, "config").message, /runtime.max_recovery_attempts/);
+  assert.match(byId(result, "config").message, /cleanup.completed_worktrees/);
+  assert.match(byId(result, "config").message, /cleanup.keep_last/);
+  assert.match(byId(result, "config").message, /cleanup.failed_or_quarantined/);
+  assert.equal(result.ready, false);
+});
+
+test("northstar skill doctor rejects invalid cleanup policy values", async () => {
+  const { runDoctor } = await import(doctorLib);
+
+  for (const [config, message] of [
+    [
+      validConsumerConfig.replace("  completed_worktrees: archive", "  completed_worktrees: wipe"),
+      /cleanup.completed_worktrees must be archive, delete, or keep/,
+    ],
+    [
+      validConsumerConfig.replace("  keep_last: 5", "  keep_last: 1.5"),
+      /cleanup.keep_last must be a non-negative integer/,
+    ],
+    [
+      validConsumerConfig.replace("  failed_or_quarantined: keep", "  failed_or_quarantined: delete"),
+      /cleanup.failed_or_quarantined must be keep, or archive/,
+    ],
+  ] as const) {
+    const result = await runDoctor({
+      cwd: "/consumer",
+      env: { GITHUB_TOKEN: "ghp_secret-token", NORTHSTAR_ROOT: "/northstar" },
+      importModule: async () => ({}),
+      fileExists: async (path: string) => path === "/northstar/package.json" || path === "/consumer/.northstar.yaml",
+      readFile: async () => config,
+      runCommand: async () => ({ exitCode: 0, stdout: "ok", stderr: "" }),
+    });
+
+    assert.equal(byId(result, "config").status, "invalid");
+    assert.match(byId(result, "config").message, message);
+    assert.equal(result.ready, false);
+  }
 });
 
 test("northstar skill doctor verifies configured GitHub Project access", async () => {

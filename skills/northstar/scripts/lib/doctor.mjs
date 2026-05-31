@@ -16,6 +16,8 @@ const REQUIRED_CONFIG_FIELDS = Object.freeze([
   "runtime.heartbeat_interval_seconds",
   "runtime.lease_timeout_seconds",
   "runtime.child_timeout_seconds",
+  "runtime.watch_lock_stale_seconds",
+  "runtime.max_recovery_attempts",
   "runtime.auto_release",
   "runtime.session_scope",
   "workflow.package",
@@ -29,6 +31,9 @@ const REQUIRED_CONFIG_FIELDS = Object.freeze([
   "git.base_branch",
   "git.worktrees_dir",
   "git.sync_worktree_dir",
+  "cleanup.completed_worktrees",
+  "cleanup.keep_last",
+  "cleanup.failed_or_quarantined",
   "policy.github_sync_blocks_lifecycle",
   "policy.quarantine_requires_operator",
 ]);
@@ -54,6 +59,9 @@ const NUMBER_CONFIG_FIELDS = Object.freeze([
   "runtime.heartbeat_interval_seconds",
   "runtime.lease_timeout_seconds",
   "runtime.child_timeout_seconds",
+  "runtime.watch_lock_stale_seconds",
+  "runtime.max_recovery_attempts",
+  "cleanup.keep_last",
 ]);
 const BOOLEAN_CONFIG_FIELDS = Object.freeze([
   "runtime.auto_release",
@@ -62,6 +70,10 @@ const BOOLEAN_CONFIG_FIELDS = Object.freeze([
   "policy.github_sync_blocks_lifecycle",
   "policy.quarantine_requires_operator",
 ]);
+const ENUM_CONFIG_FIELDS = Object.freeze({
+  "cleanup.completed_worktrees": ["archive", "delete", "keep"],
+  "cleanup.failed_or_quarantined": ["keep", "archive"],
+});
 
 function sensitiveEnvValues(env) {
   return Object.entries(env)
@@ -458,9 +470,21 @@ function validateNorthstarConfig(content) {
     }
   }
 
+  const keepLast = configValue(parsed, "cleanup.keep_last");
+  if (!Number.isInteger(keepLast) || keepLast < 0) {
+    throw new Error("cleanup.keep_last must be a non-negative integer");
+  }
+
   for (const field of BOOLEAN_CONFIG_FIELDS) {
     if (typeof configValue(parsed, field) !== "boolean") {
       throw new Error(`${field} must be a boolean`);
+    }
+  }
+
+  for (const [field, allowed] of Object.entries(ENUM_CONFIG_FIELDS)) {
+    const value = configValue(parsed, field);
+    if (!allowed.includes(value)) {
+      throw new Error(`${field} must be ${allowed.slice(0, -1).join(", ")}, or ${allowed.at(-1)}`);
     }
   }
 
