@@ -31,6 +31,11 @@ test("northstar config renderer creates draft content and does not write by defa
     assert.match(draft.content, /repo: owner\/repo/);
     assert.match(draft.content, /base_branch: trunk/);
     assert.match(draft.content, /auto_release: true/);
+    assert.match(draft.content, /watch_lock_stale_seconds: 120/);
+    assert.match(draft.content, /max_recovery_attempts: 2/);
+    assert.match(draft.content, /completed_worktrees: archive/);
+    assert.match(draft.content, /keep_last: 5/);
+    assert.match(draft.content, /failed_or_quarantined: keep/);
     assert.match(draft.content, /enabled: false/);
     assert.match(draft.content, /token_env: GITHUB_TOKEN/);
     assert.match(draft.content, /allow_gh_token_fallback: true/);

@@ -24,6 +24,8 @@ test("loads and validates .northstar.yaml fixture", () => {
   assert.equal(config.runtime.heartbeatIntervalSeconds, 30);
   assert.equal(config.runtime.leaseTimeoutSeconds, 180);
   assert.equal(config.runtime.childTimeoutSeconds, 7200);
+  assert.equal(config.runtime.watchLockStaleSeconds, 120);
+  assert.equal(config.runtime.maxRecoveryAttempts, 2);
   assert.equal(config.runtime.autoRelease, false);
   assert.equal(config.runtime.sessionScope, "stage_root");
   assert.equal(config.workflow.package, "northstar/workflows/issue-to-pr-release");
@@ -43,6 +45,9 @@ test("loads and validates .northstar.yaml fixture", () => {
   assert.equal(config.git.baseBranch, "main");
   assert.equal(config.git.worktreesDir, ".northstar/runtime/worktrees");
   assert.equal(config.git.syncWorktreeDir, ".northstar/runtime/sync-worktrees/main");
+  assert.equal(config.cleanup.completedWorktrees, "archive");
+  assert.equal(config.cleanup.keepLast, 5);
+  assert.equal(config.cleanup.failedOrQuarantined, "keep");
   assert.equal(config.policy.githubSyncBlocksLifecycle, false);
   assert.equal(config.policy.quarantineRequiresOperator, true);
 });
@@ -60,6 +65,8 @@ test("rejects unknown runtime host adapter", () => {
         heartbeat_interval_seconds: 30,
         lease_timeout_seconds: 180,
         child_timeout_seconds: 7200,
+        watch_lock_stale_seconds: 120,
+        max_recovery_attempts: 2,
         auto_release: false,
         session_scope: "stage_root",
       },
@@ -70,6 +77,7 @@ test("rejects unknown runtime host adapter", () => {
         sync: { enabled: true, retry_backoff_seconds: [30] },
       },
       git: { base_branch: "main", worktrees_dir: ".northstar/runtime/worktrees", sync_worktree_dir: ".northstar/runtime/sync-worktrees/main" },
+      cleanup: { completed_worktrees: "archive", keep_last: 5, failed_or_quarantined: "keep" },
       policy: { github_sync_blocks_lifecycle: false, quarantine_requires_operator: true },
       credentials: {
         github: { token_env: "GITHUB_TOKEN", allow_gh_token_fallback: true },
@@ -78,6 +86,70 @@ test("rejects unknown runtime host adapter", () => {
     }),
     /runtime.host_adapter must be codex or opencode/,
   );
+});
+
+test("runtime config accepts watch lock recovery and cleanup policy", () => {
+  const config = validateRuntimeConfig({
+    schema_version: "1",
+    project: { name: "demo", root: "/tmp/demo" },
+    runtime: {
+      db_path: ".northstar/runtime/northstar.sqlite",
+      host_adapter: "codex",
+      development_capacity: 2,
+      release_capacity: 1,
+      heartbeat_interval_seconds: 30,
+      lease_timeout_seconds: 300,
+      child_timeout_seconds: 900,
+      watch_lock_stale_seconds: 120,
+      max_recovery_attempts: 2,
+      auto_release: true,
+      session_scope: "stage_root",
+    },
+    workflow: { package: "builtin", id: "issue_to_pr_release", version: "1" },
+    github: {
+      repo: "owner/repo",
+      intake: { enabled: true, label: "northstar:ready" },
+      sync: { enabled: true, retry_backoff_seconds: [60, 300] },
+    },
+    git: {
+      base_branch: "main",
+      worktrees_dir: ".northstar/runtime/worktrees",
+      sync_worktree_dir: ".northstar/runtime/sync-worktrees/main",
+    },
+    cleanup: {
+      completed_worktrees: "archive",
+      keep_last: 5,
+      failed_or_quarantined: "keep",
+    },
+    policy: {
+      github_sync_blocks_lifecycle: false,
+      quarantine_requires_operator: true,
+    },
+  });
+
+  assert.equal(config.runtime.watchLockStaleSeconds, 120);
+  assert.equal(config.runtime.maxRecoveryAttempts, 2);
+  assert.equal(config.cleanup.completedWorktrees, "archive");
+  assert.equal(config.cleanup.keepLast, 5);
+  assert.equal(config.cleanup.failedOrQuarantined, "keep");
+});
+
+test("cleanup policy rejects unsafe values", () => {
+  assert.throws(() => validateRuntimeConfig(baseConfig({
+    cleanup: { completed_worktrees: "wipe", keep_last: 5, failed_or_quarantined: "keep" },
+  })), /cleanup.completed_worktrees must be archive, delete, or keep/);
+
+  assert.throws(() => validateRuntimeConfig(baseConfig({
+    cleanup: { completed_worktrees: "archive", keep_last: -1, failed_or_quarantined: "keep" },
+  })), /cleanup.keep_last must be a non-negative integer/);
+
+  assert.throws(() => validateRuntimeConfig(baseConfig({
+    cleanup: { completed_worktrees: "archive", keep_last: 1.5, failed_or_quarantined: "keep" },
+  })), /cleanup.keep_last must be a non-negative integer/);
+
+  assert.throws(() => validateRuntimeConfig(baseConfig({
+    cleanup: { completed_worktrees: "archive", keep_last: 5, failed_or_quarantined: "delete" },
+  })), /cleanup.failed_or_quarantined must be keep, or archive/);
 });
 
 test("rejects missing required config fields with field names", () => {
@@ -100,6 +172,8 @@ test("rejects unsupported runtime session scope", () => {
         heartbeat_interval_seconds: 30,
         lease_timeout_seconds: 180,
         child_timeout_seconds: 7200,
+        watch_lock_stale_seconds: 120,
+        max_recovery_attempts: 2,
         auto_release: false,
         session_scope: "workflow_root",
       },
@@ -110,6 +184,7 @@ test("rejects unsupported runtime session scope", () => {
         sync: { enabled: true, retry_backoff_seconds: [30] },
       },
       git: { base_branch: "main", worktrees_dir: ".northstar/runtime/worktrees", sync_worktree_dir: ".northstar/runtime/sync-worktrees/main" },
+      cleanup: { completed_worktrees: "archive", keep_last: 5, failed_or_quarantined: "keep" },
       policy: { github_sync_blocks_lifecycle: false, quarantine_requires_operator: true },
     }),
     /runtime.session_scope must be stage_root/,
@@ -245,6 +320,8 @@ function baseConfig(overrides: Record<string, unknown> = {}): Record<string, unk
       heartbeat_interval_seconds: 30,
       lease_timeout_seconds: 180,
       child_timeout_seconds: 7200,
+      watch_lock_stale_seconds: 120,
+      max_recovery_attempts: 2,
       auto_release: false,
       session_scope: "stage_root",
     },
@@ -255,6 +332,7 @@ function baseConfig(overrides: Record<string, unknown> = {}): Record<string, unk
       sync: { enabled: true, retry_backoff_seconds: [30] },
     },
     git: { base_branch: "main", worktrees_dir: ".northstar/runtime/worktrees", sync_worktree_dir: ".northstar/runtime/sync-worktrees/main" },
+    cleanup: { completed_worktrees: "archive", keep_last: 5, failed_or_quarantined: "keep" },
     policy: { github_sync_blocks_lifecycle: false, quarantine_requires_operator: true },
   }, overrides);
 }
