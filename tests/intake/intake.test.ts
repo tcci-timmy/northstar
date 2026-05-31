@@ -65,6 +65,61 @@ test("github intake normalizes issues from configured repo", async () => {
   });
 });
 
+test("github intake merges marker and native tasklist dependencies", async () => {
+  const adapter = new GitHubIssueIntakeAdapter({
+    repo: "owner/repo",
+    token: "token",
+    fetch: async () => new Response(JSON.stringify([
+      {
+        number: 35,
+        title: "Implement feature",
+        html_url: "https://github.com/owner/repo/issues/35",
+        body: [
+          "Depends-On: #12",
+          "- [ ] #12",
+          "- [x] owner/repo#42",
+        ].join("\n"),
+        labels: [{ name: "ready" }],
+      },
+    ]), { status: 200 }),
+  });
+
+  const packets = await adapter.listIssuePackets();
+  assert.deepEqual(packets[0].dependencies, ["12", "42"]);
+  assert.deepEqual((packets[0] as unknown as {
+    dependency_discovery: { dependencies: Array<{ issue: number; sources: string[] }> };
+  }).dependency_discovery.dependencies.find((item) => item.issue === 12)?.sources.sort(), ["tasklist", "text"]);
+});
+
+test("github intake emits retryable native dependency warnings without failing issue intake", async () => {
+  const adapter = new GitHubIssueIntakeAdapter({
+    repo: "owner/repo",
+    token: "token",
+    fetch: async () => new Response(JSON.stringify([
+      {
+        number: 35,
+        title: "Implement feature",
+        html_url: "https://github.com/owner/repo/issues/35",
+        body: "Issue body",
+        labels: [],
+      },
+    ]), { status: 200 }),
+    discoverNativeDependencies: async () => {
+      throw new Error("GraphQL permission denied");
+    },
+  });
+
+  const packets = await adapter.listIssuePackets();
+  const warnings = (packets[0] as unknown as {
+    intake_warnings: Array<{ event_type: string; payload: Record<string, unknown> }>;
+  }).intake_warnings;
+
+  assert.equal(packets.length, 1);
+  assert.equal(warnings[0].event_type, "intake_warning_retryable");
+  assert.equal(warnings[0].payload.native_dependency_api_failure_retryable, 1);
+  assert.equal(warnings[0].payload.native_dependency_api_failure_lifecycle_failures, 0);
+});
+
 test("intake upsert is idempotent and appends auditable history facts", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-store-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite3"));

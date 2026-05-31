@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseIssueDependencyMetadata } from "../../src/orchestrator/dependencies.ts";
+import {
+  mergeDependencySources,
+  nativeDependencyFailureWarning,
+  parseIssueDependencyMetadata,
+} from "../../src/orchestrator/dependencies.ts";
 
 test("parses YAML frontmatter dependencies and priority", () => {
   const parsed = parseIssueDependencyMetadata([
@@ -45,4 +49,29 @@ test("returns empty dependency metadata when body has no dependency syntax", () 
     priority: 0,
     source: "none",
   });
+});
+
+test("dependency discovery merges marker and native dependencies with source evidence", () => {
+  const result = mergeDependencySources({
+    markers: [{ issue: 2, source: "Depends-On" }, { issue: 3, source: "Blocked-By" }],
+    native: [{ issue: 2, source: "tasklist" }, { issue: 4, source: "linked_issue" }],
+  });
+
+  assert.deepEqual(result.dependencies.map((item) => item.issue).sort(), [2, 3, 4]);
+  assert.equal(result.metrics.native_dependencies_discovered, 2);
+  assert.equal(result.metrics.marker_dependencies_merged, 2);
+  assert.equal(result.metrics.dependency_duplicates_removed, 1);
+  assert.equal(result.dependencies.find((item) => item.issue === 2)?.sources.length, 2);
+});
+
+test("native dependency API failure records retryable warning without lifecycle failure", () => {
+  const warning = nativeDependencyFailureWarning({
+    issueNumber: 10,
+    message: "GraphQL permission denied",
+    nextRetryAt: "2026-05-31T02:00:00.000Z",
+  });
+
+  assert.equal(warning.event_type, "intake_warning_retryable");
+  assert.equal(warning.payload.native_dependency_api_failure_retryable, 1);
+  assert.equal(warning.payload.native_dependency_api_failure_lifecycle_failures, 0);
 });

@@ -4,6 +4,33 @@ export interface IssueDependencyMetadata {
   source: "frontmatter" | "text" | "none";
 }
 
+export interface DependencySource {
+  issue: number;
+  source: string;
+}
+
+export interface MergedDependency {
+  issue: number;
+  sources: string[];
+}
+
+export interface DependencyMergeMetrics {
+  native_dependencies_discovered: number;
+  marker_dependencies_merged: number;
+  dependency_duplicates_removed: number;
+}
+
+export interface RetryableIntakeWarning {
+  event_type: "intake_warning_retryable";
+  payload: {
+    issue_number: number;
+    message: string;
+    next_retry_at?: string;
+    native_dependency_api_failure_retryable: 1;
+    native_dependency_api_failure_lifecycle_failures: 0;
+  };
+}
+
 export function parseIssueDependencyMetadata(body: string): IssueDependencyMetadata {
   const frontmatter = parseFrontmatter(body);
   if (frontmatter) {
@@ -24,6 +51,44 @@ export function parseIssueDependencyMetadata(body: string): IssueDependencyMetad
   }
 
   return { dependsOn: [], priority: 0, source: "none" };
+}
+
+export function mergeDependencySources(input: {
+  markers: DependencySource[];
+  native: DependencySource[];
+}): { dependencies: MergedDependency[]; metrics: DependencyMergeMetrics } {
+  const byIssue = new Map<number, MergedDependency>();
+  for (const dependency of [...input.markers, ...input.native]) {
+    const current = byIssue.get(dependency.issue) ?? { issue: dependency.issue, sources: [] };
+    if (!current.sources.includes(dependency.source)) current.sources.push(dependency.source);
+    byIssue.set(dependency.issue, current);
+  }
+
+  return {
+    dependencies: [...byIssue.values()],
+    metrics: {
+      native_dependencies_discovered: input.native.length,
+      marker_dependencies_merged: input.markers.length,
+      dependency_duplicates_removed: input.markers.length + input.native.length - byIssue.size,
+    },
+  };
+}
+
+export function nativeDependencyFailureWarning(input: {
+  issueNumber: number;
+  message: string;
+  nextRetryAt?: string;
+}): RetryableIntakeWarning {
+  return {
+    event_type: "intake_warning_retryable",
+    payload: {
+      issue_number: input.issueNumber,
+      message: input.message,
+      next_retry_at: input.nextRetryAt,
+      native_dependency_api_failure_retryable: 1,
+      native_dependency_api_failure_lifecycle_failures: 0,
+    },
+  };
 }
 
 function parseFrontmatter(body: string): { dependsOn: number[]; priority: number } | undefined {
