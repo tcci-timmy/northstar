@@ -52,6 +52,7 @@ export function createProductionOrchestratorFromFactory(input: {
       leaseTimeoutSeconds: input.config.runtime.leaseTimeoutSeconds,
       roleOverrides: input.config.workflowOverrides?.roles ?? {},
       observability: input.observability,
+      projectId: input.config.github.project?.projectId,
     }),
     metrics,
     registry: input.registry,

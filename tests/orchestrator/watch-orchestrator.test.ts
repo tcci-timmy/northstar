@@ -7,6 +7,7 @@ import { createWatchOrchestratorRunner, runWatchCycleWithProductionIntake } from
 import { createProductionOrchestrator, type ProductionObservability } from "../../src/orchestrator/cycle.ts";
 import { FakeDomainDriver } from "../../src/orchestrator/domain-driver.ts";
 import { SqliteControlPlaneStore } from "../../src/runtime/store.ts";
+import { newIssueSnapshot } from "../../src/runtime/state-machine.ts";
 import type { HostAdapter, StartBackgroundChildRequest, StartRootSessionRequest } from "../../src/types/host.ts";
 
 test("watch delegates business flow to orchestrator runner", async () => {
@@ -140,6 +141,153 @@ test("production orchestrator syncs Project fields at each lifecycle transition"
     assert.equal(orchestrator.metrics().manual.github_project_status_mismatches, 0);
     assert.equal(orchestrator.metrics().manual.github_projection_failures_retryable, 0);
     assert.equal(orchestrator.metrics().manual.github_projection_failures_do_not_mutate_lifecycle, 0);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("production orchestrator passes configured Project id and does not count skipped syncs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-project-id-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectIds: unknown[] = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectIds.push((input as { projectId?: unknown }).projectId);
+      return { type: "projection_skipped", status: "skipped", projection_target: "github_project", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 43,
+      title: "Project id",
+      body: "Project id must flow to adapter",
+      sourceUrl: "https://github.test/owner/repo/issues/43",
+      labels: ["northstar:ready"],
+    });
+
+    assert.deepEqual(projectIds, ["PVT_project_1"]);
+    assert.equal(orchestrator.metrics().manual.github_project_items_synced, 0);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("production orchestrator persists retryable Project projection failures without mutating lifecycle", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-project-failure-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields() {
+      return {
+        type: "projection_result",
+        projection_target: "github_project",
+        status: "failed",
+        last_error: "project temporarily unavailable",
+        next_retry_at: "2026-05-31T00:01:00.000Z",
+        mutates_lifecycle: false,
+      };
+    },
+  };
+
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 44,
+      title: "Project failure",
+      body: "Project failure must be persisted",
+      sourceUrl: "https://github.test/owner/repo/issues/44",
+      labels: ["northstar:ready"],
+    });
+
+    const snapshot = store.getIssue("github:44");
+    const projectionFailures = store.listHistory("github:44").filter((entry) => entry.event_type === "projection_failed");
+    assert.equal(snapshot.lifecycle_state, "ready");
+    assert.equal(projectionFailures.length, 1);
+    assert.equal(projectionFailures[0]?.payload.projection_target, "github_project");
+    assert.equal(orchestrator.metrics().manual.github_projection_failures_retryable, 1);
+    assert.equal(orchestrator.metrics().manual.github_projection_failures_do_not_mutate_lifecycle, 1);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("production orchestrator can sync failed and quarantined Project lifecycle projections", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-terminal-project-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:45", {
+      lifecycle_state: "failed",
+      runtime_context_json: { issue_packet: { issue_number: "45" }, stage_cursor: "implementation", last_error: "terminal failure" },
+    }));
+    store.createIssue(newIssueSnapshot("github:46", {
+      lifecycle_state: "quarantined",
+      runtime_context_json: { issue_packet: { issue_number: "46" }, stage_cursor: "implementation", blocked_by: ["operator"] },
+    }));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    }) as ReturnType<typeof createProductionOrchestrator> & {
+      syncProjectIssue(input: { issueId: string }): Promise<void>;
+    };
+
+    await orchestrator.syncProjectIssue({ issueId: "github:45" });
+    await orchestrator.syncProjectIssue({ issueId: "github:46" });
+
+    assert.deepEqual(projectSyncs.map((sync) => sync.lifecycleState), ["failed", "quarantined"]);
+    assert.equal(projectSyncs[0]?.fields?.Status, "Failed");
+    assert.equal(projectSyncs[0]?.fields?.["Last Error"], "terminal failure");
+    assert.equal(projectSyncs[1]?.fields?.Status, "Blocked");
+    assert.equal(projectSyncs[1]?.fields?.["Blocked By"], "operator");
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
