@@ -1,6 +1,7 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { constants } from "node:fs";
-import { access, chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -45,6 +46,23 @@ interface WorkerWindow {
   issueNumber: number;
   startedAt: string;
   completedAt: string;
+}
+
+export interface BrowserEvidenceMetadata {
+  source: "cdp";
+  browser_name: string;
+  browser_version: string;
+  dom_assertion: {
+    selector: string;
+    expected_text: string;
+    actual_text: string;
+    passed: true;
+  };
+  screenshot: {
+    path: string;
+    width: number;
+    height: number;
+  };
 }
 
 export const productHardeningProjectReadBackFields = [
@@ -223,7 +241,7 @@ export async function writeBrowserEvidence(input: {
   const evidenceJsonPath = join(evidenceRoot, "browser-evidence.json");
   const evidenceHtmlPath = join(evidenceRoot, "browser-evidence.html");
   const screenshotPath = join(evidenceRoot, "browser-evidence.png");
-  const redacted = redactSecrets({
+  const baseEvidence = redactSecrets({
     kind: "northstar-product-hardening-live-browser-evidence",
     captured_at: new Date().toISOString(),
     issue_urls: input.issueUrls,
@@ -231,13 +249,18 @@ export async function writeBrowserEvidence(input: {
     metrics: input.metrics,
   });
 
-  await writeFile(evidenceJsonPath, JSON.stringify(redacted, null, 2));
-  await writeFile(evidenceHtmlPath, renderEvidenceHtml(redacted));
-  await runHeadlessBrowserEvidence({
+  await writeFile(evidenceHtmlPath, renderEvidenceHtml(baseEvidence));
+  const browserEvidence = await runHeadlessBrowserEvidence({
     htmlPath: evidenceHtmlPath,
     screenshotPath,
     browserBin: input.browserBin,
   });
+  assertBrowserEvidenceMetadata(browserEvidence);
+  const redacted = redactSecrets({
+    ...baseEvidence,
+    browser_evidence: browserEvidence,
+  });
+  await writeFile(evidenceJsonPath, JSON.stringify(redacted, null, 2));
   return evidenceJsonPath;
 }
 
@@ -716,92 +739,407 @@ async function runHeadlessBrowserEvidence(input: {
   htmlPath: string;
   screenshotPath: string;
   browserBin?: string;
-}): Promise<void> {
-  const browser = await resolveBrowserBinary(input.browserBin);
+}): Promise<BrowserEvidenceMetadata> {
+  const browser = await runBrowserAutomationEvidence(input);
+  assertBrowserEvidenceMetadata(browser);
+  return browser;
+}
+
+async function runBrowserAutomationEvidence(input: {
+  htmlPath: string;
+  screenshotPath: string;
+  browserBin?: string;
+}): Promise<BrowserEvidenceMetadata> {
+  const candidates = await browserAutomationCandidates(input.browserBin);
+  const errors: string[] = [];
+
+  for (const candidate of candidates) {
+    try {
+      return await runChromiumCdpEvidence({
+        ...input,
+        browserBin: candidate,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (input.browserBin) {
+        throw new Error(`Headless browser evidence requires browser automation evidence; ${candidate} ${message}`);
+      }
+      errors.push(`${candidate}: ${message}`);
+    }
+  }
+
+  throw new Error([
+    "Headless browser evidence requires browser automation evidence from Chrome, Chromium, Google Chrome, or Microsoft Edge.",
+    "Set NORTHSTAR_BROWSER_BIN to a supported browser executable.",
+    errors.length > 0 ? `Attempts: ${redactSecrets(errors.join(" | "))}` : "",
+  ].filter(Boolean).join(" "));
+}
+
+async function runChromiumCdpEvidence(input: {
+  htmlPath: string;
+  screenshotPath: string;
+  browserBin: string;
+}): Promise<BrowserEvidenceMetadata> {
+  await assertExecutablePathIfExplicit(input.browserBin);
   const url = pathToFileURL(input.htmlPath).href;
-  const result = await runCommand(browser, [
+  const port = await reserveTcpPort();
+  const userDataDir = await mkdtemp(join(tmpdir(), "northstar-product-hardening-browser-profile-"));
+  const child = spawn(input.browserBin, [
     "--headless=new",
     "--disable-gpu",
     "--no-sandbox",
-    "--dump-dom",
-    `--screenshot=${input.screenshotPath}`,
+    "--disable-dev-shm-usage",
+    "--remote-debugging-address=127.0.0.1",
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${userDataDir}`,
     "--window-size=1280,800",
-    url,
+    "about:blank",
   ], {
     cwd: dirname(input.htmlPath),
     env: process.env,
-    commandLog: [],
-    timeoutMs: 120_000,
+    stdio: ["ignore", "pipe", "pipe"],
   });
-  if (!result.stdout.includes("product-hardening-live-browser-pass")) {
-    throw new Error("Headless browser evidence DOM did not include the pass marker");
-  }
-  const screenshot = await readFile(input.screenshotPath);
-  if (!isPngSignature(screenshot)) {
-    throw new Error("Headless browser evidence screenshot was not a valid PNG");
+  const output = collectChildOutput(child);
+
+  try {
+    const version = await waitForDevToolsVersion(port, child, output);
+    const target = await ensureCdpPageTarget(port);
+    const cdp = await connectCdp(target.webSocketDebuggerUrl);
+    try {
+      await cdp.send("Page.enable");
+      await cdp.send("Runtime.enable");
+      await cdp.send("Emulation.setDeviceMetricsOverride", {
+        width: 1280,
+        height: 800,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await cdp.send("Page.navigate", { url });
+      await waitForBrowserReady(cdp, url);
+
+      const selector = "[data-testid='product-hardening-live-browser-pass']";
+      const expectedText = "product-hardening-live-browser-pass";
+      const actualText = await evaluateString(cdp, [
+        "(() => {",
+        `  const element = document.querySelector(${JSON.stringify(selector)});`,
+        "  return element?.textContent?.trim() ?? '';",
+        "})()",
+      ].join("\n"));
+      if (!actualText.includes(expectedText)) {
+        throw new Error("CDP browser evidence DOM assertion did not include the pass marker");
+      }
+
+      const screenshotResult = await cdp.send("Page.captureScreenshot", {
+        format: "png",
+        captureBeyondViewport: false,
+      }) as { data?: string };
+      if (!screenshotResult.data) {
+        throw new Error("CDP browser evidence did not return screenshot data");
+      }
+      const screenshot = Buffer.from(screenshotResult.data, "base64");
+      await writeFile(input.screenshotPath, screenshot);
+      const dimensions = parsePngDimensions(screenshot);
+      if (!dimensions) {
+        throw new Error("CDP browser evidence screenshot was not a valid PNG with IHDR dimensions");
+      }
+
+      return {
+        source: "cdp",
+        ...parseAutomationBrowserVersion(version.Browser),
+        dom_assertion: {
+          selector,
+          expected_text: expectedText,
+          actual_text: actualText,
+          passed: true,
+        },
+        screenshot: {
+          path: input.screenshotPath,
+          width: dimensions.width,
+          height: dimensions.height,
+        },
+      };
+    } finally {
+      cdp.close();
+    }
+  } finally {
+    await stopBrowserProcess(child);
+    await rm(userDataDir, { recursive: true, force: true });
   }
 }
 
-async function resolveBrowserBinary(preferred?: string): Promise<string> {
+async function browserAutomationCandidates(preferred?: string): Promise<string[]> {
   const configured = preferred ?? process.env.NORTHSTAR_BROWSER_BIN;
   if (configured) {
-    return await validateBrowserBinary(configured);
+    await assertExecutablePathIfExplicit(configured);
+    return [configured];
   }
 
-  const candidates = [
+  return [
     "google-chrome",
     "google-chrome-stable",
     "chromium",
     "chromium-browser",
     "chrome",
     "microsoft-edge",
-  ].filter((value): value is string => Boolean(value));
+  ];
+}
 
-  for (const candidate of candidates) {
+async function assertExecutablePathIfExplicit(candidate: string): Promise<void> {
+  if (!candidate.includes("/")) return;
+  await access(candidate, constants.X_OK);
+}
+
+async function reserveTcpPort(): Promise<number> {
+  return await new Promise((resolvePort, reject) => {
+    const server = createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        server.close();
+        reject(new Error("Could not reserve a local DevTools port"));
+        return;
+      }
+      const port = address.port;
+      server.close((error) => {
+        if (error) reject(error);
+        else resolvePort(port);
+      });
+    });
+  });
+}
+
+function collectChildOutput(child: ChildProcessWithoutNullStreams): {
+  stdout: string;
+  stderr: string;
+  error?: Error;
+  exit?: { code: number | null; signal: NodeJS.Signals | null };
+} {
+  const output: {
+    stdout: string;
+    stderr: string;
+    error?: Error;
+    exit?: { code: number | null; signal: NodeJS.Signals | null };
+  } = { stdout: "", stderr: "" };
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    output.stdout += chunk;
+  });
+  child.stderr.on("data", (chunk: string) => {
+    output.stderr += chunk;
+  });
+  child.once("error", (error) => {
+    output.error = error;
+  });
+  child.once("exit", (code, signal) => {
+    output.exit = { code, signal };
+  });
+  return output;
+}
+
+async function waitForDevToolsVersion(
+  port: number,
+  child: ChildProcessWithoutNullStreams,
+  output: ReturnType<typeof collectChildOutput>,
+): Promise<CdpVersionResponse> {
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    if (output.error) throw output.error;
+    if (output.exit) {
+      throw new Error(`exited before automation could connect: ${formatBrowserOutput(output)}`);
+    }
     try {
-      return await validateBrowserBinary(candidate);
+      return await fetchJson<CdpVersionResponse>(`http://127.0.0.1:${port}/json/version`);
     } catch {
-      // Try the next known browser binary name.
+      await delay(100);
     }
   }
 
-  throw new Error("Headless browser evidence requires Chrome, Chromium, Google Chrome, or Microsoft Edge. Set NORTHSTAR_BROWSER_BIN to a supported browser executable.");
-}
-
-async function validateBrowserBinary(candidate: string): Promise<string> {
-  await access(candidate, constants.X_OK).catch((error: unknown) => {
-    if (!candidate.includes("/")) return;
-    throw error;
-  });
-  const result = await runCommand(candidate, ["--version"], {
-    cwd: repoRoot,
-    env: process.env,
-    commandLog: [],
-    timeoutMs: 15_000,
-  });
-  const versionOutput = [result.stdout, result.stderr].join("\n");
-  if (!isSupportedBrowserVersionOutput(versionOutput)) {
-    throw new Error([
-      `Headless browser evidence requires Chrome, Chromium, Google Chrome, or Microsoft Edge; ${candidate} reported unsupported version output.`,
-      "Set NORTHSTAR_BROWSER_BIN to a supported browser executable.",
-    ].join(" "));
+  if (child.exitCode !== null) {
+    throw new Error(`exited before automation could connect: ${formatBrowserOutput(output)}`);
   }
-  return candidate;
+  throw new Error(`did not expose a DevTools endpoint on 127.0.0.1:${port}: ${formatBrowserOutput(output)}`);
 }
 
-export function isSupportedBrowserVersionOutput(output: string): boolean {
-  const normalized = output.trim();
-  return [
-    /^Chromium \d+(?:\.\d+){0,3}(?:\s|$)/,
-    /^Google Chrome(?: for Testing)? \d+(?:\.\d+){0,3}(?:\s|$)/,
-    /^Chrome \d+(?:\.\d+){0,3}(?:\s|$)/,
-    /^Microsoft Edge \d+(?:\.\d+){0,3}(?:\s|$)/,
-  ].some((pattern) => pattern.test(normalized));
+async function ensureCdpPageTarget(port: number): Promise<CdpTarget> {
+  const existing = await listCdpTargets(port);
+  const page = existing.find((target) => target.type === "page" && target.webSocketDebuggerUrl);
+  if (page) return page;
+
+  const created = await fetchJson<CdpTarget>(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" });
+  if (!created.webSocketDebuggerUrl) {
+    throw new Error("DevTools page target did not include a websocket debugger URL");
+  }
+  return created;
 }
 
-export function isPngSignature(content: Uint8Array): boolean {
+async function listCdpTargets(port: number): Promise<CdpTarget[]> {
+  return await fetchJson<CdpTarget[]>(`http://127.0.0.1:${port}/json/list`);
+}
+
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, init);
+  if (!response.ok) {
+    throw new Error(`DevTools request failed with ${response.status}`);
+  }
+  return await response.json() as T;
+}
+
+async function connectCdp(webSocketDebuggerUrl: string): Promise<CdpConnection> {
+  const socket = new WebSocket(webSocketDebuggerUrl);
+  let nextId = 1;
+  const pending = new Map<number, {
+    resolve: (value: unknown) => void;
+    reject: (error: Error) => void;
+  }>();
+
+  await new Promise<void>((resolveOpen, rejectOpen) => {
+    socket.addEventListener("open", () => resolveOpen(), { once: true });
+    socket.addEventListener("error", () => rejectOpen(new Error("Could not open DevTools websocket")), { once: true });
+  });
+
+  socket.addEventListener("message", (event) => {
+    const message = JSON.parse(String(event.data)) as {
+      id?: number;
+      result?: unknown;
+      error?: { message?: string };
+    };
+    if (!message.id) return;
+    const waiter = pending.get(message.id);
+    if (!waiter) return;
+    pending.delete(message.id);
+    if (message.error) {
+      waiter.reject(new Error(message.error.message ?? "DevTools command failed"));
+      return;
+    }
+    waiter.resolve(message.result);
+  });
+  socket.addEventListener("close", () => {
+    for (const waiter of pending.values()) {
+      waiter.reject(new Error("DevTools websocket closed"));
+    }
+    pending.clear();
+  });
+
+  return {
+    send(method: string, params?: Record<string, unknown>) {
+      const id = nextId;
+      nextId += 1;
+      return new Promise((resolveSend, rejectSend) => {
+        pending.set(id, { resolve: resolveSend, reject: rejectSend });
+        socket.send(JSON.stringify({ id, method, params: params ?? {} }));
+      });
+    },
+    close() {
+      socket.close();
+    },
+  };
+}
+
+async function waitForBrowserReady(cdp: CdpConnection, expectedUrl: string): Promise<void> {
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const pageState = await evaluateString(cdp, "`${location.href}\\n${document.readyState}`");
+    if (pageState === `${expectedUrl}\ncomplete`) return;
+    await delay(100);
+  }
+  throw new Error("CDP browser evidence page did not finish loading");
+}
+
+async function evaluateString(cdp: CdpConnection, expression: string): Promise<string> {
+  const result = await cdp.send("Runtime.evaluate", {
+    expression,
+    returnByValue: true,
+  }) as {
+    result?: {
+      value?: unknown;
+    };
+    exceptionDetails?: unknown;
+  };
+  if (result.exceptionDetails) {
+    throw new Error("CDP browser evidence DOM evaluation threw an exception");
+  }
+  return typeof result.result?.value === "string" ? result.result.value : String(result.result?.value ?? "");
+}
+
+async function stopBrowserProcess(child: ChildProcessWithoutNullStreams): Promise<void> {
+  if (child.exitCode !== null || child.killed) return;
+  child.kill("SIGTERM");
+  await new Promise<void>((resolveStop) => {
+    const timeout = setTimeout(() => {
+      if (child.exitCode === null && !child.killed) child.kill("SIGKILL");
+      resolveStop();
+    }, 2_000);
+    child.once("close", () => {
+      clearTimeout(timeout);
+      resolveStop();
+    });
+  });
+}
+
+function parseAutomationBrowserVersion(value: string): Pick<BrowserEvidenceMetadata, "browser_name" | "browser_version"> {
+  const [name = "", version = ""] = value.split("/", 2);
+  if (!name || !version) {
+    throw new Error("DevTools browser version did not include a browser name and version");
+  }
+  return {
+    browser_name: name,
+    browser_version: version,
+  };
+}
+
+function formatBrowserOutput(output: { stdout: string; stderr: string }): string {
+  return redactSecrets([output.stdout, output.stderr].join("\n").trim()).slice(0, 1000);
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolveDelay) => setTimeout(resolveDelay, ms));
+}
+
+export function parsePngDimensions(content: Uint8Array): { width: number; height: number } | null {
   const pngSignature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-  return content.length >= pngSignature.length && pngSignature.every((byte, index) => content[index] === byte);
+  if (content.length < 33 || !pngSignature.every((byte, index) => content[index] === byte)) return null;
+  const view = new DataView(content.buffer, content.byteOffset, content.byteLength);
+  const ihdrLength = view.getUint32(8);
+  const ihdrType = String.fromCharCode(content[12], content[13], content[14], content[15]);
+  if (ihdrLength !== 13 || ihdrType !== "IHDR") return null;
+  const width = view.getUint32(16);
+  const height = view.getUint32(20);
+  if (width <= 0 || height <= 0) return null;
+  return { width, height };
+}
+
+export function assertBrowserEvidenceMetadata(value: unknown): asserts value is BrowserEvidenceMetadata {
+  const metadata = value as Partial<BrowserEvidenceMetadata> | undefined;
+  if (!metadata || metadata.source !== "cdp") {
+    throw new Error("Browser evidence metadata requires an automation source");
+  }
+  if (!metadata.browser_name || !metadata.browser_version) {
+    throw new Error("Browser evidence metadata requires browser name and version from automation");
+  }
+  if (!metadata.dom_assertion?.passed || !metadata.dom_assertion.actual_text?.includes(metadata.dom_assertion.expected_text ?? "")) {
+    throw new Error("Browser evidence metadata requires a passing DOM assertion");
+  }
+  const width = metadata.screenshot?.width ?? 0;
+  const height = metadata.screenshot?.height ?? 0;
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    throw new Error("Browser evidence metadata requires screenshot dimensions");
+  }
+}
+
+interface CdpVersionResponse {
+  Browser: string;
+}
+
+interface CdpTarget {
+  type?: string;
+  webSocketDebuggerUrl: string;
+}
+
+interface CdpConnection {
+  send(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  close(): void;
 }
 
 function planIssue(
