@@ -134,11 +134,16 @@ test("northstar spec plan intake uses exact source labels and required execution
 
   assert.match(result.issueDrafts[0].body, /## Source Documents\n- Spec: docs\/specs\/search\.md\n- Implementation Plan: docs\/plans\/search\.md/);
   assert.doesNotMatch(result.issueDrafts[0].body, /- Plan: docs\/plans\/search\.md/);
-  assert.match(result.issueDrafts[0].body, /## Northstar Execution Notes/);
-  assert.match(result.issueDrafts[0].body, /- domain: software_development/);
-  assert.match(result.issueDrafts[0].body, /- expected driver: software-dev/);
-  assert.match(result.issueDrafts[0].body, /- requires live GitHub: no/);
-  assert.match(result.issueDrafts[0].body, /- requires browser evidence: no/);
+  const executionNotes = result.issueDrafts[0].body
+    .match(/## Northstar Execution Notes\n([\s\S]*?)(?:\n## |$)/)?.[1]
+    .trim()
+    .split("\n");
+  assert.deepEqual(executionNotes, [
+    "- domain: software_development",
+    "- expected driver: software-dev",
+    "- requires live GitHub: no",
+    "- requires browser evidence: no",
+  ]);
 });
 
 test("northstar spec plan intake requires explicit confirmation before apply mode can mutate", async () => {

@@ -37,14 +37,12 @@ export function generateIssueDraftsFromSpecPlan(input = {}) {
   }
 
   const specSections = extractSpecSections(normalized.specText);
-  const issueDrafts = tasks.map((task, index) => issueDraftForTask({
+  const issueDrafts = tasks.map((task) => issueDraftForTask({
     task,
-    index,
     mode,
     specSections,
     specPath: normalized.specPath,
     planPath: normalized.planPath,
-    repo: normalized.repo,
     dependencyGraph,
   }));
 
@@ -255,7 +253,7 @@ function findDependencyCycles(graph) {
   return cycles;
 }
 
-function issueDraftForTask({ task, index, mode, specSections, specPath, planPath, repo, dependencyGraph }) {
+function issueDraftForTask({ task, mode, specSections, specPath, planPath, dependencyGraph }) {
   const section = (name, fallback = "Not specified.") => task.sections[name] || specSections[name] || fallback;
   const dependencyMarkers = dependencyGraph.edges
     .filter((edge) => edge.from === task.id)
@@ -285,13 +283,10 @@ function issueDraftForTask({ task, index, mode, specSections, specPath, planPath
     dependencyMarkers,
     "",
     "## Northstar Execution Notes",
-    `- Generated from ${planPath} for ${repo}.`,
-    `- Plan task index: ${index + 1}.`,
     "- domain: software_development",
     "- expected driver: software-dev",
     `- requires live GitHub: ${mode === "apply" ? "yes" : "no"}`,
     "- requires browser evidence: no",
-    "- Run through Northstar after operator review.",
   ].join("\n");
 
   return {
