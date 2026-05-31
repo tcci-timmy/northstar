@@ -294,6 +294,55 @@ test("production orchestrator can sync failed and quarantined Project lifecycle 
   }
 });
 
+test("production run cycle syncs terminal Project lifecycle projections once", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-terminal-cycle-project-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:47", {
+      lifecycle_state: "failed",
+      runtime_context_json: { issue_packet: { issue_number: "47" }, stage_cursor: "implementation", last_error: "terminal failure" },
+    }));
+    store.createIssue(newIssueSnapshot("github:48", {
+      lifecycle_state: "quarantined",
+      runtime_context_json: { issue_packet: { issue_number: "48" }, stage_cursor: "implementation", blocked_by: ["operator"] },
+    }));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+
+    assert.deepEqual(projectSyncs.map((sync) => sync.lifecycleState), ["failed", "quarantined"]);
+    assert.equal(projectSyncs[0]?.fields?.Status, "Failed");
+    assert.equal(projectSyncs[1]?.fields?.Status, "Blocked");
+    assert.equal(store.listHistory("github:47").filter((entry) => entry.event_type === "project_projection_synced").length, 1);
+    assert.equal(store.listHistory("github:48").filter((entry) => entry.event_type === "project_projection_synced").length, 1);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 class DeterministicHost implements HostAdapter {
   private root = 0;
   private child = 0;

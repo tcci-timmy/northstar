@@ -256,6 +256,13 @@ export function createProductionOrchestrator(options: {
       const active = allIssues.filter((snapshot) =>
         ["ready", "running", "verifying", "verified", "release_pending"].includes(snapshot.lifecycle_state)
       );
+      for (const snapshot of allIssues) {
+        if (terminalProjectProjectionNeeded(options.store, snapshot)) {
+          await syncProjectProjection(options.observability, manual, options.store, snapshot, workflow, options.projectId, {
+            persistSyncedMarker: true,
+          });
+        }
+      }
       const historyRows = active.reduce((total, snapshot) => total + options.store.listRecentHistory(snapshot.issue_id, 20).length, 0);
       let progressed = false;
 
@@ -382,6 +389,7 @@ async function syncProjectProjection(
   snapshot: IssueSnapshot,
   workflow: WorkflowDefinition,
   projectId: string | undefined,
+  options: { persistSyncedMarker?: boolean } = {},
 ): Promise<void> {
   const issueNumber = issueNumberFromSnapshot(snapshot);
   if (!observability?.syncProjectFields || !Number.isInteger(issueNumber) || issueNumber <= 0) return;
@@ -393,7 +401,10 @@ async function syncProjectProjection(
       projectId,
       fields,
     });
-    recordProjectProjectionResult(metrics, store, snapshot, workflow, result, fields);
+    const status = recordProjectProjectionResult(metrics, store, snapshot, workflow, result, fields);
+    if (options.persistSyncedMarker && (status === "success" || status === "skipped")) {
+      persistProjectProjectionMarker(store, snapshot, fields, status);
+    }
   } catch (error) {
     metrics.github_projection_failures_retryable += 1;
     metrics.github_projection_failures_do_not_mutate_lifecycle += 1;
@@ -438,15 +449,16 @@ function recordProjectProjectionResult(
   workflow: WorkflowDefinition,
   result: unknown,
   fields: Record<string, unknown>,
-): void {
+): "success" | "failed" | "skipped" | "unknown" {
   const record = typeof result === "object" && result !== null ? result as Record<string, unknown> : {};
   if (record.status === "failed") {
     metrics.github_projection_failures_retryable += 1;
     metrics.github_projection_failures_do_not_mutate_lifecycle += record.mutates_lifecycle === true ? 0 : 1;
     persistProjectionFailure(store, snapshot, workflow, projectionFailureFromRecord(record));
-    return;
+    return "failed";
   }
-  if (record.status !== "success") return;
+  if (record.status === "skipped") return "skipped";
+  if (record.status !== "success") return "unknown";
 
   const payload = typeof record.payload === "object" && record.payload !== null ? record.payload as Record<string, unknown> : {};
   const resultMetrics = typeof payload.metrics === "object" && payload.metrics !== null ? payload.metrics as Record<string, unknown> : {};
@@ -456,6 +468,7 @@ function recordProjectProjectionResult(
   metrics.github_project_pr_urls_synced += numericMetric(resultMetrics.github_project_pr_urls_synced, fields["PR URL"] ? 1 : 0);
   metrics.github_project_merge_shas_synced += numericMetric(resultMetrics.github_project_merge_shas_synced, fields["Merge SHA"] ? 1 : 0);
   metrics.github_project_status_mismatches += numericMetric(resultMetrics.github_project_status_mismatches, 0);
+  return "success";
 }
 
 function persistProjectionFailure(
@@ -466,6 +479,37 @@ function persistProjectionFailure(
 ): void {
   const result = applyRuntimeEvents(snapshot, workflow, [event]);
   store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, result.history, result.snapshot);
+}
+
+function persistProjectProjectionMarker(
+  store: SqliteControlPlaneStore,
+  snapshot: IssueSnapshot,
+  fields: Record<string, unknown>,
+  status: "success" | "skipped",
+): void {
+  store.recordIdempotentHistory(snapshot.issue_id, {
+    event_type: "project_projection_synced",
+    payload: {
+      projection_target: "github_project",
+      lifecycle: snapshot.lifecycle_state,
+      status,
+      project_status: fields.Status,
+      idempotency_key: terminalProjectProjectionKey(snapshot),
+    },
+  });
+}
+
+function terminalProjectProjectionNeeded(store: SqliteControlPlaneStore, snapshot: IssueSnapshot): boolean {
+  if (snapshot.lifecycle_state !== "failed" && snapshot.lifecycle_state !== "quarantined") return false;
+  return !store.listHistory(snapshot.issue_id).some((entry) =>
+    entry.event_type === "project_projection_synced" &&
+    entry.payload.projection_target === "github_project" &&
+    entry.payload.lifecycle === snapshot.lifecycle_state
+  );
+}
+
+function terminalProjectProjectionKey(snapshot: IssueSnapshot): string {
+  return `project_projection:${snapshot.issue_id}:${snapshot.lifecycle_state}`;
 }
 
 function projectionFailureFromRecord(record: Record<string, unknown>): Extract<RuntimeEvent, { type: "projection_result" }> {
