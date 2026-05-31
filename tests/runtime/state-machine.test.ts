@@ -471,6 +471,8 @@ test("validated child artifacts derive issue number from intake packet for prefi
       base_branch: "main",
       commit_sha: "abc123",
       changed_files: ["src/example.ts"],
+      commands_run: [{ command: "npm test", status: "passed" }],
+      test_summary: { passed: 1, failed: 0 },
       self_check_summary: "npm test passed",
     },
   }]);
