@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
-import { open, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { link, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 
 export interface WatchLockRecord {
   pid: number;
@@ -41,6 +41,12 @@ export interface WatchLockAcquireInput {
   now?: () => string;
   isPidAlive?: (pid: number) => boolean;
   host?: string;
+  testHooks?: WatchLockTestHooks;
+}
+
+interface WatchLockTestHooks {
+  beforeHeartbeatWrite?: () => Promise<void>;
+  beforeReleaseRemove?: () => Promise<void>;
 }
 
 export async function acquireFileWatchWriter(input: WatchLockAcquireInput): Promise<WatchLockAcquireResult> {
@@ -62,19 +68,19 @@ export async function acquireFileWatchWriter(input: WatchLockAcquireInput): Prom
       acquired: true,
       reclaimed: false,
       reason: "new_lock",
-      lease: leaseFor(input.path, record),
+      lease: leaseFor(input.path, record, input.testHooks),
     };
   }
 
   const previous = await readLock(input.path);
   if (!previous) {
     const reclaimedRecord = createRecord(now());
-    await writeLock(input.path, reclaimedRecord);
+    await replaceLock(input.path, reclaimedRecord);
     return {
       acquired: true,
       reclaimed: true,
       reason: "invalid_lock_reclaimed",
-      lease: leaseFor(input.path, reclaimedRecord),
+      lease: leaseFor(input.path, reclaimedRecord, input.testHooks),
     };
   }
 
@@ -106,27 +112,30 @@ export async function acquireFileWatchWriter(input: WatchLockAcquireInput): Prom
   }
 
   const reclaimedRecord = createRecord(now());
-  await writeLock(input.path, reclaimedRecord);
+  await replaceLock(input.path, reclaimedRecord);
   return {
     acquired: true,
     reclaimed: true,
     reason: reclaimReason,
     previous,
-    lease: leaseFor(input.path, reclaimedRecord),
+    lease: leaseFor(input.path, reclaimedRecord, input.testHooks),
   };
 }
 
 async function tryCreateLock(path: string, record: WatchLockRecord): Promise<boolean> {
+  const ownerPath = ownerPathFor(path, record.lease_id);
   try {
-    const handle = await open(path, "wx");
+    const handle = await open(ownerPath, "wx");
     try {
       await handle.writeFile(JSON.stringify(record));
     } finally {
       await handle.close();
     }
+    await link(ownerPath, path);
     return true;
   } catch (error) {
     if (error instanceof Error && "code" in error && (error as { code?: string }).code === "EEXIST") {
+      await rm(ownerPath, { force: true });
       return false;
     }
     throw error;
@@ -156,29 +165,45 @@ async function readLock(path: string): Promise<WatchLockRecord | undefined> {
   }
 }
 
-function leaseFor(path: string, record: WatchLockRecord): FileWatchWriterLease {
+function leaseFor(path: string, record: WatchLockRecord, testHooks?: WatchLockTestHooks): FileWatchWriterLease {
   let current = record;
   let released = false;
+  const ownerPath = ownerPathFor(path, record.lease_id);
   return {
     async heartbeat(now = new Date().toISOString()) {
       if (released) return;
       await assertCurrentOwner(path, current.lease_id);
+      await testHooks?.beforeHeartbeatWrite?.();
       current = { ...current, heartbeat_at: now };
-      await writeLock(path, current);
+      await writeOwnerLock(ownerPath, current);
+      await assertCurrentOwner(path, current.lease_id);
     },
     async release() {
       released = true;
-      if (!await isCurrentOwner(path, current.lease_id)) return;
+      if (!await isCurrentOwner(path, current.lease_id)) {
+        await rm(ownerPath, { force: true });
+        return;
+      }
+      await testHooks?.beforeReleaseRemove?.();
+      if (!await isCurrentOwner(path, current.lease_id)) {
+        await rm(ownerPath, { force: true });
+        return;
+      }
       await rm(path, { force: true });
+      await rm(ownerPath, { force: true });
     },
   };
 }
 
-async function writeLock(path: string, record: WatchLockRecord): Promise<void> {
-  const ownerPart = record.lease_id || String(globalThis.process?.pid ?? 0);
-  const tmpPath = `${path}.${ownerPart}.${Date.now()}.tmp`;
-  await writeFile(tmpPath, JSON.stringify(record));
-  await rename(tmpPath, path);
+async function replaceLock(path: string, record: WatchLockRecord): Promise<void> {
+  const ownerPath = ownerPathFor(path, record.lease_id);
+  await writeOwnerLock(ownerPath, record);
+  await rm(path, { force: true });
+  await link(ownerPath, path);
+}
+
+async function writeOwnerLock(ownerPath: string, record: WatchLockRecord): Promise<void> {
+  await writeFile(ownerPath, JSON.stringify(record));
 }
 
 async function assertCurrentOwner(path: string, leaseId: string): Promise<void> {
@@ -188,8 +213,20 @@ async function assertCurrentOwner(path: string, leaseId: string): Promise<void> 
 }
 
 async function isCurrentOwner(path: string, leaseId: string): Promise<boolean> {
-  const current = await readLock(path);
-  return current?.lease_id === leaseId;
+  if (!leaseId) return false;
+  try {
+    const [lockStats, ownerStats] = await Promise.all([
+      stat(path),
+      stat(ownerPathFor(path, leaseId)),
+    ]);
+    return lockStats.dev === ownerStats.dev && lockStats.ino === ownerStats.ino;
+  } catch {
+    return false;
+  }
+}
+
+function ownerPathFor(path: string, leaseId: string): string {
+  return `${path}.${leaseId}.owner`;
 }
 
 function defaultIsPidAlive(pid: number): boolean {

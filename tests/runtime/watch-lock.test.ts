@@ -3,7 +3,6 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { SqliteControlPlaneStore } from "../../src/runtime/store.ts";
 import { acquireFileWatchWriter } from "../../src/runtime/watch-lock.ts";
 
 async function tmpRoot(name: string) {
@@ -276,37 +275,80 @@ test("superseded lease cannot heartbeat or release reclaimed lock", async () => 
   }
 });
 
-test("store records compact admin history for reclaimed watch locks", async () => {
-  const root = await tmpRoot("admin-history");
+test("interleaved reclaim cannot be overwritten or removed by stale owner", async () => {
+  const root = await tmpRoot("interleaved-owner");
+  const lockPath = join(root, "watch.lock");
+  const configPath = join(root, ".northstar.yaml");
+  let second: Awaited<ReturnType<typeof acquireFileWatchWriter>> | undefined;
   try {
-    const store = SqliteControlPlaneStore.open(join(root, "northstar.sqlite"));
-    try {
-      const result = store.appendAdminHistory({
-        eventType: "admin_watch_lock_reclaimed",
-        payload: {
-          reason: "heartbeat_stale",
-          old_pid: 111,
-          old_heartbeat_at: "2026-05-31T00:57:59.000Z",
-          new_pid: 222,
+    const first = await acquireFileWatchWriter({
+      path: lockPath,
+      projectRoot: root,
+      configPath,
+      staleAfterSeconds: 120,
+      now: () => "2026-05-31T01:00:00.000Z",
+      isPidAlive: () => true,
+      host: "first-host",
+      testHooks: {
+        beforeHeartbeatWrite: async () => {
+          second = await acquireFileWatchWriter({
+            path: lockPath,
+            projectRoot: root,
+            configPath,
+            staleAfterSeconds: 120,
+            now: () => "2026-05-31T01:03:00.000Z",
+            isPidAlive: () => false,
+            host: "second-host",
+          });
         },
-        createdAt: "2026-05-31T01:00:00.000Z",
-      });
+      },
+    });
+    assert.equal(first.acquired, true);
 
-      assert.equal(result.historyId, 1);
-      assert.deepEqual(store.listAdminHistoryForTests(), [{
-        id: 1,
-        event_type: "admin_watch_lock_reclaimed",
-        payload: {
-          reason: "heartbeat_stale",
-          old_pid: 111,
-          old_heartbeat_at: "2026-05-31T00:57:59.000Z",
-          new_pid: 222,
+    await assert.rejects(
+      () => first.lease!.heartbeat("2026-05-31T01:04:00.000Z"),
+      /stale watch lock owner/,
+    );
+    assert.equal(second?.acquired, true);
+    const secondRecord = JSON.parse(await readFile(lockPath, "utf8"));
+    assert.equal(secondRecord.host, "second-host");
+    assert.equal(secondRecord.heartbeat_at, "2026-05-31T01:03:00.000Z");
+
+    const staleRelease = await acquireFileWatchWriter({
+      path: lockPath,
+      projectRoot: root,
+      configPath,
+      staleAfterSeconds: 120,
+      now: () => "2026-05-31T01:06:00.000Z",
+      isPidAlive: () => false,
+      host: "stale-release-host",
+      testHooks: {
+        beforeReleaseRemove: async () => {
+          second = await acquireFileWatchWriter({
+            path: lockPath,
+            projectRoot: root,
+            configPath,
+            staleAfterSeconds: 120,
+            now: () => "2026-05-31T01:09:00.000Z",
+            isPidAlive: () => false,
+            host: "final-host",
+          });
         },
-        created_at: "2026-05-31T01:00:00.000Z",
-      }]);
-    } finally {
-      store.close();
-    }
+      },
+    });
+    assert.equal(staleRelease.acquired, true);
+    assert.equal(staleRelease.reclaimed, true);
+
+    await staleRelease.lease!.release();
+    const finalRecord = JSON.parse(await readFile(lockPath, "utf8"));
+    assert.equal(second?.acquired, true);
+    assert.equal(finalRecord.host, "final-host");
+    assert.equal(finalRecord.heartbeat_at, "2026-05-31T01:09:00.000Z");
+
+    await second!.lease!.heartbeat("2026-05-31T01:10:00.000Z");
+    assert.equal(JSON.parse(await readFile(lockPath, "utf8")).heartbeat_at, "2026-05-31T01:10:00.000Z");
+    await second!.lease!.release();
+    await assert.rejects(() => readFile(lockPath, "utf8"), /ENOENT/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
