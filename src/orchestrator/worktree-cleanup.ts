@@ -1,4 +1,4 @@
-import { basename, resolve } from "node:path";
+import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 
 import type { HistoryEntry, IssueSnapshot } from "../types/control-plane.ts";
 
@@ -38,6 +38,15 @@ export interface ManagedWorktreeCleanup {
   deleteManagedWorktree(input: { worktreePath: string }): Promise<unknown>;
 }
 
+interface PathImplementation {
+  resolve(...paths: string[]): string;
+  relative(from: string, to: string): string;
+  isAbsolute(path: string): boolean;
+  sep: string;
+}
+
+const defaultPath: PathImplementation = { resolve, relative, isAbsolute, sep };
+
 export function emptyCompletedWorktreeCleanupMetrics(): CompletedWorktreeCleanupMetrics {
   return {
     completed_worktree_cleanup_attempts: 0,
@@ -66,7 +75,7 @@ export function planCompletedWorktreeCleanup(input: {
     return skipPlan(input.now, "missing_worktree_path");
   }
 
-  if (!isManagedPath(resolve(input.projectRoot, input.worktreesDir), worktreePath)) {
+  if (!isManagedWorktreePath(resolve(input.projectRoot, input.worktreesDir), worktreePath)) {
     input.metrics && (input.metrics.cleanup_failures_retryable += 1);
     return failedRetryablePlan(input.now, worktreePath, "unmanaged_worktree_path");
   }
@@ -205,10 +214,14 @@ function history(now: string, eventType: string, payload: Record<string, unknown
   };
 }
 
-function isManagedPath(root: string, path: string): boolean {
-  const resolvedRoot = resolve(root);
-  const resolvedPath = resolve(path);
-  return resolvedPath.startsWith(`${resolvedRoot}/`) && resolvedPath !== resolvedRoot;
+export function isManagedWorktreePath(root: string, path: string, pathImpl: PathImplementation = defaultPath): boolean {
+  const resolvedRoot = pathImpl.resolve(root);
+  const resolvedPath = pathImpl.resolve(path);
+  const relativePath = pathImpl.relative(resolvedRoot, resolvedPath);
+  return relativePath !== ""
+    && relativePath !== ".."
+    && !relativePath.startsWith(`..${pathImpl.sep}`)
+    && !pathImpl.isAbsolute(relativePath);
 }
 
 function isCleanupLifecycle(value: IssueSnapshot["lifecycle_state"]): boolean {

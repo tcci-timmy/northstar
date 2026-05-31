@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { posix as pathPosix, win32 as pathWin32 } from "node:path";
 import { test } from "node:test";
 
 import {
   emptyCompletedWorktreeCleanupMetrics,
+  isManagedWorktreePath,
   planCompletedWorktreeCleanup,
   runCompletedWorktreeCleanup,
 } from "../../src/orchestrator/worktree-cleanup.ts";
@@ -51,6 +53,39 @@ test("rejects cleanup planning for unmanaged completed worktree paths", () => {
   assert.equal(metrics.cleanup_failures_retryable, 1);
   assert.equal(metrics.cleanup_completed_reversals, 0);
   assert.equal(plan.history.event_type, "completed_worktree_cleanup_failed_retryable");
+});
+
+test("managed worktree path validation accepts Windows child paths", () => {
+  assert.equal(
+    isManagedWorktreePath(
+      "C:\\repo\\.northstar\\runtime\\worktrees",
+      "C:\\repo\\.northstar\\runtime\\worktrees\\issue-50-safe",
+      pathWin32,
+    ),
+    true,
+  );
+});
+
+test("managed worktree path validation rejects Windows sibling prefixes", () => {
+  assert.equal(
+    isManagedWorktreePath(
+      "C:\\repo\\.northstar\\runtime\\worktrees",
+      "C:\\repo\\.northstar\\runtime\\worktrees-extra\\issue-50-unsafe",
+      pathWin32,
+    ),
+    false,
+  );
+});
+
+test("managed worktree path validation rejects POSIX sibling prefixes", () => {
+  assert.equal(
+    isManagedWorktreePath(
+      "/repo/.northstar/runtime/worktrees",
+      "/repo/.northstar/runtime/worktrees-extra/issue-50-unsafe",
+      pathPosix,
+    ),
+    false,
+  );
 });
 
 test("keep policy records no cleanup attempt", () => {

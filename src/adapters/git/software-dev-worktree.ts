@@ -1,10 +1,19 @@
 import { mkdir, rename, rm } from "node:fs/promises";
-import { resolve } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 
 import { redactSecrets } from "../../runtime/redaction.ts";
 import { commandSpec } from "../platform/process.ts";
 import type { GitCommand, GitCommandRunner } from "./executor.ts";
 import { GitOperationError } from "./executor.ts";
+
+interface PathImplementation {
+  resolve(...paths: string[]): string;
+  relative(from: string, to: string): string;
+  isAbsolute(path: string): boolean;
+  sep: string;
+}
+
+const defaultPath: PathImplementation = { resolve, relative, isAbsolute, sep };
 
 export class SoftwareDevWorktreeOperator {
   private readonly options: {
@@ -136,10 +145,14 @@ function gitCommand(args: string[]): GitCommand {
   return { command, args: safeArgs };
 }
 
-function isPathInside(root: string, path: string): boolean {
-  const resolvedRoot = resolve(root);
-  const resolvedPath = resolve(path);
-  return resolvedPath.startsWith(`${resolvedRoot}/`) && resolvedPath !== resolvedRoot;
+export function isPathInside(root: string, path: string, pathImpl: PathImplementation = defaultPath): boolean {
+  const resolvedRoot = pathImpl.resolve(root);
+  const resolvedPath = pathImpl.resolve(path);
+  const relativePath = pathImpl.relative(resolvedRoot, resolvedPath);
+  return relativePath !== ""
+    && relativePath !== ".."
+    && !relativePath.startsWith(`..${pathImpl.sep}`)
+    && !pathImpl.isAbsolute(relativePath);
 }
 
 function errorMessage(error: unknown): string {

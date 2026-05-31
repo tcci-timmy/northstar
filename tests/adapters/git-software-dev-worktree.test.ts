@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { join, posix as pathPosix, win32 as pathWin32 } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 
 import {
   createIssueWorktreeCommandPlan,
+  isPathInside,
   SoftwareDevWorktreeOperator,
 } from "../../src/adapters/git/software-dev-worktree.ts";
 
@@ -201,86 +202,131 @@ test("root worktree never receives checkout or switch main", () => {
   assert.equal(commands[1].args.includes("origin/main"), true);
 });
 
+test("path containment accepts Windows child paths", () => {
+  assert.equal(
+    isPathInside(
+      "C:\\repo\\.northstar\\runtime\\worktrees",
+      "C:\\repo\\.northstar\\runtime\\worktrees\\issue-50-safe",
+      pathWin32,
+    ),
+    true,
+  );
+});
+
+test("path containment rejects Windows sibling prefixes", () => {
+  assert.equal(
+    isPathInside(
+      "C:\\repo\\.northstar\\runtime\\worktrees",
+      "C:\\repo\\.northstar\\runtime\\worktrees-extra\\issue-50-unsafe",
+      pathWin32,
+    ),
+    false,
+  );
+});
+
+test("path containment rejects POSIX sibling prefixes", () => {
+  assert.equal(
+    isPathInside(
+      "/repo/.northstar/runtime/worktrees",
+      "/repo/.northstar/runtime/worktrees-extra/issue-50-unsafe",
+      pathPosix,
+    ),
+    false,
+  );
+});
+
 test("archive managed worktree validates source and destination before rename", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-worktree-archive-"));
-  const worktree = join(dir, ".northstar/runtime/worktrees/issue-50-safe");
-  const archive = join(dir, ".northstar/runtime/archive/worktrees/issue-50-safe-2026-05-31T10-00-00-000Z");
-  await mkdir(worktree, { recursive: true });
-  await writeFile(join(worktree, "note.txt"), "archived");
-  const operator = new SoftwareDevWorktreeOperator({
-    projectRoot: dir,
-    worktreesDir: ".northstar/runtime/worktrees",
-    baseBranch: "main",
-    runCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
-  });
+  try {
+    const worktree = join(dir, ".northstar/runtime/worktrees/issue-50-safe");
+    const archive = join(dir, ".northstar/runtime/archive/worktrees/issue-50-safe-2026-05-31T10-00-00-000Z");
+    await mkdir(worktree, { recursive: true });
+    await writeFile(join(worktree, "note.txt"), "archived");
+    const operator = new SoftwareDevWorktreeOperator({
+      projectRoot: dir,
+      worktreesDir: ".northstar/runtime/worktrees",
+      baseBranch: "main",
+      runCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    });
 
-  const result = await operator.archiveManagedWorktree({ worktreePath: worktree, archivePath: archive });
+    const result = await operator.archiveManagedWorktree({ worktreePath: worktree, archivePath: archive });
 
-  assert.deepEqual(result, { archived: true, archivePath: archive });
-  assert.equal(await readFile(join(archive, "note.txt"), "utf8"), "archived");
-  const secondWorktree = join(dir, ".northstar/runtime/worktrees/issue-50-second");
-  await mkdir(secondWorktree, { recursive: true });
-  await assert.rejects(
-    () => operator.archiveManagedWorktree({ worktreePath: join(dir, "outside"), archivePath: archive }),
-    (error) => error instanceof Error && "code" in error && error.code === "WORKTREE_UNMANAGED_PATH",
-  );
-  await assert.rejects(
-    () => operator.archiveManagedWorktree({ worktreePath: secondWorktree, archivePath: join(dir, ".northstar/runtime/worktrees/bad") }),
-    (error) => error instanceof Error && "code" in error && error.code === "WORKTREE_ARCHIVE_PATH_UNSAFE",
-  );
+    assert.deepEqual(result, { archived: true, archivePath: archive });
+    assert.equal(await readFile(join(archive, "note.txt"), "utf8"), "archived");
+    const secondWorktree = join(dir, ".northstar/runtime/worktrees/issue-50-second");
+    await mkdir(secondWorktree, { recursive: true });
+    await assert.rejects(
+      () => operator.archiveManagedWorktree({ worktreePath: join(dir, "outside"), archivePath: archive }),
+      (error) => error instanceof Error && "code" in error && error.code === "WORKTREE_UNMANAGED_PATH",
+    );
+    await assert.rejects(
+      () => operator.archiveManagedWorktree({ worktreePath: secondWorktree, archivePath: join(dir, ".northstar/runtime/worktrees/bad") }),
+      (error) => error instanceof Error && "code" in error && error.code === "WORKTREE_ARCHIVE_PATH_UNSAFE",
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("delete managed worktree validates path before rm", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-worktree-delete-"));
-  const worktree = join(dir, ".northstar/runtime/worktrees/issue-51-safe");
-  await mkdir(worktree, { recursive: true });
-  await writeFile(join(worktree, "note.txt"), "delete me");
-  const operator = new SoftwareDevWorktreeOperator({
-    projectRoot: dir,
-    worktreesDir: ".northstar/runtime/worktrees",
-    baseBranch: "main",
-    runCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
-  });
+  try {
+    const worktree = join(dir, ".northstar/runtime/worktrees/issue-51-safe");
+    await mkdir(worktree, { recursive: true });
+    await writeFile(join(worktree, "note.txt"), "delete me");
+    const operator = new SoftwareDevWorktreeOperator({
+      projectRoot: dir,
+      worktreesDir: ".northstar/runtime/worktrees",
+      baseBranch: "main",
+      runCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    });
 
-  const result = await operator.deleteManagedWorktree({ worktreePath: worktree });
+    const result = await operator.deleteManagedWorktree({ worktreePath: worktree });
 
-  assert.deepEqual(result, { deleted: true });
-  await assert.rejects(() => stat(worktree));
-  await assert.rejects(
-    () => operator.deleteManagedWorktree({ worktreePath: join(dir, ".northstar/runtime/worktrees/../sync-worktrees/main") }),
-    (error) => error instanceof Error && "code" in error && error.code === "WORKTREE_UNMANAGED_PATH",
-  );
+    assert.deepEqual(result, { deleted: true });
+    await assert.rejects(() => stat(worktree));
+    await assert.rejects(
+      () => operator.deleteManagedWorktree({ worktreePath: join(dir, ".northstar/runtime/worktrees/../sync-worktrees/main") }),
+      (error) => error instanceof Error && "code" in error && error.code === "WORKTREE_UNMANAGED_PATH",
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("archive and delete failures are retryable git operation errors with redacted messages", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-worktree-failure-"));
-  const source = join(dir, ".northstar/runtime/worktrees/issue-52-failure");
-  const archive = join(dir, ".northstar/runtime/archive/worktrees/issue-52-failure-2026-05-31T10-00-00-000Z");
-  await mkdir(source, { recursive: true });
-  await mkdir(archive, { recursive: true });
-  await writeFile(join(archive, "existing.txt"), "occupied");
-  const operator = new SoftwareDevWorktreeOperator({
-    projectRoot: dir,
-    worktreesDir: ".northstar/runtime/worktrees",
-    baseBranch: "main",
-    runCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
-  });
+  try {
+    const source = join(dir, ".northstar/runtime/worktrees/issue-52-failure");
+    const archive = join(dir, ".northstar/runtime/archive/worktrees/issue-52-failure-2026-05-31T10-00-00-000Z");
+    await mkdir(source, { recursive: true });
+    await mkdir(archive, { recursive: true });
+    await writeFile(join(archive, "existing.txt"), "occupied");
+    const operator = new SoftwareDevWorktreeOperator({
+      projectRoot: dir,
+      worktreesDir: ".northstar/runtime/worktrees",
+      baseBranch: "main",
+      runCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    });
 
-  await assert.rejects(
-    () => operator.archiveManagedWorktree({ worktreePath: source, archivePath: archive }),
-    (error) => error instanceof Error
-      && "code" in error
-      && error.code === "WORKTREE_ARCHIVE_FAILED"
-      && "retryable" in error
-      && error.retryable === true,
-  );
+    await assert.rejects(
+      () => operator.archiveManagedWorktree({ worktreePath: source, archivePath: archive }),
+      (error) => error instanceof Error
+        && "code" in error
+        && error.code === "WORKTREE_ARCHIVE_FAILED"
+        && "retryable" in error
+        && error.retryable === true,
+    );
 
-  await assert.rejects(
-    () => operator.deleteManagedWorktree({ worktreePath: join(dir, ".northstar/runtime/worktrees/missing-delete-target") }),
-    (error) => error instanceof Error
-      && "code" in error
-      && error.code === "WORKTREE_DELETE_FAILED"
-      && "retryable" in error
-      && error.retryable === true,
-  );
+    await assert.rejects(
+      () => operator.deleteManagedWorktree({ worktreePath: join(dir, ".northstar/runtime/worktrees/missing-delete-target") }),
+      (error) => error instanceof Error
+        && "code" in error
+        && error.code === "WORKTREE_DELETE_FAILED"
+        && "retryable" in error
+        && error.retryable === true,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
