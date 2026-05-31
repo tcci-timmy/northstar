@@ -49,6 +49,72 @@ test("manual command runner dispatches non-dry-run commands to orchestrator", as
   assert.deepEqual(calls, ["start:github:101"]);
 });
 
+test("manual command runner covers dry-run fallback and intake guard", async () => {
+  const runner = createManualOrchestratorCommandRunner({
+    createOrchestrator: async () => ({
+      intakeIssue: async () => ({ ok: true }),
+      startIssue: async () => ({ ok: true }),
+      reconcileIssue: async () => ({ ok: true }),
+      releaseIssue: async () => ({ ok: true }),
+      inspectIssue: () => ({ ok: true }),
+    }),
+  });
+
+  assert.deepEqual(await runner(["retry-sync", "--config", "tests/fixtures/.northstar.yaml"]), {
+    type: "retry-sync",
+    configPath: "tests/fixtures/.northstar.yaml",
+    args: ["--config", "tests/fixtures/.northstar.yaml"],
+    bootstrap: {
+      configPath: "tests/fixtures/.northstar.yaml",
+    },
+  });
+  assert.deepEqual(await runner(["release", "--issue", "77", "--config", "tests/fixtures/.northstar.yaml", "--dry-run"]), {
+    type: "release",
+    issue: "77",
+  });
+  await assert.rejects(
+    () => runner(["intake", "--config", "tests/fixtures/.northstar.yaml"]),
+    /intake requires --issue or --label/,
+  );
+});
+
+test("manual command runner dispatches reconcile release inspect and labeled intake fallbacks", async () => {
+  const calls: string[] = [];
+  const runner = createManualOrchestratorCommandRunner({
+    createOrchestrator: async () => ({
+      intakeIssue: async (input) => {
+        calls.push(`intake:${input.title}:${input.labels.join(",")}`);
+        return { ok: true };
+      },
+      startIssue: async () => ({ ok: true }),
+      reconcileIssue: async (input) => {
+        calls.push(`reconcile:${input.issueId}`);
+        return { ok: true };
+      },
+      releaseIssue: async (input) => {
+        calls.push(`release:${input.issueId}:${input.autoRelease}`);
+        return { ok: true };
+      },
+      inspectIssue: (input) => {
+        calls.push(`inspect:${input.issueId}`);
+        return { ok: true };
+      },
+    }),
+  });
+
+  await runner(["reconcile", "--issue", "101", "--config", "tests/fixtures/.northstar.yaml"]);
+  await runner(["release", "--issue", "102", "--config", "tests/fixtures/.northstar.yaml"]);
+  await runner(["inspect", "--issue", "103", "--config", "tests/fixtures/.northstar.yaml"]);
+  await runner(["intake", "--label", "northstar:ready", "--title", "Fallback title", "--body", "Fallback body", "--config", "tests/fixtures/.northstar.yaml"]);
+
+  assert.deepEqual(calls, [
+    "reconcile:github:101",
+    "release:github:102:false",
+    "inspect:github:103",
+    "intake:Fallback title:northstar:ready",
+  ]);
+});
+
 test("manual intake reads issue details from production github intake adapter", async () => {
   const calls: unknown[] = [];
   const runner = createManualOrchestratorCommandRunner({
