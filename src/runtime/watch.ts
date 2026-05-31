@@ -1,4 +1,5 @@
 export interface WatchWriterLease {
+  heartbeat?(now?: string): Promise<void>;
   release(): Promise<void>;
 }
 
@@ -14,6 +15,7 @@ export interface WatchLoopOptions {
   runCycle(): Promise<WatchCycleResult>;
   sleep(ms: number): Promise<void>;
   shouldStop(): boolean;
+  now?: () => string;
 }
 
 export interface WatchLoopResult {
@@ -34,6 +36,7 @@ export function createWatchLoop(options: WatchLoopOptions) {
         while (!options.shouldStop() && (options.maxCycles === undefined || cycles < options.maxCycles)) {
           await options.runCycle();
           cycles += 1;
+          await writer.heartbeat?.((options.now ?? (() => new Date().toISOString()))());
           if (options.shouldStop() || cycles === options.maxCycles) {
             break;
           }

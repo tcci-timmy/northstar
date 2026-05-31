@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import { loadConfig } from "../config/load-config.ts";
 import type { GitHubReadyIssue } from "../adapters/github/issues.ts";
 import { createProductionOrchestratorFromDefaultFactory } from "../orchestrator/production-factory.ts";
+import { SqliteControlPlaneStore } from "../runtime/store.ts";
 import { compactWatchLogLine } from "../runtime/watch-logger.ts";
 import { acquireFileWatchWriter } from "../runtime/watch-lock.ts";
 import { createWatchLoop } from "../runtime/watch.ts";
@@ -94,7 +95,31 @@ export async function runWatchCommand(args: string[], io: { log(line: string): v
     const loop = createWatchLoop({
       intervalMs: options.intervalMs,
       maxCycles: options.maxCycles,
-      acquireWriter: async () => await acquireFileWatchWriter(lockPath),
+      acquireWriter: async () => {
+        const result = await acquireFileWatchWriter({
+          path: lockPath,
+          projectRoot: config.project.root,
+          configPath: resolve(options.configPath),
+          staleAfterSeconds: config.runtime.watchLockStaleSeconds,
+        });
+        if (result.reclaimed) {
+          const store = SqliteControlPlaneStore.open(dbPath);
+          try {
+            store.appendAdminHistory({
+              eventType: "admin_watch_lock_reclaimed",
+              payload: {
+                reason: result.reason,
+                old_pid: result.previous?.pid,
+                old_heartbeat_at: result.previous?.heartbeat_at,
+                new_pid: process.pid,
+              },
+            });
+          } finally {
+            store.close();
+          }
+        }
+        return result.lease;
+      },
       runCycle: async () => {
         const result = await runner();
         io.log(compactWatchLogLine({

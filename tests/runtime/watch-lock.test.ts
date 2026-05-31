@@ -1,0 +1,263 @@
+import assert from "node:assert/strict";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { SqliteControlPlaneStore } from "../../src/runtime/store.ts";
+import { acquireFileWatchWriter } from "../../src/runtime/watch-lock.ts";
+
+async function tmpRoot(name: string) {
+  const root = join(tmpdir(), `northstar-lock-${name}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  await mkdir(root, { recursive: true });
+  return root;
+}
+
+test("structured watch lock writes heartbeat and releases lock", async () => {
+  const root = await tmpRoot("structured");
+  const lockPath = join(root, "watch.lock");
+  try {
+    const result = await acquireFileWatchWriter({
+      path: lockPath,
+      projectRoot: root,
+      configPath: join(root, ".northstar.yaml"),
+      staleAfterSeconds: 120,
+      now: () => "2026-05-31T01:00:00.000Z",
+      isPidAlive: () => true,
+      host: "test-host",
+    });
+
+    assert.equal(result.acquired, true);
+    assert.equal(result.reclaimed, false);
+    assert.equal(result.reason, "new_lock");
+
+    await result.lease!.heartbeat("2026-05-31T01:00:30.000Z");
+    const record = JSON.parse(await readFile(lockPath, "utf8"));
+    assert.equal(record.project_root, root);
+    assert.equal(record.config_path, join(root, ".northstar.yaml"));
+    assert.equal(record.host, "test-host");
+    assert.equal(record.started_at, "2026-05-31T01:00:00.000Z");
+    assert.equal(record.heartbeat_at, "2026-05-31T01:00:30.000Z");
+
+    await result.lease!.release();
+    await assert.rejects(() => readFile(lockPath, "utf8"), /ENOENT/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("stale lock with dead pid is reclaimed and reports recovery metadata", async () => {
+  const root = await tmpRoot("dead-pid");
+  const lockPath = join(root, "watch.lock");
+  const configPath = join(root, ".northstar.yaml");
+  try {
+    await writeFile(lockPath, JSON.stringify({
+      pid: 99999,
+      started_at: "2026-05-31T00:00:00.000Z",
+      heartbeat_at: "2026-05-31T00:00:00.000Z",
+      project_root: root,
+      config_path: configPath,
+      host: "test-host",
+    }));
+
+    const result = await acquireFileWatchWriter({
+      path: lockPath,
+      projectRoot: root,
+      configPath,
+      staleAfterSeconds: 120,
+      now: () => "2026-05-31T01:00:00.000Z",
+      isPidAlive: () => false,
+      host: "new-host",
+    });
+
+    assert.equal(result.acquired, true);
+    assert.equal(result.reclaimed, true);
+    assert.equal(result.reason, "pid_not_running");
+    assert.equal(result.previous?.pid, 99999);
+    assert.equal(result.previous?.heartbeat_at, "2026-05-31T00:00:00.000Z");
+    await result.lease!.release();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("stale lock with live pid is reclaimed when heartbeat is stale", async () => {
+  const root = await tmpRoot("stale-heartbeat");
+  const lockPath = join(root, "watch.lock");
+  const configPath = join(root, ".northstar.yaml");
+  try {
+    await writeFile(lockPath, JSON.stringify({
+      pid: 111,
+      started_at: "2026-05-31T00:00:00.000Z",
+      heartbeat_at: "2026-05-31T00:57:59.000Z",
+      project_root: root,
+      config_path: configPath,
+      host: "test-host",
+    }));
+
+    const result = await acquireFileWatchWriter({
+      path: lockPath,
+      projectRoot: root,
+      configPath,
+      staleAfterSeconds: 120,
+      now: () => "2026-05-31T01:00:00.000Z",
+      isPidAlive: () => true,
+    });
+
+    assert.equal(result.acquired, true);
+    assert.equal(result.reclaimed, true);
+    assert.equal(result.reason, "heartbeat_stale");
+    await result.lease!.release();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("fresh lock is rejected without creating duplicate writer", async () => {
+  const root = await tmpRoot("fresh");
+  const lockPath = join(root, "watch.lock");
+  const configPath = join(root, ".northstar.yaml");
+  try {
+    await writeFile(lockPath, JSON.stringify({
+      pid: 111,
+      started_at: "2026-05-31T01:00:00.000Z",
+      heartbeat_at: "2026-05-31T01:00:30.000Z",
+      project_root: root,
+      config_path: configPath,
+      host: "test-host",
+    }));
+
+    const result = await acquireFileWatchWriter({
+      path: lockPath,
+      projectRoot: root,
+      configPath,
+      staleAfterSeconds: 120,
+      now: () => "2026-05-31T01:01:00.000Z",
+      isPidAlive: () => true,
+    });
+
+    assert.equal(result.acquired, false);
+    assert.equal(result.reclaimed, false);
+    assert.equal(result.reason, "fresh_writer_exists");
+    assert.equal(JSON.parse(await readFile(lockPath, "utf8")).pid, 111);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("project root mismatch rejects stale-looking lock", async () => {
+  const root = await tmpRoot("mismatch");
+  const lockPath = join(root, "watch.lock");
+  try {
+    await writeFile(lockPath, JSON.stringify({
+      pid: 111,
+      started_at: "2026-05-31T00:00:00.000Z",
+      heartbeat_at: "2026-05-31T00:00:00.000Z",
+      project_root: "/other/repo",
+      config_path: "/other/repo/.northstar.yaml",
+      host: "test-host",
+    }));
+
+    const result = await acquireFileWatchWriter({
+      path: lockPath,
+      projectRoot: root,
+      configPath: join(root, ".northstar.yaml"),
+      staleAfterSeconds: 120,
+      now: () => "2026-05-31T01:00:00.000Z",
+      isPidAlive: () => false,
+    });
+
+    assert.equal(result.acquired, false);
+    assert.equal(result.reason, "project_mismatch");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("config path mismatch rejects stale-looking lock", async () => {
+  const root = await tmpRoot("config-mismatch");
+  const lockPath = join(root, "watch.lock");
+  try {
+    await writeFile(lockPath, JSON.stringify({
+      pid: 111,
+      started_at: "2026-05-31T00:00:00.000Z",
+      heartbeat_at: "2026-05-31T00:00:00.000Z",
+      project_root: root,
+      config_path: join(root, "other.yaml"),
+      host: "test-host",
+    }));
+
+    const result = await acquireFileWatchWriter({
+      path: lockPath,
+      projectRoot: root,
+      configPath: join(root, ".northstar.yaml"),
+      staleAfterSeconds: 120,
+      now: () => "2026-05-31T01:00:00.000Z",
+      isPidAlive: () => false,
+    });
+
+    assert.equal(result.acquired, false);
+    assert.equal(result.reason, "project_mismatch");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("invalid lock is reclaimed with invalid lock reason", async () => {
+  const root = await tmpRoot("invalid");
+  const lockPath = join(root, "watch.lock");
+  try {
+    await writeFile(lockPath, "{not-json");
+
+    const result = await acquireFileWatchWriter({
+      path: lockPath,
+      projectRoot: root,
+      configPath: join(root, ".northstar.yaml"),
+      staleAfterSeconds: 120,
+      now: () => "2026-05-31T01:00:00.000Z",
+      isPidAlive: () => true,
+    });
+
+    assert.equal(result.acquired, true);
+    assert.equal(result.reclaimed, true);
+    assert.equal(result.reason, "invalid_lock_reclaimed");
+    await result.lease!.release();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("store records compact admin history for reclaimed watch locks", async () => {
+  const root = await tmpRoot("admin-history");
+  try {
+    const store = SqliteControlPlaneStore.open(join(root, "northstar.sqlite"));
+    try {
+      const result = store.appendAdminHistory({
+        eventType: "admin_watch_lock_reclaimed",
+        payload: {
+          reason: "heartbeat_stale",
+          old_pid: 111,
+          old_heartbeat_at: "2026-05-31T00:57:59.000Z",
+          new_pid: 222,
+        },
+        createdAt: "2026-05-31T01:00:00.000Z",
+      });
+
+      assert.equal(result.historyId, 1);
+      assert.deepEqual(store.listAdminHistoryForTests(), [{
+        id: 1,
+        event_type: "admin_watch_lock_reclaimed",
+        payload: {
+          reason: "heartbeat_stale",
+          old_pid: 111,
+          old_heartbeat_at: "2026-05-31T00:57:59.000Z",
+          new_pid: 222,
+        },
+        created_at: "2026-05-31T01:00:00.000Z",
+      }]);
+    } finally {
+      store.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

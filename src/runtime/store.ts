@@ -92,6 +92,31 @@ export class SqliteControlPlaneStore {
     }));
   }
 
+  appendAdminHistory(input: { eventType: string; payload: Record<string, unknown>; createdAt?: string }): { historyId: number } {
+    const result = this.db.prepare(`
+      INSERT INTO admin_history (event_type, payload_json, created_at)
+      VALUES (?, ?, ?)
+    `).run(
+      input.eventType,
+      JSON.stringify(input.payload),
+      input.createdAt ?? new Date().toISOString(),
+    );
+    return { historyId: Number(result.lastInsertRowid) };
+  }
+
+  listAdminHistoryForTests(): Array<{ id: number; event_type: string; payload: Record<string, unknown>; created_at: string }> {
+    return this.db.prepare(`
+      SELECT id, event_type, payload_json, created_at
+      FROM admin_history
+      ORDER BY id
+    `).all().map((row) => ({
+      id: row.id as number,
+      event_type: row.event_type as string,
+      payload: JSON.parse(row.payload_json as string) as Record<string, unknown>,
+      created_at: row.created_at as string,
+    }));
+  }
+
   appendHistoryAndUpdateSnapshot(
     issueId: string,
     history: HistoryEntry,
@@ -210,6 +235,13 @@ export class SqliteControlPlaneStore {
         id INTEGER PRIMARY KEY,
         issue_id TEXT NOT NULL,
         sequence INTEGER NOT NULL,
+        event_type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS admin_history (
+        id INTEGER PRIMARY KEY,
         event_type TEXT NOT NULL,
         payload_json TEXT NOT NULL,
         created_at TEXT NOT NULL
