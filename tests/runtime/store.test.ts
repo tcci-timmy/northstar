@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { SqliteControlPlaneStore } from "../../src/runtime/store.ts";
@@ -13,6 +13,19 @@ test("initialization creates exactly issues and issue_history tables", async () 
   } finally {
     store.close();
     await cleanup();
+  }
+});
+
+test("open creates parent directories for runtime database path", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-store-parent-"));
+  const dbPath = join(dir, ".northstar", "runtime", "control-plane.sqlite3");
+  const store = SqliteControlPlaneStore.open(dbPath);
+  try {
+    assert.deepEqual(store.listRuntimeTables().sort(), ["issue_history", "issues"]);
+    assert.equal((await stat(join(dir, ".northstar", "runtime"))).isDirectory(), true);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
   }
 });
 
