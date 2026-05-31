@@ -28,6 +28,12 @@ test("parses text dependency fallback", () => {
   assert.equal(parsed.source, "text");
 });
 
+test("parses hyphenated GitHub dependency markers", () => {
+  const parsed = parseIssueDependencyMetadata("Depends-On: #1\nBlocked-By: #2");
+  assert.deepEqual(parsed.dependsOn, [1, 2]);
+  assert.equal(parsed.source, "text");
+});
+
 test("deduplicates and sorts dependency ids by first appearance", () => {
   const parsed = parseIssueDependencyMetadata("Depends on: #9, #9, #2\nBlocked by: #2, #10");
   assert.deepEqual(parsed.dependsOn, [9, 2, 10]);

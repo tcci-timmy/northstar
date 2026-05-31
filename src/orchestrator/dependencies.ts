@@ -53,7 +53,7 @@ function parseFrontmatter(body: string): { dependsOn: number[]; priority: number
 function parseTextDependencies(body: string): number[] {
   const result: number[] = [];
   for (const line of body.split(/\r?\n/)) {
-    if (/^\s*(Depends on|Blocked by)\s*:/i.test(line)) {
+    if (/^\s*(Depends(?: |-)?On|Blocked(?: |-)?By)\s*:/i.test(line)) {
       result.push(...numbersFromText(line));
     }
   }

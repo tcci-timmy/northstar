@@ -88,6 +88,46 @@ test("orchestrator sends workflow-general context to domain driver", async () =>
   }
 });
 
+test("watch cycle does not start dependency-blocked ready issues", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-deps-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 1,
+      title: "Foundation",
+      body: "Build the foundation",
+      sourceUrl: "https://github.test/issues/1",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.intakeIssue({
+      issueNumber: 2,
+      title: "Dependent",
+      body: "Depends-On: #1\n\nBuild after foundation",
+      sourceUrl: "https://github.test/issues/2",
+      labels: ["northstar:ready"],
+    });
+
+    const result = await orchestrator.runCycle({ autoRelease: false, maxStarts: 2 });
+
+    assert.equal(result.effectsStarted, 1);
+    assert.equal(store.getIssue("github:1").lifecycle_state, "running");
+    assert.equal(store.getIssue("github:2").lifecycle_state, "ready");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 class CapturingDomainDriver implements DomainDriver {
   prepareInput?: Parameters<DomainDriver["prepareStage"]>[0];
 

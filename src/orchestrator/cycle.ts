@@ -14,6 +14,7 @@ import { claimAndStartRelease, claimAndStartStage, submitConfirmedRelease, submi
 import { inspectIssueSnapshot } from "./inspect.ts";
 import { emptyManualCliMetrics } from "./metrics.ts";
 import { resolveProductionWorkflowPath } from "./workflow-path.ts";
+import { scheduleReadyIssues } from "./scheduler.ts";
 
 export function createProductionOrchestrator(options: {
   store: SqliteControlPlaneStore;
@@ -235,13 +236,27 @@ export function createProductionOrchestrator(options: {
     },
 
     async runCycle(input: { autoRelease: boolean; maxStarts: number }) {
-      const active = options.store.listAllIssuesForTests().filter((snapshot) =>
+      const allIssues = options.store.listAllIssuesForTests();
+      const active = allIssues.filter((snapshot) =>
         ["ready", "running", "verifying", "verified"].includes(snapshot.lifecycle_state)
       );
+      const scheduled = scheduleReadyIssues({
+        issues: allIssues.map((snapshot) => ({
+          issueId: snapshot.issue_id,
+          number: issueNumberFromSnapshot(snapshot),
+          lifecycle: snapshot.lifecycle_state,
+          dependencies: Array.isArray(snapshot.runtime_context_json.dependencies)
+            ? snapshot.runtime_context_json.dependencies.filter((value): value is number => typeof value === "number")
+            : [],
+          priority: typeof snapshot.runtime_context_json.priority === "number" ? snapshot.runtime_context_json.priority : 0,
+        })),
+        maxStarts: input.maxStarts,
+      });
+      const startableIssueIds = new Set(scheduled.startable.map((issue) => issue.issueId));
       const historyRows = active.reduce((total, snapshot) => total + options.store.listRecentHistory(snapshot.issue_id, 20).length, 0);
       let started = 0;
       for (const snapshot of active) {
-        if (snapshot.lifecycle_state === "ready" && started < input.maxStarts) {
+        if (snapshot.lifecycle_state === "ready" && started < input.maxStarts && startableIssueIds.has(snapshot.issue_id)) {
           await this.startIssue({ issueId: snapshot.issue_id });
           started += 1;
         } else if (
