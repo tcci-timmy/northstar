@@ -15,10 +15,12 @@ export interface GitCommandRunner {
 
 export class GitOperationError extends Error {
   readonly code: string;
+  readonly retryable?: boolean;
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, options: { retryable?: boolean } = {}) {
     super(message);
     this.name = "GitOperationError";
     this.code = code;
+    this.retryable = options.retryable;
   }
 }

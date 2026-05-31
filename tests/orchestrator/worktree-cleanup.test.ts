@@ -1,0 +1,163 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import {
+  emptyCompletedWorktreeCleanupMetrics,
+  planCompletedWorktreeCleanup,
+  runCompletedWorktreeCleanup,
+} from "../../src/orchestrator/worktree-cleanup.ts";
+import { newIssueSnapshot } from "../../src/runtime/state-machine.ts";
+
+const now = "2026-05-31T10:00:00.000Z";
+const managedRoot = "/repo/.northstar/runtime/worktrees";
+
+test("plans archive cleanup for confirmed completed managed worktree", () => {
+  const plan = planCompletedWorktreeCleanup({
+    now,
+    projectRoot: "/repo",
+    worktreesDir: ".northstar/runtime/worktrees",
+    snapshot: newIssueSnapshot("issue-42", {
+      lifecycle_state: "completed",
+      worktree_path: "/repo/.northstar/runtime/worktrees/issue-42-build-report",
+    }),
+    policy: { completedWorktrees: "archive", keepLast: 0, failedOrQuarantined: "keep" },
+  });
+
+  assert.equal(plan.action, "archive");
+  assert.equal(plan.worktreePath, "/repo/.northstar/runtime/worktrees/issue-42-build-report");
+  assert.equal(
+    plan.archivePath,
+    "/repo/.northstar/runtime/archive/worktrees/issue-42-build-report-2026-05-31T10-00-00-000Z",
+  );
+  assert.equal(plan.history.event_type, "completed_worktree_cleanup_planned");
+});
+
+test("rejects cleanup planning for unmanaged completed worktree paths", () => {
+  const metrics = emptyCompletedWorktreeCleanupMetrics();
+  const plan = planCompletedWorktreeCleanup({
+    now,
+    projectRoot: "/repo",
+    worktreesDir: ".northstar/runtime/worktrees",
+    snapshot: newIssueSnapshot("issue-43", {
+      lifecycle_state: "completed",
+      worktree_path: "/tmp/issue-43-outside",
+    }),
+    policy: { completedWorktrees: "delete", keepLast: 0, failedOrQuarantined: "keep" },
+    metrics,
+  });
+
+  assert.equal(plan.action, "skip");
+  assert.equal(plan.reason, "unmanaged_worktree_path");
+  assert.equal(metrics.cleanup_failures_retryable, 1);
+  assert.equal(metrics.cleanup_completed_reversals, 0);
+  assert.equal(plan.history.event_type, "completed_worktree_cleanup_failed_retryable");
+});
+
+test("keep policy records no cleanup attempt", () => {
+  const metrics = emptyCompletedWorktreeCleanupMetrics();
+  const plan = planCompletedWorktreeCleanup({
+    now,
+    projectRoot: "/repo",
+    worktreesDir: ".northstar/runtime/worktrees",
+    snapshot: newIssueSnapshot("issue-44", {
+      lifecycle_state: "completed",
+      worktree_path: "/repo/.northstar/runtime/worktrees/issue-44-keep-me",
+    }),
+    policy: { completedWorktrees: "keep", keepLast: 0, failedOrQuarantined: "keep" },
+    metrics,
+  });
+
+  assert.equal(plan.action, "keep");
+  assert.equal(metrics.completed_worktree_cleanup_attempts, 0);
+  assert.equal(metrics.completed_worktrees_archived_or_deleted, 0);
+  assert.equal(plan.history.event_type, "completed_worktree_cleanup_kept");
+});
+
+test("cleanup failure records retryable history without reversing completed lifecycle", async () => {
+  const metrics = emptyCompletedWorktreeCleanupMetrics();
+  const snapshot = newIssueSnapshot("issue-45", {
+    lifecycle_state: "completed",
+    worktree_path: "/repo/.northstar/runtime/worktrees/issue-45-fails",
+  });
+
+  const result = await runCompletedWorktreeCleanup({
+    now,
+    snapshot,
+    plan: planCompletedWorktreeCleanup({
+      now,
+      projectRoot: "/repo",
+      worktreesDir: ".northstar/runtime/worktrees",
+      snapshot,
+      policy: { completedWorktrees: "archive", keepLast: 0, failedOrQuarantined: "keep" },
+    }),
+    cleanup: {
+      archiveManagedWorktree: async () => {
+        throw new Error("device busy");
+      },
+      deleteManagedWorktree: async () => assert.fail("delete should not run"),
+    },
+    metrics,
+  });
+
+  assert.equal(result.snapshot.lifecycle_state, "completed");
+  assert.equal(result.history.event_type, "completed_worktree_cleanup_failed_retryable");
+  assert.equal(result.history.payload.retryable, true);
+  assert.equal(metrics.completed_worktree_cleanup_attempts, 1);
+  assert.equal(metrics.cleanup_failures_retryable, 1);
+  assert.equal(metrics.cleanup_completed_reversals, 0);
+});
+
+test("cleanup plans only after confirmed completed lifecycle", () => {
+  const metrics = emptyCompletedWorktreeCleanupMetrics();
+  const plan = planCompletedWorktreeCleanup({
+    now,
+    projectRoot: "/repo",
+    worktreesDir: ".northstar/runtime/worktrees",
+    snapshot: newIssueSnapshot("issue-46", {
+      lifecycle_state: "verified",
+      worktree_path: "/repo/.northstar/runtime/worktrees/issue-46-not-done",
+    }),
+    policy: { completedWorktrees: "archive", keepLast: 0, failedOrQuarantined: "keep" },
+    metrics,
+  });
+
+  assert.equal(plan.action, "skip");
+  assert.equal(plan.reason, "lifecycle_not_completed");
+  assert.equal(metrics.completed_worktree_cleanup_attempts, 0);
+  assert.equal(metrics.completed_worktrees_archived_or_deleted, 0);
+  assert.equal(metrics.cleanup_completed_reversals, 0);
+});
+
+test("delete cleanup increments archived or deleted metric and preserves completed state", async () => {
+  const metrics = emptyCompletedWorktreeCleanupMetrics();
+  const snapshot = newIssueSnapshot("issue-47", {
+    lifecycle_state: "completed",
+    worktree_path: "/repo/.northstar/runtime/worktrees/issue-47-delete",
+  });
+  let deletedPath = "";
+
+  const result = await runCompletedWorktreeCleanup({
+    now,
+    snapshot,
+    plan: planCompletedWorktreeCleanup({
+      now,
+      projectRoot: "/repo",
+      worktreesDir: ".northstar/runtime/worktrees",
+      snapshot,
+      policy: { completedWorktrees: "delete", keepLast: 0, failedOrQuarantined: "keep" },
+    }),
+    cleanup: {
+      archiveManagedWorktree: async () => assert.fail("archive should not run"),
+      deleteManagedWorktree: async (input) => {
+        deletedPath = input.worktreePath;
+      },
+    },
+    metrics,
+  });
+
+  assert.equal(deletedPath, "/repo/.northstar/runtime/worktrees/issue-47-delete");
+  assert.equal(result.snapshot.lifecycle_state, "completed");
+  assert.equal(metrics.completed_worktree_cleanup_attempts, 1);
+  assert.equal(metrics.completed_worktrees_archived_or_deleted, 1);
+  assert.equal(metrics.cleanup_completed_reversals, 0);
+});

@@ -1,3 +1,4 @@
+import { mkdir, rename, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 
 import { redactSecrets } from "../../runtime/redaction.ts";
@@ -70,12 +71,46 @@ export class SoftwareDevWorktreeOperator {
     return { pushed: true, commit_sha: await this.readCommit(input.worktreePath, "HEAD") };
   }
 
+  async archiveManagedWorktree(input: { worktreePath: string; archivePath: string }): Promise<{ archived: true; archivePath: string }> {
+    this.assertManagedWorktreePath(input.worktreePath);
+    this.assertArchivePath(input.archivePath);
+    try {
+      await mkdir(resolve(this.options.projectRoot, ".northstar/runtime/archive/worktrees"), { recursive: true });
+      await rename(input.worktreePath, input.archivePath);
+      return { archived: true, archivePath: input.archivePath };
+    } catch (error) {
+      throw new GitOperationError("WORKTREE_ARCHIVE_FAILED", redactSecrets(errorMessage(error)), { retryable: true });
+    }
+  }
+
+  async deleteManagedWorktree(input: { worktreePath: string }): Promise<{ deleted: true }> {
+    this.assertManagedWorktreePath(input.worktreePath);
+    try {
+      await rm(input.worktreePath, { recursive: true });
+      return { deleted: true };
+    } catch (error) {
+      throw new GitOperationError("WORKTREE_DELETE_FAILED", redactSecrets(errorMessage(error)), { retryable: true });
+    }
+  }
+
   private async readCommit(worktreePath: string, ref: string): Promise<string> {
     const result = await this.options.runCommand(gitCommand(["-C", worktreePath, "rev-parse", ref]));
     if (result.exitCode !== 0) {
       throw new GitOperationError("WORKTREE_GIT_FAILED", redactSecrets(result.stderr));
     }
     return result.stdout.trim();
+  }
+
+  private assertManagedWorktreePath(path: string): void {
+    if (!isPathInside(resolve(this.options.projectRoot, this.options.worktreesDir), path)) {
+      throw new GitOperationError("WORKTREE_UNMANAGED_PATH", "Worktree path is outside the managed worktrees directory");
+    }
+  }
+
+  private assertArchivePath(path: string): void {
+    if (!isPathInside(resolve(this.options.projectRoot, ".northstar/runtime/archive/worktrees"), path)) {
+      throw new GitOperationError("WORKTREE_ARCHIVE_PATH_UNSAFE", "Archive path is outside the managed archive directory");
+    }
   }
 }
 
@@ -99,4 +134,14 @@ function gitCommand(args: string[]): GitCommand {
   const spec = commandSpec("git", args)
   const [command, ...safeArgs] = spec.argv;
   return { command, args: safeArgs };
+}
+
+function isPathInside(root: string, path: string): boolean {
+  const resolvedRoot = resolve(root);
+  const resolvedPath = resolve(path);
+  return resolvedPath.startsWith(`${resolvedRoot}/`) && resolvedPath !== resolvedRoot;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
