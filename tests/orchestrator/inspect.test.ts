@@ -34,3 +34,36 @@ test("inspect issue exposes runtime github project and recovery fields", () => {
   assert.equal(model.cleanup_backlog, 1);
   assert.match(model.recovery_suggestion, /retryable effect/);
 });
+
+test("inspect issue reflects production project fields pr shape release metadata and redacts retryable history", () => {
+  const model = inspectIssueSnapshot({
+    issue_id: "github:99",
+    source: "github",
+    external_id: "99",
+    title: "Production inspect",
+    body: "body",
+    lifecycle_state: "completed",
+    runtime_context_json: {
+      pr: { prNumber: 44, prUrl: "https://github.com/owner/repo/pull/44" },
+      release: { merge_sha: "merge-sha-44" },
+      current_stage: "release",
+      child_runs: [],
+    },
+    updated_at: "2026-05-31T01:00:00.000Z",
+  }, [
+    {
+      event_type: "effect_failed_retryable",
+      payload: {
+        reason: "GitHub failed with github_pat_SECRETSECRETSECRETSECRETSECRET",
+        token: "github_pat_SECRETSECRETSECRETSECRETSECRET",
+      },
+    },
+  ]);
+
+  assert.equal(model.project_lifecycle, "completed");
+  assert.equal(model.project_status, "Done");
+  assert.equal(model.pr_url, "https://github.com/owner/repo/pull/44");
+  assert.equal(model.merge_sha, "merge-sha-44");
+  assert.doesNotMatch(JSON.stringify(model), /github_pat_SECRET/);
+  assert.match(JSON.stringify(model.retryable_effects), /\[REDACTED\]/);
+});

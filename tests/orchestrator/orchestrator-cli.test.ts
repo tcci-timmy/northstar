@@ -47,6 +47,49 @@ test("manual orchestrator runs one issue from intake to completed", async () => 
   }
 });
 
+test("orchestrator sends rich verifier progress to PR observability", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-pr-progress-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const prProgressCalls: unknown[] = [];
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability: {
+        async trySyncIssueProgress() {
+          return { status: "success", mutates_lifecycle: false };
+        },
+        async syncPrProgress(input) {
+          prProgressCalls.push(input);
+        },
+      },
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 111,
+      title: "PR progress",
+      body: "Body",
+      sourceUrl: "https://github.test/issues/111",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.startIssue({ issueId: "github:111" });
+    await orchestrator.reconcileIssue({ issueId: "github:111" });
+
+    assert.equal(prProgressCalls.length, 1);
+    assert.match(JSON.stringify(prProgressCalls[0]), /verifierEvidence/);
+    assert.match(JSON.stringify(prProgressCalls[0]), /commandsPassed/);
+    assert.match(JSON.stringify(prProgressCalls[0]), /releaseReadiness/);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("orchestrator sends workflow-general context to domain driver", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-context-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));

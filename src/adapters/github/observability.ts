@@ -61,7 +61,7 @@ export class GitHubObservabilityAdapter {
         projection_target: "github_observability",
         status: "success",
         mutates_lifecycle: false,
-        payload: input,
+        payload: redactedIssueProgressPayload(input),
       };
     } catch (error) {
       return {
@@ -69,7 +69,7 @@ export class GitHubObservabilityAdapter {
           "github_observability",
           redactShortTokens(error instanceof Error ? error.message : String(error)),
           addSeconds(this.now(), this.retryDelaySeconds),
-          { payload: input },
+          { payload: redactedIssueProgressPayload(input) },
         ),
         mutates_lifecycle: false,
       };
@@ -232,4 +232,13 @@ function redactedProjectionPayload(
     ...input,
     ...(metrics === undefined ? {} : { metrics }),
   });
+}
+
+function redactedIssueProgressPayload(input: {
+  issueNumber: number;
+  lifecycleState: string;
+  comment: string;
+  statusMarkdown: string;
+}): Record<string, unknown> {
+  return redactSecrets(input);
 }

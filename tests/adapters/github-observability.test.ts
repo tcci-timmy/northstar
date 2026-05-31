@@ -105,6 +105,48 @@ test("projection failure is retryable and does not mutate lifecycle", async () =
   assert.doesNotMatch(result.last_error, /ghp_secret/);
 });
 
+test("projection failure redacts issue progress payload", async () => {
+  const adapter = new GitHubObservabilityAdapter({
+    repo: "owner/repo",
+    token: "ghp_token",
+    fetch: async () => new Response("failed", { status: 500 }),
+    now: () => "2026-05-30T00:00:00.000Z",
+  });
+
+  const result = await adapter.trySyncIssueProgress({
+    issueNumber: 5,
+    lifecycleState: "running",
+    comment: "comment github_pat_SECRETSECRETSECRETSECRETSECRET",
+    statusMarkdown: "state github_pat_SECRETSECRETSECRETSECRETSECRET",
+  });
+
+  assert.equal(result.status, "failed");
+  assert.doesNotMatch(JSON.stringify(result.payload), /github_pat_SECRET/);
+  assert.match(JSON.stringify(result.payload), /\[REDACTED\]/);
+});
+
+test("projection success redacts issue progress payload", async () => {
+  const adapter = new GitHubObservabilityAdapter({
+    repo: "owner/repo",
+    token: "ghp_token",
+    fetch: async (url, init) => {
+      if (String(url).endsWith("/issues/5") && init?.method === "GET") return jsonResponse({ body: "body" });
+      return jsonResponse({});
+    },
+  });
+
+  const result = await adapter.trySyncIssueProgress({
+    issueNumber: 5,
+    lifecycleState: "running",
+    comment: "comment github_pat_SECRETSECRETSECRETSECRETSECRET",
+    statusMarkdown: "state github_pat_SECRETSECRETSECRETSECRETSECRET",
+  });
+
+  assert.equal(result.status, "success");
+  assert.doesNotMatch(JSON.stringify(result.payload), /github_pat_SECRET/);
+  assert.match(JSON.stringify(result.payload), /\[REDACTED\]/);
+});
+
 test("issue progress uses fallback label and replaces existing status marker", async () => {
   const patches: unknown[] = [];
   const adapter = new GitHubObservabilityAdapter({

@@ -185,7 +185,13 @@ export function createProductionOrchestrator(options: {
       });
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
       await syncIssueProgress(options.observability, result.snapshot, options.now(), `Verification passed for PR #${pr.prNumber}`);
-      await syncPrProgress(options.observability, pr.prNumber, `Northstar verifier passed for ${input.issueId}`);
+      await syncPrProgress(options.observability, {
+        prNumber: pr.prNumber,
+        body: `Northstar verifier passed for ${input.issueId}`,
+        verifierEvidence: `Verifier artifact accepted for ${input.issueId}`,
+        commandsPassed: ["worker artifact recorded", "verifier artifact accepted"],
+        releaseReadiness: "Ready for release after verifier approval",
+      });
       await syncProjectProjection(options.observability, manual, options.store, result.snapshot, workflow, options.projectId);
       manual.manual_cli_verified_issues += result.snapshot.lifecycle_state === "verified" ? 1 : 0;
       return result.snapshot;
@@ -324,7 +330,14 @@ export interface ProductionObservability {
     comment: string;
     statusMarkdown: string;
   }): Promise<{ status?: string; mutates_lifecycle?: boolean } | unknown>;
-  syncPrProgress?(input: { prNumber: number; body: string }): Promise<void>;
+  syncPrProgress?(input: {
+    prNumber: number;
+    body: string;
+    verifierEvidence?: string;
+    commandsPassed?: string[];
+    browserEvidence?: string;
+    releaseReadiness?: string;
+  }): Promise<void>;
   syncProjectFields?(input: { issueNumber: number; lifecycleState: string; projectId?: string; fields?: Record<string, unknown> }): Promise<unknown>;
 }
 
@@ -377,11 +390,17 @@ async function syncIssueProgress(
 
 async function syncPrProgress(
   observability: ProductionObservability | undefined,
-  prNumber: number,
-  body: string,
+  input: {
+    prNumber: number;
+    body: string;
+    verifierEvidence?: string;
+    commandsPassed?: string[];
+    browserEvidence?: string;
+    releaseReadiness?: string;
+  },
 ): Promise<void> {
   if (!observability?.syncPrProgress) return;
-  await ignoreProjectionFailure(() => observability.syncPrProgress!({ prNumber, body }));
+  await ignoreProjectionFailure(() => observability.syncPrProgress!(input));
 }
 
 async function syncProjectProjection(
