@@ -56,7 +56,8 @@ export function planCompletedWorktreeCleanup(input: {
   completedWorktreeAgeRank?: number;
   metrics?: CompletedWorktreeCleanupMetrics;
 }): CompletedWorktreeCleanupPlan {
-  if (input.snapshot.lifecycle_state !== "completed") {
+  const cleanupLifecycle = input.snapshot.lifecycle_state;
+  if (!isCleanupLifecycle(cleanupLifecycle)) {
     return skipPlan(input.now, "lifecycle_not_completed");
   }
 
@@ -70,36 +71,47 @@ export function planCompletedWorktreeCleanup(input: {
     return failedRetryablePlan(input.now, worktreePath, "unmanaged_worktree_path");
   }
 
-  if (input.policy.completedWorktrees === "keep") {
+  const policy = cleanupLifecycle === "completed"
+    ? input.policy.completedWorktrees
+    : input.policy.failedOrQuarantined;
+
+  if (policy === "keep") {
     return {
       action: "keep",
-      reason: "policy_keep",
+      reason: cleanupLifecycle === "completed" ? "policy_keep" : "failed_or_quarantined_policy_keep",
       history: history(input.now, "completed_worktree_cleanup_kept", {
         worktree_path: worktreePath,
-        policy: input.policy.completedWorktrees,
+        lifecycle_state: cleanupLifecycle,
+        policy,
       }),
     };
   }
 
-  if (typeof input.completedWorktreeAgeRank === "number" && input.completedWorktreeAgeRank < input.policy.keepLast) {
+  if (
+    cleanupLifecycle === "completed"
+    && typeof input.completedWorktreeAgeRank === "number"
+    && input.completedWorktreeAgeRank < input.policy.keepLast
+  ) {
     return {
       action: "keep",
       reason: "within_keep_last",
       history: history(input.now, "completed_worktree_cleanup_kept", {
         worktree_path: worktreePath,
-        policy: input.policy.completedWorktrees,
+        lifecycle_state: cleanupLifecycle,
+        policy,
         keep_last: input.policy.keepLast,
       }),
     };
   }
 
-  if (input.policy.completedWorktrees === "delete") {
+  if (policy === "delete") {
     return {
       action: "delete",
       worktreePath,
       history: history(input.now, "completed_worktree_cleanup_planned", {
         action: "delete",
         worktree_path: worktreePath,
+        lifecycle_state: cleanupLifecycle,
       }),
     };
   }
@@ -116,6 +128,7 @@ export function planCompletedWorktreeCleanup(input: {
     history: history(input.now, "completed_worktree_cleanup_planned", {
       action: "archive",
       worktree_path: worktreePath,
+      lifecycle_state: cleanupLifecycle,
     }),
   };
 }
@@ -128,7 +141,7 @@ export async function runCompletedWorktreeCleanup(input: {
   metrics?: CompletedWorktreeCleanupMetrics;
 }): Promise<{ snapshot: IssueSnapshot; history: HistoryEntry }> {
   const snapshot = cloneSnapshot(input.snapshot);
-  if (snapshot.lifecycle_state !== "completed") {
+  if (!isCleanupLifecycle(snapshot.lifecycle_state)) {
     return { snapshot, history: skipPlan(input.now, "lifecycle_not_completed").history };
   }
 
@@ -196,6 +209,10 @@ function isManagedPath(root: string, path: string): boolean {
   const resolvedRoot = resolve(root);
   const resolvedPath = resolve(path);
   return resolvedPath.startsWith(`${resolvedRoot}/`) && resolvedPath !== resolvedRoot;
+}
+
+function isCleanupLifecycle(value: IssueSnapshot["lifecycle_state"]): boolean {
+  return value === "completed" || value === "failed" || value === "quarantined";
 }
 
 function archiveTimestamp(now: string): string {

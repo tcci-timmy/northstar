@@ -161,3 +161,74 @@ test("delete cleanup increments archived or deleted metric and preserves complet
   assert.equal(metrics.completed_worktrees_archived_or_deleted, 1);
   assert.equal(metrics.cleanup_completed_reversals, 0);
 });
+
+test("failed lifecycle follows failedOrQuarantined keep policy with compact history", () => {
+  const metrics = emptyCompletedWorktreeCleanupMetrics();
+  const plan = planCompletedWorktreeCleanup({
+    now,
+    projectRoot: "/repo",
+    worktreesDir: ".northstar/runtime/worktrees",
+    snapshot: newIssueSnapshot("issue-48", {
+      lifecycle_state: "failed",
+      worktree_path: `${managedRoot}/issue-48-failed`,
+    }),
+    policy: { completedWorktrees: "archive", keepLast: 0, failedOrQuarantined: "keep" },
+    metrics,
+  });
+
+  assert.equal(plan.action, "keep");
+  assert.equal(plan.reason, "failed_or_quarantined_policy_keep");
+  assert.deepEqual(plan.history.payload, {
+    worktree_path: `${managedRoot}/issue-48-failed`,
+    lifecycle_state: "failed",
+    policy: "keep",
+  });
+  assert.equal(metrics.completed_worktree_cleanup_attempts, 0);
+  assert.equal(metrics.cleanup_completed_reversals, 0);
+});
+
+test("quarantined lifecycle follows failedOrQuarantined archive policy and remains quarantined", async () => {
+  const metrics = emptyCompletedWorktreeCleanupMetrics();
+  const snapshot = newIssueSnapshot("issue-49", {
+    lifecycle_state: "quarantined",
+    worktree_path: `${managedRoot}/issue-49-quarantined`,
+  });
+  const plan = planCompletedWorktreeCleanup({
+    now,
+    projectRoot: "/repo",
+    worktreesDir: ".northstar/runtime/worktrees",
+    snapshot,
+    policy: { completedWorktrees: "delete", keepLast: 0, failedOrQuarantined: "archive" },
+    metrics,
+  });
+
+  assert.equal(plan.action, "archive");
+  assert.equal(plan.worktreePath, `${managedRoot}/issue-49-quarantined`);
+  assert.equal(
+    plan.archivePath,
+    "/repo/.northstar/runtime/archive/worktrees/issue-49-quarantined-2026-05-31T10-00-00-000Z",
+  );
+
+  let archivedFrom = "";
+  let archivedTo = "";
+  const result = await runCompletedWorktreeCleanup({
+    now,
+    snapshot,
+    plan,
+    cleanup: {
+      archiveManagedWorktree: async (input) => {
+        archivedFrom = input.worktreePath;
+        archivedTo = input.archivePath;
+      },
+      deleteManagedWorktree: async () => assert.fail("delete should not run"),
+    },
+    metrics,
+  });
+
+  assert.equal(archivedFrom, `${managedRoot}/issue-49-quarantined`);
+  assert.equal(archivedTo, "/repo/.northstar/runtime/archive/worktrees/issue-49-quarantined-2026-05-31T10-00-00-000Z");
+  assert.equal(result.snapshot.lifecycle_state, "quarantined");
+  assert.equal(metrics.completed_worktree_cleanup_attempts, 1);
+  assert.equal(metrics.completed_worktrees_archived_or_deleted, 1);
+  assert.equal(metrics.cleanup_completed_reversals, 0);
+});
