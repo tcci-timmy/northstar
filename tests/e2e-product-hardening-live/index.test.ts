@@ -8,9 +8,19 @@ import {
 import {
   assertProductHardeningMetrics,
   emptyProductHardeningMetrics,
+  finalizeProductHardeningMetrics,
   formatProductHardeningSummary,
 } from "./metrics.ts";
-import { runProductHardeningLiveE2E } from "./harness.ts";
+import {
+  createProductHardeningIssuePlan,
+  productHardeningEvidenceRoot,
+  productHardeningProjectReadBackFields,
+  runProductHardeningLiveE2E,
+  writeProductHardeningConsumerConfig,
+} from "./harness.ts";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 test("product hardening live E2E clear-skips without live flag", (t) => {
   if (!productHardeningLiveEnabled()) {
@@ -45,6 +55,71 @@ test("metrics assertion rejects smoke-only or fake live paths", () => {
   assert.throws(() => assertProductHardeningMetrics(metrics), /live_smoke_only must equal 0/);
 });
 
+test("offline harness plan is one five-issue dependency graph", () => {
+  const plan = createProductHardeningIssuePlan("unit-run");
+
+  assert.deepEqual(plan.map((issue) => issue.key), ["A", "B", "C", "D", "E"]);
+  assert.deepEqual(plan.map((issue) => [issue.key, issue.dependsOn]), [
+    ["A", []],
+    ["B", ["A"]],
+    ["C", ["A"]],
+    ["D", ["B", "C"]],
+    ["E", ["D"]],
+  ]);
+  assert.equal(new Set(plan.map((issue) => issue.consumerRunId)).size, 1);
+});
+
+test("offline harness writes one consumer config with capacity two and Project sync", async () => {
+  const root = await mkdtemp(join(tmpdir(), "northstar-product-hardening-config-"));
+  try {
+    await writeProductHardeningConsumerConfig({
+      consumerRoot: root,
+      repo: "owner/repo",
+      projectId: "PVT_kwDOExample",
+    });
+    const config = await readFile(join(root, ".northstar.yaml"), "utf8");
+
+    assert.match(config, /runtime:\n(?:.*\n)*?  development_capacity: 2/);
+    assert.match(config, /github:\n(?:.*\n)*?  project:\n(?:.*\n)*?    enabled: true\n(?:.*\n)*?    project_id: PVT_kwDOExample/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("offline harness evidence path is under the consumer runtime root", () => {
+  const root = join(tmpdir(), "consumer-root");
+
+  assert.equal(
+    productHardeningEvidenceRoot(root),
+    join(root, ".northstar/runtime/evidence/product-hardening-live"),
+  );
+});
+
+test("offline harness requires independent Project field read-back", () => {
+  assert.deepEqual(productHardeningProjectReadBackFields, [
+    "Northstar Lifecycle",
+    "Status",
+    "PR URL",
+    "Merge SHA",
+  ]);
+});
+
+test("offline harness keeps smoke-only set until real live assertions complete", () => {
+  const metrics = emptyProductHardeningMetrics();
+
+  assert.equal(metrics.live_smoke_only, 1);
+  assert.throws(
+    () => finalizeProductHardeningMetrics(metrics, {
+      runtimeFlowComplete: true,
+      projectReadBackComplete: false,
+      browserEvidenceComplete: true,
+      runtimeHistoryMetricsComplete: true,
+    }),
+    /live_smoke_only cannot be cleared/,
+  );
+  assert.equal(metrics.live_smoke_only, 1);
+});
+
 test("metrics summary includes every required product hardening metric", () => {
   const summary = formatProductHardeningSummary(emptyProductHardeningMetrics());
 
@@ -60,11 +135,11 @@ test("metrics summary includes every required product hardening metric", () => {
     "github_project_status_mismatches",
     "live_browser_tests_passed",
     "live_secret_leaks",
-    "live_smoke_only",
     "fake_production_path_used",
   ]) {
     assert.match(summary, new RegExp(`${key}=0`));
   }
+  assert.match(summary, /live_smoke_only=1/);
 });
 
 test("live harness refuses to fake acceptance when live config is incomplete", async () => {

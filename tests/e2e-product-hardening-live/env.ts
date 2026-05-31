@@ -3,6 +3,7 @@ export interface ProductHardeningLiveEnv {
   projectId: string;
   token: string;
   sdkCredentialsAvailable: boolean;
+  browserBin?: string;
 }
 
 export function productHardeningLiveEnabled(env: Record<string, string | undefined> = process.env): boolean {
@@ -30,6 +31,7 @@ export function requireProductHardeningLiveEnv(env: Record<string, string | unde
     projectId: env.NORTHSTAR_LIVE_GITHUB_PROJECT_ID ?? "",
     token: env.GITHUB_TOKEN ?? "",
     sdkCredentialsAvailable,
+    browserBin: env.NORTHSTAR_BROWSER_BIN,
   };
 }
 

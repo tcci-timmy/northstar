@@ -31,7 +31,10 @@ const metricKeys = [
 ] as const satisfies ReadonlyArray<keyof ProductHardeningMetrics>;
 
 export function emptyProductHardeningMetrics(): ProductHardeningMetrics {
-  return Object.fromEntries(metricKeys.map((key) => [key, 0])) as unknown as ProductHardeningMetrics;
+  return {
+    ...Object.fromEntries(metricKeys.map((key) => [key, 0])),
+    live_smoke_only: 1,
+  } as unknown as ProductHardeningMetrics;
 }
 
 export function formatProductHardeningSummary(metrics: ProductHardeningMetrics): string {
@@ -52,6 +55,28 @@ export function assertProductHardeningMetrics(metrics: ProductHardeningMetrics):
   assertEquals(metrics, "live_secret_leaks", 0);
   assertEquals(metrics, "live_smoke_only", 0);
   assertEquals(metrics, "fake_production_path_used", 0);
+}
+
+export function finalizeProductHardeningMetrics(
+  metrics: ProductHardeningMetrics,
+  gates: {
+    runtimeFlowComplete: boolean;
+    projectReadBackComplete: boolean;
+    browserEvidenceComplete: boolean;
+    runtimeHistoryMetricsComplete: boolean;
+  },
+): ProductHardeningMetrics {
+  if (
+    !gates.runtimeFlowComplete ||
+    !gates.projectReadBackComplete ||
+    !gates.browserEvidenceComplete ||
+    !gates.runtimeHistoryMetricsComplete
+  ) {
+    metrics.live_smoke_only = 1;
+    throw new Error("live_smoke_only cannot be cleared until runtime flow, Project read-back, browser evidence, and runtime history metrics complete");
+  }
+  metrics.live_smoke_only = 0;
+  return metrics;
 }
 
 function assertAtLeast(metrics: ProductHardeningMetrics, key: keyof ProductHardeningMetrics, expected: number): void {
