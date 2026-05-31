@@ -156,6 +156,8 @@ function renderConfigDraft({ githubRepo, defaultBranch }) {
     "  sync:",
     "    enabled: true",
     "    retry_backoff_seconds: [60, 300]",
+    "  project:",
+    "    enabled: false",
     "git:",
     `  base_branch: ${defaultBranch}`,
     "  worktrees_dir: .northstar/runtime/worktrees",

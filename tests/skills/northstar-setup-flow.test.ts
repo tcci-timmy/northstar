@@ -18,6 +18,7 @@ test("setup flow creates config draft and requires project confirmation", async 
   assert.equal(result.canWriteConfig, false);
   assert.equal(result.canMutateProject, false);
   assert.match(result.configDraft, /github:\n  repo: owner\/app/);
+  assert.match(result.configDraft, /project:\n    enabled: false/);
 });
 
 test("setup flow returns labels, project plan, doctor commands, and confirmation-gated mutations", async () => {
