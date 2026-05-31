@@ -128,6 +128,86 @@ test("watch cycle does not start dependency-blocked ready issues", async () => {
   }
 });
 
+test("watch cycle defers new starts after reconciling in-flight work", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-phase-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 1,
+      title: "First",
+      body: "Build first",
+      sourceUrl: "https://github.test/issues/1",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.intakeIssue({
+      issueNumber: 2,
+      title: "Second",
+      body: "Build second",
+      sourceUrl: "https://github.test/issues/2",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.startIssue({ issueId: "github:1" });
+
+    const result = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+
+    assert.equal(result.effectsStarted, 0);
+    assert.equal(store.getIssue("github:1").lifecycle_state, "verified");
+    assert.equal(store.getIssue("github:2").lifecycle_state, "ready");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("watch cycle retries release_pending issues", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-release-pending-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 1,
+      title: "Release retry",
+      body: "Build release retry",
+      sourceUrl: "https://github.test/issues/1",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.startIssue({ issueId: "github:1" });
+    await orchestrator.reconcileIssue({ issueId: "github:1" });
+    await orchestrator.releaseIssue({ issueId: "github:1", autoRelease: true });
+    const completed = store.getIssue("github:1");
+    store.appendHistoryBatchAndUpdateSnapshot("github:1", [], {
+      ...completed,
+      lifecycle_state: "release_pending",
+    });
+
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+
+    assert.equal(store.getIssue("github:1").lifecycle_state, "completed");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 class CapturingDomainDriver implements DomainDriver {
   prepareInput?: Parameters<DomainDriver["prepareStage"]>[0];
 

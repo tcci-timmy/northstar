@@ -190,20 +190,23 @@ export function createProductionOrchestrator(options: {
       const pr = snapshot.runtime_context_json.pr as { prNumber: number } | undefined;
       if (!pr) throw new Error(`Issue ${input.issueId} does not have PR metadata`);
 
-      let result = claimAndStartRelease({
-        snapshot,
-        workflow,
-        roleName: releaseRoleName(workflow),
-        leaseId: `lease-release-${input.issueId}`,
-        rootSessionId: `root-release-${input.issueId}`,
-        now: options.now(),
-        ttlSeconds: options.leaseTimeoutSeconds,
-      });
-      snapshot = result.snapshot;
-      options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, snapshot);
-      manual.manual_cli_owner_leases_claimed += 1;
-      manual.manual_cli_root_sessions_started += 1;
-      manual.manual_cli_releases_started += 1;
+      let result;
+      if (snapshot.lifecycle_state !== "release_pending") {
+        result = claimAndStartRelease({
+          snapshot,
+          workflow,
+          roleName: releaseRoleName(workflow),
+          leaseId: `lease-release-${input.issueId}`,
+          rootSessionId: `root-release-${input.issueId}`,
+          now: options.now(),
+          ttlSeconds: options.leaseTimeoutSeconds,
+        });
+        snapshot = result.snapshot;
+        options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, snapshot);
+        manual.manual_cli_owner_leases_claimed += 1;
+        manual.manual_cli_root_sessions_started += 1;
+        manual.manual_cli_releases_started += 1;
+      }
 
       const release = await options.domain.releaseVerifiedItem({
         ...domainContext({
@@ -238,34 +241,44 @@ export function createProductionOrchestrator(options: {
     async runCycle(input: { autoRelease: boolean; maxStarts: number }) {
       const allIssues = options.store.listAllIssuesForTests();
       const active = allIssues.filter((snapshot) =>
-        ["ready", "running", "verifying", "verified"].includes(snapshot.lifecycle_state)
+        ["ready", "running", "verifying", "verified", "release_pending"].includes(snapshot.lifecycle_state)
       );
-      const scheduled = scheduleReadyIssues({
-        issues: allIssues.map((snapshot) => ({
-          issueId: snapshot.issue_id,
-          number: issueNumberFromSnapshot(snapshot),
-          lifecycle: snapshot.lifecycle_state,
-          dependencies: Array.isArray(snapshot.runtime_context_json.dependencies)
-            ? snapshot.runtime_context_json.dependencies.filter((value): value is number => typeof value === "number")
-            : [],
-          priority: typeof snapshot.runtime_context_json.priority === "number" ? snapshot.runtime_context_json.priority : 0,
-        })),
-        maxStarts: input.maxStarts,
-      });
-      const startableIssueIds = new Set(scheduled.startable.map((issue) => issue.issueId));
       const historyRows = active.reduce((total, snapshot) => total + options.store.listRecentHistory(snapshot.issue_id, 20).length, 0);
-      let started = 0;
+      let progressed = false;
+
       for (const snapshot of active) {
-        if (snapshot.lifecycle_state === "ready" && started < input.maxStarts && startableIssueIds.has(snapshot.issue_id)) {
-          await this.startIssue({ issueId: snapshot.issue_id });
-          started += 1;
-        } else if (
+        if (
           (snapshot.lifecycle_state === "running" || snapshot.lifecycle_state === "verifying") &&
           snapshot.runtime_context_json.child_runs?.some((run) => run.role === roleNameForStage(workflow, currentStageName(snapshot, workflow)))
         ) {
           await this.reconcileIssue({ issueId: snapshot.issue_id });
-        } else if (snapshot.lifecycle_state === "verified" && input.autoRelease) {
+          progressed = true;
+        } else if ((snapshot.lifecycle_state === "verified" || snapshot.lifecycle_state === "release_pending") && input.autoRelease) {
           await this.releaseIssue({ issueId: snapshot.issue_id, autoRelease: true });
+          progressed = true;
+        }
+      }
+
+      let started = 0;
+      if (!progressed) {
+        const scheduled = scheduleReadyIssues({
+          issues: allIssues.map((snapshot) => ({
+            issueId: snapshot.issue_id,
+            number: issueNumberFromSnapshot(snapshot),
+            lifecycle: snapshot.lifecycle_state,
+            dependencies: Array.isArray(snapshot.runtime_context_json.dependencies)
+              ? snapshot.runtime_context_json.dependencies.filter((value): value is number => typeof value === "number")
+              : [],
+            priority: typeof snapshot.runtime_context_json.priority === "number" ? snapshot.runtime_context_json.priority : 0,
+          })),
+          maxStarts: input.maxStarts,
+        });
+        const startableIssueIds = new Set(scheduled.startable.map((issue) => issue.issueId));
+        for (const snapshot of active) {
+          if (snapshot.lifecycle_state === "ready" && started < input.maxStarts && startableIssueIds.has(snapshot.issue_id)) {
+            await this.startIssue({ issueId: snapshot.issue_id });
+            started += 1;
+          }
         }
       }
       return {
