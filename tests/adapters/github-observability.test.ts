@@ -30,6 +30,60 @@ test("issue observability syncs state label, progress comment, and body marker",
   assert.equal(requests.some((item) => item.method === "PATCH" && JSON.stringify(item.body).includes("northstar-status")), true);
 });
 
+test("issue observability upserts one status marker and bounds progress comments", async () => {
+  const comments: unknown[] = [];
+  const patches: unknown[] = [];
+  const adapter = new GitHubObservabilityAdapter({
+    repo: "owner/repo",
+    token: "ghp_token",
+    fetch: async (url, init) => {
+      if (String(url).endsWith("/issues/7/comments")) comments.push(JSON.parse(String(init?.body)));
+      if (String(url).endsWith("/issues/7") && init?.method === "PATCH") patches.push(JSON.parse(String(init?.body)));
+      if (String(url).endsWith("/issues/7") && init?.method === "GET") {
+        return jsonResponse({ body: "<!-- northstar-status -->\nold\n<!-- /northstar-status -->\n\nbody" });
+      }
+      return jsonResponse({});
+    },
+  });
+
+  const significantTransitions = ["ready", "running", "completed"];
+  const retryableFailures = ["projection failed"];
+
+  for (const lifecycleState of significantTransitions) {
+    await adapter.syncIssueProgress({
+      issueNumber: 7,
+      lifecycleState,
+      comment: `Northstar ${lifecycleState}`,
+      statusMarkdown: `State: ${lifecycleState}`,
+      progressSignificance: "transition",
+    });
+  }
+  await adapter.syncIssueProgress({
+    issueNumber: 7,
+    lifecycleState: "running",
+    comment: "Retryable effect failed: projection failed",
+    statusMarkdown: "State: running",
+    progressSignificance: "retryable_failure",
+  });
+  await adapter.syncIssueProgress({
+    issueNumber: 7,
+    lifecycleState: "running",
+    comment: "Heartbeat only",
+    statusMarkdown: "State: running",
+    progressSignificance: "routine",
+  });
+
+  const progressComments = comments;
+  const statusMarkerUpserts = patches.length;
+  assert.equal(progressComments.length <= significantTransitions.length + retryableFailures.length, true);
+  assert.equal(statusMarkerUpserts >= 3, true);
+  assert.equal(patches.every((patch) => {
+    const body = String((patch as { body?: string }).body ?? "");
+    return (body.match(/<!-- northstar-status -->/g)?.length ?? 0) === 1 &&
+      (body.match(/<!-- \/northstar-status -->/g)?.length ?? 0) === 1;
+  }), true);
+});
+
 test("projection failure is retryable and does not mutate lifecycle", async () => {
   const adapter = new GitHubObservabilityAdapter({
     repo: "owner/repo",
@@ -96,6 +150,34 @@ test("PR progress and skipped project field sync are lifecycle-neutral", async (
   assert.equal(skipped.status, "skipped");
   assert.equal(skipped.reason, "github.project.project_id is not configured");
   assert.equal(skipped.mutates_lifecycle, false);
+});
+
+test("PR progress formats supplied verifier evidence release readiness and redacts secrets", async () => {
+  const comments: Array<{ body: string }> = [];
+  const adapter = new GitHubObservabilityAdapter({
+    repo: "owner/repo",
+    token: "ghp_token",
+    fetch: async (_url, init) => {
+      comments.push(JSON.parse(String(init?.body)));
+      return jsonResponse({});
+    },
+  });
+
+  await adapter.syncPrProgress({
+    prNumber: 11,
+    body: "Verifier approved github_pat_11SECRETSECRETSECRETSECRETSECRETSECRET",
+    verifierEvidence: "verifier artifact accepted",
+    commandsPassed: ["node tests/orchestrator/inspect.test.ts", "npm test"],
+    browserEvidence: "screenshot evidence/browser.png",
+    releaseReadiness: "ready after verifier approval",
+  });
+
+  const prVerifierEvidenceComments = comments.filter((comment) => comment.body.includes("Verifier Evidence"));
+  assert.equal(prVerifierEvidenceComments.length >= 1, true);
+  assert.match(comments[0].body, /Commands Passed/);
+  assert.match(comments[0].body, /Browser Evidence/);
+  assert.match(comments[0].body, /Release Readiness/);
+  assert.doesNotMatch(comments[0].body, /github_pat_11SECRET/);
 });
 
 test("project field sync calls Project v2 client and returns projection result with metrics", async () => {

@@ -31,14 +31,20 @@ export class GitHubObservabilityAdapter {
     lifecycleState: string;
     comment: string;
     statusMarkdown: string;
+    progressSignificance?: "transition" | "retryable_failure" | "routine";
   }): Promise<void> {
     const label = stateLabel[input.lifecycleState] ?? `northstar:${input.lifecycleState}`;
     await this.request(`/issues/${input.issueNumber}/labels`, "POST", { labels: [label] });
-    await this.request(`/issues/${input.issueNumber}/comments`, "POST", { body: input.comment });
+    if (shouldCreateProgressComment(input.progressSignificance)) {
+      await this.request(`/issues/${input.issueNumber}/comments`, "POST", { body: redactShortTokens(input.comment) });
+    }
+    await this.upsertIssueStatusMarker(input.issueNumber, input.statusMarkdown);
+  }
 
-    const issue = await this.request<{ body?: string | null }>(`/issues/${input.issueNumber}`, "GET");
-    await this.request(`/issues/${input.issueNumber}`, "PATCH", {
-      body: replaceStatusMarker(issue.body ?? "", input.statusMarkdown),
+  private async upsertIssueStatusMarker(issueNumber: number, statusMarkdown: string): Promise<void> {
+    const issue = await this.request<{ body?: string | null }>(`/issues/${issueNumber}`, "GET");
+    await this.request(`/issues/${issueNumber}`, "PATCH", {
+      body: replaceStatusMarker(issue.body ?? "", redactShortTokens(statusMarkdown)),
     });
   }
 
@@ -70,8 +76,15 @@ export class GitHubObservabilityAdapter {
     }
   }
 
-  async syncPrProgress(input: { prNumber: number; body: string }): Promise<void> {
-    await this.request(`/issues/${input.prNumber}/comments`, "POST", { body: input.body });
+  async syncPrProgress(input: {
+    prNumber: number;
+    body: string;
+    verifierEvidence?: string;
+    commandsPassed?: string[];
+    browserEvidence?: string;
+    releaseReadiness?: string;
+  }): Promise<void> {
+    await this.request(`/issues/${input.prNumber}/comments`, "POST", { body: formatPrProgressComment(input) });
   }
 
   async syncProjectFields(input: {
@@ -169,6 +182,33 @@ export function replaceStatusMarker(body: string, markdown: string): string {
   const marker = `<!-- northstar-status -->\n${markdown}\n<!-- /northstar-status -->`;
   const pattern = /<!-- northstar-status -->[\s\S]*?<!-- \/northstar-status -->/;
   return pattern.test(body) ? body.replace(pattern, marker) : `${marker}\n\n${body}`;
+}
+
+function shouldCreateProgressComment(significance: "transition" | "retryable_failure" | "routine" | undefined): boolean {
+  return significance !== "routine";
+}
+
+function formatPrProgressComment(input: {
+  body: string;
+  verifierEvidence?: string;
+  commandsPassed?: string[];
+  browserEvidence?: string;
+  releaseReadiness?: string;
+}): string {
+  const sections = [input.body];
+  if (input.verifierEvidence) {
+    sections.push(`Verifier Evidence\n${input.verifierEvidence}`);
+  }
+  if (input.commandsPassed?.length) {
+    sections.push(`Commands Passed\n${input.commandsPassed.map((command) => `- ${command}`).join("\n")}`);
+  }
+  if (input.browserEvidence) {
+    sections.push(`Browser Evidence\n${input.browserEvidence}`);
+  }
+  if (input.releaseReadiness) {
+    sections.push(`Release Readiness\n${input.releaseReadiness}`);
+  }
+  return redactShortTokens(sections.join("\n\n"));
 }
 
 function addSeconds(value: string, seconds: number): string {
