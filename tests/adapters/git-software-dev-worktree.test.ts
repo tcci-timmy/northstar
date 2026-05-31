@@ -24,8 +24,29 @@ test("plans issue worktree outside consumer root and uses argv arrays", async ()
   assert.equal(worktree.branch, "northstar/issue-42-build-report");
   assert.deepEqual(calls[0], {
     command: "git",
-    args: ["-C", "/repo", "worktree", "add", "-b", "northstar/issue-42-build-report", "/repo/.northstar/runtime/worktrees/issue-42-build-report", "main"],
+    args: ["-C", "/repo", "fetch", "origin", "main"],
   });
+  assert.deepEqual(calls[1], {
+    command: "git",
+    args: ["-C", "/repo", "worktree", "add", "-b", "northstar/issue-42-build-report", "/repo/.northstar/runtime/worktrees/issue-42-build-report", "origin/main"],
+  });
+});
+
+test("prepare issue worktree surfaces base sync failures", async () => {
+  const operator = new SoftwareDevWorktreeOperator({
+    projectRoot: "/repo",
+    worktreesDir: ".northstar/runtime/worktrees",
+    baseBranch: "main",
+    runCommand: async (command) => {
+      if (command.args.includes("fetch")) return { exitCode: 1, stdout: "", stderr: "fatal ghp_abcdefghijklmnop1234" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  await assert.rejects(
+    () => operator.prepareIssueWorktree({ issueNumber: 1, slug: "base sync" }),
+    (error) => error instanceof Error && "code" in error && error.code === "WORKTREE_BASE_SYNC_FAILED" && !/ghp_/.test(error.message),
+  );
 });
 
 test("commit and push rejects empty unchanged branch", async () => {
@@ -85,7 +106,9 @@ test("prepare issue worktree reuses existing worktree instead of failing", async
     projectRoot: "/repo",
     worktreesDir: ".northstar/runtime/worktrees",
     baseBranch: "main",
-    runCommand: async () => ({ exitCode: 128, stdout: "", stderr: "fatal: already exists" }),
+    runCommand: async (command) => command.args.includes("fetch")
+      ? { exitCode: 0, stdout: "", stderr: "" }
+      : { exitCode: 128, stdout: "", stderr: "fatal: already exists" },
   });
 
   const worktree = await operator.prepareIssueWorktree({ issueNumber: 7, slug: "Existing Branch!" });
@@ -99,7 +122,9 @@ test("worktree command failures are redacted and surfaced with stable codes", as
     projectRoot: "/repo",
     worktreesDir: ".northstar/runtime/worktrees",
     baseBranch: "main",
-    runCommand: async () => ({ exitCode: 1, stdout: "", stderr: "fatal ghp_abcdefghijklmnop1234" }),
+    runCommand: async (command) => command.args.includes("fetch")
+      ? { exitCode: 0, stdout: "", stderr: "" }
+      : { exitCode: 1, stdout: "", stderr: "fatal ghp_abcdefghijklmnop1234" },
   });
 
   await assert.rejects(
@@ -170,4 +195,5 @@ test("root worktree never receives checkout or switch main", () => {
 
   assert.equal(commands.some((command) => command.args.join(" ").includes("checkout main")), false);
   assert.equal(commands.some((command) => command.args.join(" ").includes("switch main")), false);
+  assert.equal(commands[1].args.includes("origin/main"), true);
 });

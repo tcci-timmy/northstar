@@ -26,7 +26,11 @@ export class SoftwareDevWorktreeOperator {
     const safeSlug = sanitizeSlug(input.slug);
     const branch = `northstar/issue-${input.issueNumber}-${safeSlug}`;
     const path = resolve(this.options.projectRoot, this.options.worktreesDir, `issue-${input.issueNumber}-${safeSlug}`);
-    const command = gitCommand(["-C", this.options.projectRoot, "worktree", "add", "-b", branch, path, this.options.baseBranch]);
+    const sync = await this.options.runCommand(gitCommand(["-C", this.options.projectRoot, "fetch", "origin", this.options.baseBranch]));
+    if (sync.exitCode !== 0) {
+      throw new GitOperationError("WORKTREE_BASE_SYNC_FAILED", redactSecrets(sync.stderr));
+    }
+    const command = gitCommand(["-C", this.options.projectRoot, "worktree", "add", "-b", branch, path, `origin/${this.options.baseBranch}`]);
     const result = await this.options.runCommand(command);
     if (result.exitCode !== 0 && !/already exists/i.test(result.stderr)) {
       throw new GitOperationError("WORKTREE_CREATE_FAILED", redactSecrets(result.stderr));
@@ -81,7 +85,10 @@ export function createIssueWorktreeCommandPlan(input: {
   branch: string;
   baseBranch: string;
 }): GitCommand[] {
-  return [gitCommand(["-C", input.projectRoot, "worktree", "add", "-b", input.branch, input.worktreePath, input.baseBranch])];
+  return [
+    gitCommand(["-C", input.projectRoot, "fetch", "origin", input.baseBranch]),
+    gitCommand(["-C", input.projectRoot, "worktree", "add", "-b", input.branch, input.worktreePath, `origin/${input.baseBranch}`]),
+  ];
 }
 
 export function sanitizeSlug(value: string): string {
