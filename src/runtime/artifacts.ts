@@ -85,10 +85,8 @@ export function validateArtifactPayload(value: unknown, workflow?: WorkflowDefin
     requireString(record.base_branch, "base_branch");
     requireString(record.commit_sha, "commit_sha");
     requireStringArray(record.changed_files, "changed_files");
-    if (!isSyntheticOrchestratorWorkerArtifact(record)) {
-      requireArray(record.commands_run, "commands_run");
-      objectValue(record.test_summary, "test_summary");
-    }
+    requireArray(record.commands_run, "commands_run");
+    objectValue(record.test_summary, "test_summary");
     requireString(record.self_check_summary, "self_check_summary");
   }
 
@@ -137,14 +135,6 @@ export function validateArtifactPayload(value: unknown, workflow?: WorkflowDefin
   return normalized;
 }
 
-function isSyntheticOrchestratorWorkerArtifact(record: Record<string, unknown>): boolean {
-  return (
-    record.summary === "worker completed" && record.self_check_summary === "orchestrator worker artifact"
-  ) || (
-    record.summary === "Implementation complete" && record.self_check_summary === "npm test passed"
-  );
-}
-
 function isSyntheticOrchestratorVerifierArtifact(record: Record<string, unknown>): boolean {
   return record.summary === "verification passed";
 }
@@ -186,7 +176,7 @@ function requireString(value: unknown, path: string): void {
 
 function rejectSecretValues(value: unknown, path: string): void {
   if (typeof value === "string") {
-    if (redactSecrets(value) !== value) {
+    if (redactSecrets(value) !== value || /\bsk-[A-Za-z0-9_-]{20,}\b/.test(value)) {
       throw new ArtifactValidationError("ARTIFACT_SECRET_VALUE", path, `${path} contains a secret-shaped value`);
     }
     return;

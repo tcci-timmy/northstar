@@ -509,7 +509,18 @@ function validateVerifierArtifactIfBrowserRequired(
 function browserAcceptanceRequired(context: DomainDriverContext): boolean {
   const runtimeContext = context.runtimeContext as Record<string, unknown>;
   if (runtimeContext.browser_required === true || runtimeContext.browser_acceptance_required === true) return true;
-  return /\b(browser acceptance|browser_required|browser required|verify\b[^.]{0,80}\bbrowser|playwright|screenshot)\b/i.test(context.issue.body);
+  return browserAcceptanceMarkerPattern.test(`${context.issue.body}\n${runtimeContextText(runtimeContext)}`);
+}
+
+const browserAcceptanceMarkerPattern = /\b(browser acceptance|browser_required|browser required|verify\b[^.]{0,80}\bbrowser|playwright|screenshot)\b/i;
+
+function runtimeContextText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.map(runtimeContextText).join("\n");
+  if (typeof value === "object" && value !== null) {
+    return Object.values(value).map(runtimeContextText).join("\n");
+  }
+  return "";
 }
 
 export function createSoftwareDevCommandPlan(input: {

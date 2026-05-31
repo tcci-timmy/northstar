@@ -83,6 +83,31 @@ test("worker_result success rejects missing structured command summaries", () =>
     changed_files: ["src/App.tsx"],
     self_check_summary: "npm test passed",
   }), /ARTIFACT_MISSING_FIELD at commands_run/);
+
+  assert.throws(() => validateArtifactPayload({
+    ...common,
+    artifact_kind: "worker_result",
+    summary: "worker completed",
+    branch: "northstar/issue-35",
+    base_branch: "main",
+    commit_sha: "abc123",
+    changed_files: ["src/App.tsx"],
+    self_check_summary: "orchestrator worker artifact",
+  }), /ARTIFACT_MISSING_FIELD at commands_run/);
+});
+
+test("artifact validation rejects nested sk-style secret values", () => {
+  assert.throws(() => validateArtifactPayload({
+    ...common,
+    artifact_kind: "worker_result",
+    branch: "northstar/issue-35",
+    base_branch: "main",
+    commit_sha: "abc123",
+    changed_files: ["src/App.tsx"],
+    commands_run: [{ command: "npm test", status: "passed", output: "sk-abcdefghijklmnopqrstuvwxyz123456" }],
+    test_summary: { passed: 1, failed: 0 },
+    self_check_summary: "ok",
+  }), /ARTIFACT_SECRET_VALUE/);
 });
 
 test("evidence_packet pass requires PR gate metadata", () => {

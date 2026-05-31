@@ -197,6 +197,28 @@ test("software-dev driver accepts browser verifier evidence from runtime context
   assert.equal(pr.prNumber, 17);
 });
 
+test("software-dev driver requires browser evidence from runtime context text markers", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-browser-runtime-text",
+    github: new RecordingGitHub(),
+    worker: new BrowserAcceptanceWorker(false),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const context = domainContext({
+    runtimeContext: { acceptance: "Browser acceptance required before release." },
+  });
+  const prepared = await driver.prepareStage(context);
+
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] }),
+    /ARTIFACT_BROWSER_EVIDENCE_REQUIRED/,
+  );
+});
+
 test("software-dev driver rejects malformed worker output and records metric", () => {
   const metrics = emptyMetrics();
 
