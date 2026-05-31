@@ -65,8 +65,8 @@ export function generateIssueDraftsFromSpecPlan(input = {}) {
     metrics: {
       spec_plan_inputs_validated: 1,
       issues_generated_from_plan: issueDrafts.length,
-      issue_acceptance_criteria_present: issueDrafts.every((draft) => /## Acceptance Criteria\n[\s\S]*?(?:\n##|$)/.test(draft.body)) ? 1 : 0,
-      issue_quantitative_metrics_present: issueDrafts.every((draft) => /## Quantitative Metrics\n[\s\S]*?(?:\n##|$)/.test(draft.body)) ? 1 : 0,
+      issue_acceptance_criteria_present: issueDrafts.every((draft) => hasSpecifiedSection(draft.body, "Acceptance Criteria")) ? 1 : 0,
+      issue_quantitative_metrics_present: issueDrafts.every((draft) => hasSpecifiedSection(draft.body, "Quantitative Metrics")) ? 1 : 0,
       dependency_graph_edges: dependencyGraph.edges.length,
       dependency_graph_cycles: cycles.length,
       dry_run_requires_no_github_mutation: mode === "dry-run" ? 1 : 0,
@@ -130,17 +130,18 @@ function parsePlanTasks(planText) {
 
 function extractTaskSections(content) {
   const sections = Object.fromEntries(sectionNames.map((name) => [name, ""]));
-  const headerPattern = /^(?:#{2,}\s*)?(Objective|Scope|Acceptance Criteria|Quantitative Metrics|Required Tests)\s*:\s*(.*)$/gim;
+  const headerPattern = /^(?:(?:#{2,}\s*(Objective|Scope|Acceptance Criteria|Quantitative Metrics|Required Tests)\s*(?::\s*(.*))?)|(?:(Objective|Scope|Acceptance Criteria|Quantitative Metrics|Required Tests)\s*:\s*(.*)))$/gim;
   const matches = [...content.matchAll(headerPattern)];
 
   for (const [index, match] of matches.entries()) {
     const start = match.index + match[0].length;
     const end = index + 1 < matches.length ? matches[index + 1].index : content.length;
-    const inline = match[2].trim();
+    const name = match[1] ?? match[3];
+    const inline = (match[2] ?? match[4] ?? "").trim();
     const block = content.slice(start, end)
       .replace(/^Depends-On:.*$/gim, "")
       .trim();
-    sections[match[1]] = [inline, block].filter(Boolean).join("\n").trim();
+    sections[name] = [inline, block].filter(Boolean).join("\n").trim();
   }
 
   return sections;
@@ -255,9 +256,10 @@ function findDependencyCycles(graph) {
 
 function issueDraftForTask({ task, mode, specSections, specPath, planPath, dependencyGraph }) {
   const section = (name, fallback = "Not specified.") => task.sections[name] || specSections[name] || fallback;
+  const issueNumbersByTaskId = new Map(dependencyGraph.nodes.map((taskId, index) => [taskId, index + 1]));
   const dependencyMarkers = dependencyGraph.edges
     .filter((edge) => edge.from === task.id)
-    .map((edge) => `Depends-On: #${Number(edge.to.replace("Task ", ""))}`)
+    .map((edge) => `Depends-On: #${issueNumbersByTaskId.get(edge.to)}`)
     .join("\n") || "None.";
   const body = [
     "## Objective",
@@ -298,6 +300,15 @@ function issueDraftForTask({ task, mode, specSections, specPath, planPath, depen
       taskId: task.id,
     },
   };
+}
+
+function hasSpecifiedSection(body, name) {
+  const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const sectionContent = body
+    .match(new RegExp(`## ${escapedName}\\n([\\s\\S]*?)(?:\\n## |$)`))?.[1]
+    .trim();
+
+  return Boolean(sectionContent && sectionContent !== "Not specified.");
 }
 
 function assertNoSecretShape(text) {

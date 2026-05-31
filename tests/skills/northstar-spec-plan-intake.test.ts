@@ -121,6 +121,101 @@ test("northstar spec plan intake maps issue-number dependency markers to graph e
   assert.doesNotMatch(result.issueDrafts[1].body, /## Dependencies\nNone\./);
 });
 
+test("northstar spec plan intake uses normal Markdown spec headings for fallback sections and metrics", async () => {
+  const { generateIssueDraftsFromSpecPlan } = await import(intakeModule);
+
+  const result = generateIssueDraftsFromSpecPlan({
+    specText,
+    planText: `# Spec Fallback Plan
+
+## Task 1: Build Search Contracts
+
+Objective: Wire the work to the spec fallback sections.
+
+Scope:
+- Create shared contracts for search filtering.
+`,
+    specPath: "docs/specs/search.md",
+    planPath: "docs/plans/search-fallback.md",
+    repo: "owner/repo",
+  });
+
+  const body = result.issueDrafts[0].body;
+  assert.match(body, /## Acceptance Criteria\n- Filters can be combined by status and owner\.\n- Empty search states explain the next action\./);
+  assert.match(body, /## Quantitative Metrics\n- search_filter_latency_ms_p95 <= 250\n- search_empty_state_helpfulness = 1/);
+  assert.equal(result.metrics.issue_acceptance_criteria_present, 1);
+  assert.equal(result.metrics.issue_quantitative_metrics_present, 1);
+});
+
+test("northstar spec plan intake marks missing substantive section content in metrics", async () => {
+  const { generateIssueDraftsFromSpecPlan } = await import(intakeModule);
+
+  const result = generateIssueDraftsFromSpecPlan({
+    specText: `# Empty Spec
+
+## Objective
+Track the missing sections accurately.
+`,
+    planText: `# Empty Section Plan
+
+## Task 1: Missing Acceptance Details
+
+Objective: Show that generated headers alone do not count.
+`,
+    specPath: "docs/specs/empty.md",
+    planPath: "docs/plans/empty.md",
+    repo: "owner/repo",
+  });
+
+  assert.match(result.issueDrafts[0].body, /## Acceptance Criteria\nNot specified\./);
+  assert.match(result.issueDrafts[0].body, /## Quantitative Metrics\nNot specified\./);
+  assert.equal(result.metrics.issue_acceptance_criteria_present, 0);
+  assert.equal(result.metrics.issue_quantitative_metrics_present, 0);
+});
+
+test("northstar spec plan intake emits dependency markers using generated issue order for non-contiguous task numbers", async () => {
+  const { generateIssueDraftsFromSpecPlan } = await import(intakeModule);
+
+  const result = generateIssueDraftsFromSpecPlan({
+    specText,
+    planText: `# Non-Contiguous Plan
+
+## Task 10: First Generated Issue
+
+Acceptance Criteria:
+- First issue is generated from task ten.
+
+Quantitative Metrics:
+- task_ten_ready = 1
+
+Required Tests:
+- node tests/task-ten.test.ts
+
+## Task 20: Second Generated Issue
+
+Depends-On: Task 10
+
+Acceptance Criteria:
+- Second issue depends on the first generated issue.
+
+Quantitative Metrics:
+- task_twenty_ready = 1
+
+Required Tests:
+- node tests/task-twenty.test.ts
+`,
+    specPath: "docs/specs/search.md",
+    planPath: "docs/plans/non-contiguous.md",
+    repo: "owner/repo",
+  });
+
+  assert.deepEqual(result.dependencyGraph.edges, [
+    { from: "Task 20", to: "Task 10" },
+  ]);
+  assert.match(result.issueDrafts[1].body, /## Dependencies\nDepends-On: #1/);
+  assert.doesNotMatch(result.issueDrafts[1].body, /Depends-On: #10/);
+});
+
 test("northstar spec plan intake uses exact source labels and required execution notes", async () => {
   const { generateIssueDraftsFromSpecPlan } = await import(intakeModule);
 
@@ -279,6 +374,22 @@ test("northstar spec plan intake rejects secret-shaped values before generating 
       specText,
       planText: `${planText}\n\n## Task 3: Never Leak ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD\n`,
       specPath: "docs/specs/search.md",
+      planPath: "docs/plans/search.md",
+      repo: "owner/repo",
+    }),
+    (error) => error?.code === "NORTHSTAR_SPEC_PLAN_SECRET_LEAK_DETECTED"
+      && /NORTHSTAR_SPEC_PLAN_SECRET_LEAK_DETECTED/.test(error.message),
+  );
+});
+
+test("northstar spec plan intake rejects secret-shaped source paths before returning drafts", async () => {
+  const { generateIssueDraftsFromSpecPlan } = await import(intakeModule);
+
+  assert.throws(
+    () => generateIssueDraftsFromSpecPlan({
+      specText,
+      planText,
+      specPath: "docs/specs/ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD.md",
       planPath: "docs/plans/search.md",
       repo: "owner/repo",
     }),
