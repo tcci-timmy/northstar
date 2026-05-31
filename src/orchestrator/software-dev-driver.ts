@@ -18,6 +18,12 @@ export interface SoftwareDevMetrics {
   software_dev_driver_live_completed: number;
   software_dev_driver_secret_leaks: number;
   software_dev_driver_shell_fallbacks: number;
+  merge_conflicts_detected?: number;
+  merge_conflict_recovery_attempts?: number;
+  merge_conflict_recovered_prs_merged?: number;
+  merge_conflict_terminal_failures?: number;
+  resume_duplicate_prs_created?: number;
+  maxRecoveryAttempts?: number;
 }
 
 export interface SoftwareDevWorker {
@@ -89,6 +95,17 @@ export class SoftwareDevRetryableError extends Error {
   constructor(message: string, cause?: unknown) {
     super(message);
     this.name = "SoftwareDevRetryableError";
+    this.cause = cause;
+  }
+}
+
+export class SoftwareDevOperatorActionError extends Error {
+  readonly code = "SOFTWARE_DEV_OPERATOR_ACTION_REQUIRED";
+  readonly cause?: unknown;
+
+  constructor(message: string, cause?: unknown) {
+    super(message);
+    this.name = "SoftwareDevOperatorActionError";
     this.cause = cause;
   }
 }
@@ -287,18 +304,105 @@ export class SoftwareDevDomainDriver implements DomainDriver {
     if (!Number.isInteger(prNumber) || prNumber <= 0) {
       throw new SoftwareDevRetryableError("Cannot release software-dev item without PR metadata");
     }
-    const merge = await retryable("merge pull request", this.metrics, () => this.github.mergePullRequest({
-      number: prNumber,
-      commit_title: `${this.runId} production live merge`,
-    }));
-    if (merge.merged) {
-      await retryable("close issue", this.metrics, () => this.github.closeIssue(input.issue.number));
-      this.metrics.software_dev_driver_live_completed += 1;
+
+    const maxRecoveryAttempts = this.metrics.maxRecoveryAttempts ?? 2;
+    let recoveryAttempts = 0;
+    for (;;) {
+      let merge: { merged: boolean; sha: string };
+      try {
+        merge = await this.github.mergePullRequest({
+          number: prNumber,
+          commit_title: `${this.runId} production live merge`,
+        });
+      } catch (error) {
+        if (!isMergeConflictError(error)) {
+          this.metrics.software_dev_retryable_effect_failures += 1;
+          throw new SoftwareDevRetryableError("Failed to merge pull request", error);
+        }
+        incrementMetric(this.metrics, "merge_conflicts_detected");
+        if (recoveryAttempts >= maxRecoveryAttempts) {
+          incrementMetric(this.metrics, "merge_conflict_terminal_failures");
+          throw new SoftwareDevOperatorActionError(
+            `merge conflict recovery cap exceeded for PR ${prNumber}; operator action required to quarantine or manually recover`,
+            error,
+          );
+        }
+        recoveryAttempts += 1;
+        incrementMetric(this.metrics, "merge_conflict_recovery_attempts");
+        await this.recoverMergeConflict(input, prNumber);
+        continue;
+      }
+
+      if (merge.merged) {
+        await retryable("close issue", this.metrics, () => this.github.closeIssue(input.issue.number));
+        this.metrics.software_dev_driver_live_completed += 1;
+        if (recoveryAttempts > 0) incrementMetric(this.metrics, "merge_conflict_recovered_prs_merged");
+      }
+      return {
+        confirmed: merge.merged,
+        mergeSha: merge.sha,
+      };
     }
-    return {
-      confirmed: merge.merged,
-      mergeSha: merge.sha,
-    };
+  }
+
+  private async recoverMergeConflict(input: ReleaseVerifiedItemInput, prNumber: number): Promise<void> {
+    const branch = this.branch || String(input.releaseMetadata?.branch ?? "");
+    const worktreePath = (this.worktreePath || (input.runtimeContext.worktree_path as string | undefined)) ?? `live://${this.kind}/${this.runId}`;
+    const prompt = [
+      buildSoftwareDevPrompt({
+        context: { ...input, stage: { name: "implementation" } },
+        worktreePath,
+        branch,
+        expectedArtifactFields: ["branch", "commit_sha", "changed_files", "merge_conflict_recovery"],
+      }),
+      "",
+      "Recovery context:",
+      "- Previous PR had merge conflict.",
+      "- Rebase or update the existing issue branch against the latest base branch.",
+      "- Preserve the source issue acceptance criteria.",
+      "- Do not create a second PR.",
+    ].join("\n");
+    const implementation = await this.worker.runImplementation({
+      issue_number: input.issue.number,
+      issue_url: input.issue.sourceUrl,
+      repo: this.repo,
+      branch,
+      worktree_path: worktreePath,
+      fixture_path: this.fixturePath,
+      fixture_content: this.fixtureContent,
+      prompt,
+    });
+    validateWorkerOutput(this.kind, "implementation", implementation.final_response, this.metrics);
+    this.metrics.software_dev_driver_shell_fallbacks += implementation.shell_fallbacks;
+    this.host.enqueue({
+      rootSessionId: implementation.root_session_id,
+      childRunId: implementation.child_run_id,
+      sessionId: implementation.session_id ?? implementation.child_run_id,
+    });
+
+    const committed = this.worktree
+      ? await this.commitPreparedWorktree({ ...input, branch, changedFiles: [] })
+      : await this.ensureFixtureBranch({ ...input, branch, changedFiles: [] });
+    const prUrl = String(input.releaseMetadata?.prUrl ?? `https://github.com/${this.repo}/pull/${prNumber}`);
+    const verificationPrompt = buildSoftwareDevPrompt({
+      context: { ...input, stage: { name: "verification" } },
+      worktreePath,
+      branch: committed.branch,
+      expectedArtifactFields: ["pr_number", "evidence", "status", "merge_conflict_recovery"],
+    });
+    const verification = await this.worker.runVerification({
+      pr_number: prNumber,
+      pr_url: prUrl,
+      expected_fixture_path: this.fixturePath,
+      prompt: verificationPrompt,
+    });
+    validateWorkerOutput(this.kind, "verification", verification.final_response, this.metrics);
+    this.metrics.software_dev_driver_shell_fallbacks += verification.shell_fallbacks;
+    this.host.enqueue({
+      rootSessionId: verification.root_session_id,
+      childRunId: verification.child_run_id,
+      sessionId: verification.session_id ?? verification.child_run_id,
+    });
   }
 
   private async ensureFixtureBranch(input: FinalizeWorkerArtifactInput): Promise<{ branch: string; commit_sha: string }> {
@@ -393,4 +497,22 @@ function retryable<T>(operation: string, metrics: SoftwareDevMetrics, action: ()
     metrics.software_dev_retryable_effect_failures += 1;
     throw new SoftwareDevRetryableError(`Failed to ${operation}`, error);
   });
+}
+
+function isMergeConflictError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { code?: string }).code === "PR_MERGE_CONFLICT";
+}
+
+type SoftwareDevCounterMetric =
+  | "merge_conflicts_detected"
+  | "merge_conflict_recovery_attempts"
+  | "merge_conflict_recovered_prs_merged"
+  | "merge_conflict_terminal_failures";
+
+function incrementMetric(metrics: SoftwareDevMetrics, metric: SoftwareDevCounterMetric): void {
+  const counters = metrics as Record<SoftwareDevCounterMetric, number | undefined>;
+  const current = counters[metric];
+  if (typeof current === "number") {
+    counters[metric] = current + 1;
+  }
 }

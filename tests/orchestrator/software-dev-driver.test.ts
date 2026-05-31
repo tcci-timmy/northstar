@@ -182,6 +182,95 @@ test("software-dev driver wraps retryable GitHub failures", async () => {
   );
 });
 
+test("software-dev release recovers merge conflict and reuses existing PR", async () => {
+  const metrics = emptyMetrics();
+  const github = new MergeConflictThenSuccessGitHub();
+  const calls = github.calls;
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-conflict",
+    github,
+    worker: new RecordingWorker(calls),
+    host: new QueuedHostSessionBridge(),
+    metrics,
+    worktree: {
+      prepareIssueWorktree: async () => ({ path: "/repo/.northstar/runtime/worktrees/issue-7-template-issue", branch: "northstar/issue-7-template-issue" }),
+      commitAndPush: async (input) => {
+        calls.push(`commit-push:${input.branch}`);
+        return { commit_sha: "recovery-sha" };
+      },
+    },
+  });
+
+  const prep = await driver.prepareStage(domainContext({}));
+  const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prep.branch, changedFiles: ["fixture.json"] });
+  const release = await driver.releaseVerifiedItem({ ...domainContext({}), releaseMetadata: { prNumber: pr.prNumber } });
+
+  assert.equal(release.confirmed, true);
+  assert.equal(release.mergeSha, "merge-sha-after-recovery");
+  assert.equal(metrics.merge_conflicts_detected, 1);
+  assert.equal(metrics.merge_conflict_recovery_attempts, 1);
+  assert.equal(metrics.merge_conflict_recovered_prs_merged, 1);
+  assert.equal(metrics.merge_conflict_terminal_failures, 0);
+  assert.equal(metrics.resume_duplicate_prs_created, 0);
+  assert.equal(github.createdPrCount, 1);
+  assert.equal(calls.filter((call) => call === "createOrReusePullRequest").length, 1);
+  assert.equal(calls.filter((call) => call.startsWith("commit-push:northstar/issue-7-template-issue")).length, 2);
+  assert.equal(calls.filter((call) => call === "verification-worker").length, 2);
+});
+
+test("software-dev merge conflict cap returns quarantine recovery result without duplicate PR", async () => {
+  const metrics = emptyMetrics({ maxRecoveryAttempts: 1 });
+  const github = new AlwaysConflictGitHub();
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-conflict-cap",
+    github,
+    worker: new RecordingWorker(),
+    host: new QueuedHostSessionBridge(),
+    metrics,
+  });
+
+  await driver.prepareStage(domainContext({}));
+  const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: "northstar-conflict-cap-issue-7", changedFiles: ["fixture.json"] });
+  await assert.rejects(
+    () => driver.releaseVerifiedItem({ ...domainContext({}), releaseMetadata: { prNumber: pr.prNumber } }),
+    /merge conflict recovery cap exceeded.*operator action required/i,
+  );
+
+  assert.equal(metrics.merge_conflicts_detected, 2);
+  assert.equal(metrics.merge_conflict_recovery_attempts, 1);
+  assert.equal(metrics.merge_conflict_terminal_failures, 1);
+  assert.equal(metrics.resume_duplicate_prs_created, 0);
+  assert.equal(github.createdPrCount, 1);
+});
+
+test("software-dev non-conflict merge error remains retryable", async () => {
+  const metrics = emptyMetrics();
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-not-mergeable",
+    github: new NonConflictMergeErrorGitHub(),
+    worker: new RecordingWorker(),
+    host: new QueuedHostSessionBridge(),
+    metrics,
+  });
+
+  await driver.prepareStage(domainContext({}));
+  const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: "northstar-not-mergeable-issue-7", changedFiles: ["fixture.json"] });
+  await assert.rejects(
+    () => driver.releaseVerifiedItem({ ...domainContext({}), releaseMetadata: { prNumber: pr.prNumber } }),
+    (error) => error instanceof SoftwareDevRetryableError && error.code === "SOFTWARE_DEV_RETRYABLE_EFFECT_FAILURE",
+  );
+
+  assert.equal(metrics.software_dev_retryable_effect_failures, 1);
+  assert.equal(metrics.merge_conflicts_detected, 0);
+  assert.equal(metrics.merge_conflict_recovery_attempts, 0);
+});
+
 test("software-dev command plan uses argv arrays and avoids root checkout", () => {
   const plan = createSoftwareDevCommandPlan({
     projectRoot: "/repo",
@@ -227,7 +316,7 @@ function domainContext(roleOverride: Record<string, unknown>): DomainDriverConte
   };
 }
 
-function emptyMetrics() {
+function emptyMetrics(overrides: Record<string, unknown> = {}) {
   return {
     software_dev_branch_reuse_cases: 0,
     software_dev_retryable_effect_failures: 0,
@@ -236,6 +325,13 @@ function emptyMetrics() {
     software_dev_driver_live_completed: 0,
     software_dev_driver_secret_leaks: 0,
     software_dev_driver_shell_fallbacks: 0,
+    merge_conflicts_detected: 0,
+    merge_conflict_recovery_attempts: 0,
+    merge_conflict_recovered_prs_merged: 0,
+    merge_conflict_terminal_failures: 0,
+    resume_duplicate_prs_created: 0,
+    maxRecoveryAttempts: 2,
+    ...overrides,
   };
 }
 
@@ -319,5 +415,32 @@ class RecordingGitHub {
 
   async closeIssue() {
     this.calls.push("closeIssue");
+  }
+}
+
+class MergeConflictThenSuccessGitHub extends RecordingGitHub {
+  private releaseAttempts = 0;
+
+  override async mergePullRequest() {
+    this.calls.push("mergePullRequest");
+    this.releaseAttempts += 1;
+    if (this.releaseAttempts === 1) {
+      throw Object.assign(new Error("Merge conflict"), { code: "PR_MERGE_CONFLICT" });
+    }
+    return { merged: true, sha: "merge-sha-after-recovery" };
+  }
+}
+
+class AlwaysConflictGitHub extends RecordingGitHub {
+  override async mergePullRequest() {
+    this.calls.push("mergePullRequest");
+    throw Object.assign(new Error("Merge conflict"), { code: "PR_MERGE_CONFLICT" });
+  }
+}
+
+class NonConflictMergeErrorGitHub extends RecordingGitHub {
+  override async mergePullRequest() {
+    this.calls.push("mergePullRequest");
+    throw Object.assign(new Error("Not mergeable yet"), { code: "PR_NOT_MERGEABLE_YET" });
   }
 }

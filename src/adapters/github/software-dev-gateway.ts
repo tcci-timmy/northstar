@@ -12,6 +12,24 @@ interface GitHubPullRequest {
   html_url: string;
 }
 
+export type PullRequestMergeErrorCode =
+  | "PR_MERGE_CONFLICT"
+  | "PR_NOT_MERGEABLE_YET"
+  | "PR_MERGE_PERMISSION_DENIED"
+  | "PR_MERGE_UNKNOWN_FAILURE";
+
+export class PullRequestMergeError extends Error {
+  readonly code: PullRequestMergeErrorCode;
+  readonly status: number;
+
+  constructor(code: PullRequestMergeErrorCode, message: string, status: number) {
+    super(message);
+    this.name = "PullRequestMergeError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
 export class GitHubSoftwareDevGateway implements SoftwareDevGitHubGateway {
   private readonly options: GatewayOptions;
 
@@ -45,10 +63,15 @@ export class GitHubSoftwareDevGateway implements SoftwareDevGitHubGateway {
   }
 
   async mergePullRequest(input: { number: number; commit_title: string }): Promise<{ merged: boolean; sha: string }> {
-    const result = await this.request<{ merged?: boolean; sha?: string }>(`/pulls/${input.number}/merge`, "PUT", {
+    const response = await this.githubFetch(`/pulls/${input.number}/merge`, "PUT", {
       commit_title: input.commit_title,
       merge_method: "squash",
     });
+    if (!response.ok) {
+      const text = redactTokenShapes(await response.text());
+      throw new PullRequestMergeError(classifyMergeError(response.status, text), mergeErrorMessage(response.status, text), response.status);
+    }
+    const result = await response.json() as { merged?: boolean; sha?: string };
     if (result.merged === true && !result.sha) {
       throw new Error("MERGE_SHA_MISSING");
     }
@@ -97,7 +120,15 @@ export class GitHubSoftwareDevGateway implements SoftwareDevGitHubGateway {
   }
 
   private async request<T = unknown>(path: string, method: string, body?: unknown): Promise<T> {
-    const response = await (this.options.fetch ?? fetch)(`https://api.github.com/repos/${this.options.repo}${path}`, {
+    const response = await this.githubFetch(path, method, body);
+    if (!response.ok) {
+      throw new Error(`GitHub software-dev gateway failed with ${response.status}: ${redactTokenShapes(await response.text())}`);
+    }
+    return await response.json() as T;
+  }
+
+  private async githubFetch(path: string, method: string, body?: unknown): Promise<Response> {
+    return await (this.options.fetch ?? fetch)(`https://api.github.com/repos/${this.options.repo}${path}`, {
       method,
       headers: {
         "accept": "application/vnd.github+json",
@@ -107,11 +138,18 @@ export class GitHubSoftwareDevGateway implements SoftwareDevGitHubGateway {
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    if (!response.ok) {
-      throw new Error(`GitHub software-dev gateway failed with ${response.status}: ${redactTokenShapes(await response.text())}`);
-    }
-    return await response.json() as T;
   }
+}
+
+function classifyMergeError(status: number, text: string): PullRequestMergeErrorCode {
+  if (status === 409) return "PR_MERGE_CONFLICT";
+  if (status === 403) return "PR_MERGE_PERMISSION_DENIED";
+  if (status === 405 || /not mergeable|mergeable state/i.test(text)) return "PR_NOT_MERGEABLE_YET";
+  return "PR_MERGE_UNKNOWN_FAILURE";
+}
+
+function mergeErrorMessage(status: number, text: string): string {
+  return `GitHub pull request merge failed with ${status}: ${text}`;
 }
 
 function repoOwner(repo: string): string {

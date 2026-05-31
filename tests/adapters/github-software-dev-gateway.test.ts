@@ -66,6 +66,46 @@ test("confirmed merge requires merge sha", async () => {
   await assert.rejects(() => gateway.mergePullRequest({ number: 1, commit_title: "merge" }), /MERGE_SHA_MISSING/);
 });
 
+test("software dev gateway classifies merge conflict with stable code", async () => {
+  const gateway = new GitHubSoftwareDevGateway({
+    repo: "owner/repo",
+    token: "token",
+    fetch: async () => new Response(JSON.stringify({ message: "Merge conflict" }), { status: 409 }),
+  });
+
+  await assert.rejects(
+    () => gateway.mergePullRequest({ number: 12, commit_title: "merge" }),
+    (error) => {
+      assert.equal((error as { code?: string }).code, "PR_MERGE_CONFLICT");
+      return true;
+    },
+  );
+});
+
+test("software dev gateway classifies merge blocked and permission errors with stable codes", async () => {
+  const cases = [
+    { status: 405, body: "Pull Request is not mergeable", code: "PR_NOT_MERGEABLE_YET" },
+    { status: 403, body: "Resource not accessible by integration", code: "PR_MERGE_PERMISSION_DENIED" },
+    { status: 500, body: "GitHub outage", code: "PR_MERGE_UNKNOWN_FAILURE" },
+  ];
+
+  for (const mergeCase of cases) {
+    const gateway = new GitHubSoftwareDevGateway({
+      repo: "owner/repo",
+      token: "token",
+      fetch: async () => new Response(mergeCase.body, { status: mergeCase.status }),
+    });
+
+    await assert.rejects(
+      () => gateway.mergePullRequest({ number: 12, commit_title: "merge" }),
+      (error) => {
+        assert.equal((error as { code?: string }).code, mergeCase.code);
+        return true;
+      },
+    );
+  }
+});
+
 test("github software gateway covers merge false, close, comments, labels, and request errors", async () => {
   const calls: Array<{ path: string; method: string }> = [];
   const gateway = new GitHubSoftwareDevGateway({
