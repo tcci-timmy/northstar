@@ -6,12 +6,14 @@ import { OpenCodeSdkSoftwareDevWorker } from "../../src/adapters/host/opencode-w
 
 test("codex sdk worker starts a thread and returns implementation output", async () => {
   let workingDirectory = "";
+  let threadOptions: Record<string, unknown> = {};
   const worker = new CodexSdkSoftwareDevWorker({
     workingDirectory: "/repo",
     loader: async () => ({
       Codex: class {
         startThread(options: Record<string, unknown>) {
           workingDirectory = String(options.workingDirectory);
+          threadOptions = options;
           return {
             id: "codex-root",
             async run(prompt: string) {
@@ -34,6 +36,9 @@ test("codex sdk worker starts a thread and returns implementation output", async
   });
 
   assert.equal(workingDirectory, "/repo");
+  assert.equal(threadOptions.sandboxMode, "workspace-write");
+  assert.equal(threadOptions.networkAccessEnabled, true);
+  assert.equal(threadOptions.approvalPolicy, "never");
   assert.equal(result.root_session_id, "codex-root");
   assert.equal(result.child_run_id, "codex-root:implement");
   assert.equal(result.final_response, "done:implement");

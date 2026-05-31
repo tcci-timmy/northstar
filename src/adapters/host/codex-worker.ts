@@ -51,6 +51,7 @@ export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
       workingDirectory,
       skipGitRepoCheck: true,
       sandboxMode: "workspace-write",
+      networkAccessEnabled: true,
       approvalPolicy: "never",
       modelReasoningEffort: "low",
     });
