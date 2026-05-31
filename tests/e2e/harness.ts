@@ -155,6 +155,8 @@ export class OfflineE2EHarness {
         base_branch: "main",
         commit_sha: "abc123",
         changed_files: ["src/runtime/example.ts"],
+        commands_run: [{ command: "offline e2e worker self-check", status: "passed" }],
+        test_summary: { passed: 1, failed: 0 },
         self_check_summary: "offline e2e worker self-check passed",
       },
     });
@@ -232,6 +234,8 @@ export class OfflineE2EHarness {
         base_branch: "main",
         commit_sha: "def456",
         changed_files: ["src/runtime/no-release.ts"],
+        commands_run: [{ command: "offline no-release self-check", status: "passed" }],
+        test_summary: { passed: 1, failed: 0 },
         self_check_summary: "offline no-release self-check passed",
       },
     });
@@ -315,6 +319,8 @@ export class OfflineE2EHarness {
         base_branch: "main",
         commit_sha: "fed789",
         changed_files: ["src/runtime/restart.ts"],
+        commands_run: [{ command: "restart recovery self-check", status: "passed" }],
+        test_summary: { passed: 1, failed: 0 },
         self_check_summary: "restart recovery self-check passed",
       },
     });
