@@ -317,5 +317,10 @@ function softwareMetrics(): SoftwareDevMetrics {
     software_dev_driver_live_completed: 0,
     software_dev_driver_secret_leaks: 0,
     software_dev_driver_shell_fallbacks: 0,
+    merge_conflicts_detected: 0,
+    merge_conflict_recovery_attempts: 0,
+    merge_conflict_recovered_prs_merged: 0,
+    merge_conflict_terminal_failures: 0,
+    resume_duplicate_prs_created: 0,
   };
 }

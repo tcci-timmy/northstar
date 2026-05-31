@@ -220,6 +220,35 @@ test("software-dev release recovers merge conflict and reuses existing PR", asyn
   assert.equal(calls.filter((call) => call === "verification-worker").length, 2);
 });
 
+test("software-dev merge conflict recovery initializes missing conflict metrics", async () => {
+  const metrics = emptyMetricsWithoutConflictCounters();
+  const github = new MergeConflictThenSuccessGitHub();
+  const calls = github.calls;
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-conflict-missing-metrics",
+    github,
+    worker: new RecordingWorker(calls),
+    host: new QueuedHostSessionBridge(),
+    metrics,
+    worktree: {
+      prepareIssueWorktree: async () => ({ path: "/repo/.northstar/runtime/worktrees/issue-7-template-issue", branch: "northstar/issue-7-template-issue" }),
+      commitAndPush: async () => ({ commit_sha: "recovery-sha" }),
+    },
+  });
+
+  const prep = await driver.prepareStage(domainContext({}));
+  const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prep.branch, changedFiles: ["fixture.json"] });
+  await driver.releaseVerifiedItem({ ...domainContext({}), releaseMetadata: { prNumber: pr.prNumber } });
+
+  assert.equal(metrics.merge_conflicts_detected, 1);
+  assert.equal(metrics.merge_conflict_recovery_attempts, 1);
+  assert.equal(metrics.merge_conflict_recovered_prs_merged, 1);
+  assert.equal(metrics.merge_conflict_terminal_failures, 0);
+  assert.equal(metrics.resume_duplicate_prs_created, 0);
+});
+
 test("software-dev merge conflict cap returns quarantine recovery result without duplicate PR", async () => {
   const metrics = emptyMetrics({ maxRecoveryAttempts: 1 });
   const github = new AlwaysConflictGitHub();
@@ -333,6 +362,19 @@ function emptyMetrics(overrides: Record<string, unknown> = {}) {
     maxRecoveryAttempts: 2,
     ...overrides,
   };
+}
+
+function emptyMetricsWithoutConflictCounters() {
+  return {
+    software_dev_branch_reuse_cases: 0,
+    software_dev_retryable_effect_failures: 0,
+    software_dev_malformed_artifacts_rejected: 0,
+    software_dev_completed_reversals: 0,
+    software_dev_driver_live_completed: 0,
+    software_dev_driver_secret_leaks: 0,
+    software_dev_driver_shell_fallbacks: 0,
+    maxRecoveryAttempts: 2,
+  } as unknown as ReturnType<typeof emptyMetrics>;
 }
 
 class RecordingWorker {

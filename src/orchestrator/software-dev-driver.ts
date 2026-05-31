@@ -18,11 +18,11 @@ export interface SoftwareDevMetrics {
   software_dev_driver_live_completed: number;
   software_dev_driver_secret_leaks: number;
   software_dev_driver_shell_fallbacks: number;
-  merge_conflicts_detected?: number;
-  merge_conflict_recovery_attempts?: number;
-  merge_conflict_recovered_prs_merged?: number;
-  merge_conflict_terminal_failures?: number;
-  resume_duplicate_prs_created?: number;
+  merge_conflicts_detected: number;
+  merge_conflict_recovery_attempts: number;
+  merge_conflict_recovered_prs_merged: number;
+  merge_conflict_terminal_failures: number;
+  resume_duplicate_prs_created: number;
   maxRecoveryAttempts?: number;
 }
 
@@ -193,6 +193,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
     this.worker = input.worker;
     this.host = input.host;
     this.metrics = input.metrics;
+    initializeMergeConflictMetrics(this.metrics);
     this.baseBranch = input.baseBranch ?? "main";
     this.worktree = input.worktree;
   }
@@ -511,8 +512,13 @@ type SoftwareDevCounterMetric =
 
 function incrementMetric(metrics: SoftwareDevMetrics, metric: SoftwareDevCounterMetric): void {
   const counters = metrics as Record<SoftwareDevCounterMetric, number | undefined>;
-  const current = counters[metric];
-  if (typeof current === "number") {
-    counters[metric] = current + 1;
-  }
+  counters[metric] = (counters[metric] ?? 0) + 1;
+}
+
+function initializeMergeConflictMetrics(metrics: SoftwareDevMetrics): void {
+  metrics.merge_conflicts_detected ??= 0;
+  metrics.merge_conflict_recovery_attempts ??= 0;
+  metrics.merge_conflict_recovered_prs_merged ??= 0;
+  metrics.merge_conflict_terminal_failures ??= 0;
+  metrics.resume_duplicate_prs_created ??= 0;
 }
