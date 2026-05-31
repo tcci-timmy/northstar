@@ -87,7 +87,7 @@ export class GitHubObservabilityAdapter {
         status: "skipped",
         reason: "github.project.project_id is not configured",
         mutates_lifecycle: false,
-        payload: input,
+        payload: redactedProjectionPayload(input),
       };
     }
     try {
@@ -101,7 +101,7 @@ export class GitHubObservabilityAdapter {
         projection_target: "github_project",
         status: "success",
         mutates_lifecycle: false,
-        payload: { ...input, metrics },
+        payload: redactedProjectionPayload(input, metrics),
       };
     } catch (error) {
       return {
@@ -109,7 +109,7 @@ export class GitHubObservabilityAdapter {
           "github_project",
           redactShortTokens(error instanceof Error ? error.message : String(error)),
           addSeconds(this.now(), this.retryDelaySeconds),
-          { payload: input },
+          { payload: redactedProjectionPayload(input) },
         ),
         mutates_lifecycle: false,
       };
@@ -177,4 +177,19 @@ function addSeconds(value: string, seconds: number): string {
 
 function redactShortTokens(value: string): string {
   return redactSecrets(value).replace(/\b(?:ghp|gho|github_pat)_[A-Za-z0-9_]+\b/g, "[REDACTED]");
+}
+
+function redactedProjectionPayload(
+  input: {
+    issueNumber: number;
+    lifecycleState: string;
+    projectId?: string;
+    fields?: Record<string, unknown>;
+  },
+  metrics?: Record<string, number>,
+): Record<string, unknown> {
+  return redactSecrets({
+    ...input,
+    ...(metrics === undefined ? {} : { metrics }),
+  });
 }

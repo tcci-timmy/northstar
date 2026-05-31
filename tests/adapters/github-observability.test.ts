@@ -181,6 +181,66 @@ test("project field sync converts Project v2 errors into retryable lifecycle-neu
   assert.doesNotMatch(result.last_error, /ghp_token/);
 });
 
+test("project field sync redacts secret-shaped field values from success projection payloads", async () => {
+  const secret = "github_pat_11SECRETSECRETSECRETSECRETSECRETSECRET";
+  const adapter = new GitHubObservabilityAdapter({
+    repo: "owner/repo",
+    token: "ghp_token",
+    fetch: fakeProjectFetch({
+      fields: [
+        singleSelectField("F_lifecycle", "Northstar Lifecycle", ["completed"]),
+        singleSelectField("F_status", "Status", ["Done"]),
+        projectField("F_pr", "PR URL", "TEXT"),
+        projectField("F_error", "Last Error", "TEXT"),
+      ],
+    }),
+  });
+
+  const result = await adapter.syncProjectFields({
+    issueNumber: 5,
+    projectId: "PVT_project_1",
+    lifecycleState: "completed",
+    fields: {
+      pr_url: "https://example.test/pr/11",
+      last_error: `remote failed with ${secret}`,
+    },
+  });
+
+  const serializedPayload = JSON.stringify(result.payload);
+  assert.equal(result.status, "success");
+  assert.equal(result.payload.issueNumber, 5);
+  assert.equal(result.payload.metrics.github_project_items_synced, 1);
+  assert.match(serializedPayload, /https:\/\/example\.test\/pr\/11/);
+  assert.doesNotMatch(serializedPayload, new RegExp(secret));
+});
+
+test("project field sync redacts secret-shaped field values from failure projection payloads", async () => {
+  const secret = "github_pat_22SECRETSECRETSECRETSECRETSECRETSECRET";
+  const adapter = new GitHubObservabilityAdapter({
+    repo: "owner/repo",
+    token: "ghp_token",
+    fetch: async () => jsonResponse({ errors: [{ message: "project unavailable" }] }),
+    now: () => "2026-05-30T00:00:00.000Z",
+  });
+
+  const result = await adapter.syncProjectFields({
+    issueNumber: 5,
+    projectId: "PVT_project_1",
+    lifecycleState: "completed",
+    fields: {
+      last_error: `worker emitted ${secret}`,
+      pr_url: "https://example.test/pr/11",
+    },
+  });
+
+  const serializedPayload = JSON.stringify(result.payload);
+  assert.equal(result.status, "failed");
+  assert.equal(result.payload.issueNumber, 5);
+  assert.equal(result.payload.lifecycleState, "completed");
+  assert.match(serializedPayload, /https:\/\/example\.test\/pr\/11/);
+  assert.doesNotMatch(serializedPayload, new RegExp(secret));
+});
+
 test("status marker helper appends or replaces status block deterministically", () => {
   assert.match(replaceStatusMarker("body", "State: running"), /^<!-- northstar-status -->/);
   assert.equal(
@@ -211,5 +271,28 @@ function projectField(id: string, name: string, dataType: string) {
     id,
     name,
     dataType,
+  };
+}
+
+function fakeProjectFetch(input: { fields: unknown[] }): typeof fetch {
+  return async (_url, init) => {
+    const body = JSON.parse(String(init?.body));
+    if (body.query.includes("IssueProjectItem")) {
+      return jsonResponse({
+        data: {
+          repository: {
+            issue: {
+              projectItems: {
+                nodes: [{ id: "PVTI_item_1", project: { id: "PVT_project_1" } }],
+              },
+            },
+          },
+        },
+      });
+    }
+    if (body.query.includes("ProjectFields")) {
+      return jsonResponse({ data: { node: { id: "PVT_project_1", fields: { nodes: input.fields } } } });
+    }
+    return jsonResponse({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: "PVTI_item_1" } } } });
   };
 }
