@@ -78,7 +78,7 @@ test("issue progress uses fallback label and replaces existing status marker", a
   assert.doesNotMatch(JSON.stringify(patches), /\nold\n/);
 });
 
-test("PR progress and project field sync are lifecycle-neutral", async () => {
+test("PR progress and skipped project field sync are lifecycle-neutral", async () => {
   const comments: unknown[] = [];
   const adapter = new GitHubObservabilityAdapter({
     repo: "owner/repo",
@@ -91,17 +91,87 @@ test("PR progress and project field sync are lifecycle-neutral", async () => {
 
   await adapter.syncPrProgress({ prNumber: 11, body: "Verifier approved" });
   const skipped = await adapter.syncProjectFields({ issueNumber: 5 });
-  const synced = await adapter.syncProjectFields({
-    issueNumber: 5,
-    projectId: "PVT_kwDOAA",
-    fields: { Lifecycle: "completed", PR: "https://example.test/pr/11" },
-  });
 
   assert.deepEqual(comments, [{ body: "Verifier approved" }]);
   assert.equal(skipped.status, "skipped");
+  assert.equal(skipped.reason, "github.project.project_id is not configured");
   assert.equal(skipped.mutates_lifecycle, false);
+});
+
+test("project field sync calls Project v2 client and returns projection result with metrics", async () => {
+  const graphqlRequests: string[] = [];
+  const adapter = new GitHubObservabilityAdapter({
+    repo: "owner/repo",
+    token: "ghp_token",
+    fetch: async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      graphqlRequests.push(body.query);
+      if (body.query.includes("IssueProjectItem")) {
+        return jsonResponse({
+          data: {
+            repository: {
+              issue: {
+                projectItems: {
+                  nodes: [{ id: "PVTI_item_1", project: { id: "PVT_project_1" } }],
+                },
+              },
+            },
+          },
+        });
+      }
+      if (body.query.includes("ProjectFields")) {
+        return jsonResponse({
+          data: {
+            node: {
+              id: "PVT_project_1",
+              fields: {
+                nodes: [
+                  singleSelectField("F_lifecycle", "Northstar Lifecycle", ["completed"]),
+                  singleSelectField("F_status", "Status", ["Done"]),
+                  projectField("F_pr", "PR URL", "TEXT"),
+                ],
+              },
+            },
+          },
+        });
+      }
+      return jsonResponse({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: "PVTI_item_1" } } } });
+    },
+  });
+
+  const synced = await adapter.syncProjectFields({
+    issueNumber: 5,
+    projectId: "PVT_project_1",
+    fields: { lifecycle: "completed", pr_url: "https://example.test/pr/11" },
+  });
+
   assert.equal(synced.status, "success");
+  assert.equal(synced.projection_target, "github_project");
   assert.equal(synced.mutates_lifecycle, false);
+  assert.equal(synced.payload.metrics.github_project_items_synced, 1);
+  assert.equal(synced.payload.metrics.github_project_pr_urls_synced, 1);
+  assert.equal(graphqlRequests.some((query) => query.includes("UpdateProjectField")), true);
+});
+
+test("project field sync converts Project v2 errors into retryable lifecycle-neutral projection failures", async () => {
+  const adapter = new GitHubObservabilityAdapter({
+    repo: "owner/repo",
+    token: "ghp_token",
+    fetch: async () => jsonResponse({ errors: [{ message: "bad token ghp_token" }] }),
+    now: () => "2026-05-30T00:00:00.000Z",
+  });
+
+  const result = await adapter.syncProjectFields({
+    issueNumber: 5,
+    projectId: "PVT_project_1",
+    fields: { lifecycle: "completed" },
+  });
+
+  assert.equal(result.status, "failed");
+  assert.equal(result.projection_target, "github_project");
+  assert.equal(result.mutates_lifecycle, false);
+  assert.equal(result.next_retry_at, "2026-05-30T00:01:00.000Z");
+  assert.doesNotMatch(result.last_error, /ghp_token/);
 });
 
 test("status marker helper appends or replaces status block deterministically", () => {
@@ -117,4 +187,22 @@ function jsonResponse(value: unknown): Response {
     status: 200,
     headers: { "content-type": "application/json" },
   });
+}
+
+function singleSelectField(id: string, name: string, options: string[]) {
+  return {
+    __typename: "ProjectV2SingleSelectField",
+    id,
+    name,
+    options: options.map((option) => ({ id: `${id}_${option}`, name: option })),
+  };
+}
+
+function projectField(id: string, name: string, dataType: string) {
+  return {
+    __typename: "ProjectV2Field",
+    id,
+    name,
+    dataType,
+  };
 }

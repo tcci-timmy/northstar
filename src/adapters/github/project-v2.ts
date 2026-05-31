@@ -1,0 +1,334 @@
+import { redactSecrets } from "../../runtime/redaction.ts";
+import type { LifecycleState } from "../../types/control-plane.ts";
+
+export const lifecycleStatusByState: Record<LifecycleState, string> = {
+  ready: "Todo",
+  claimed: "In Progress",
+  running: "In Progress",
+  verifying: "In Review",
+  verified: "Ready to Release",
+  release_pending: "Releasing",
+  completed: "Done",
+  failed: "Failed",
+  quarantined: "Blocked",
+};
+
+export interface GitHubProjectV2ClientOptions {
+  repo: string;
+  projectId: string;
+  token: string;
+  fetch?: typeof fetch;
+}
+
+export interface GitHubProjectV2SyncInput {
+  issueNumber: number;
+  lifecycle?: string;
+  prUrl?: string;
+  mergeSha?: string;
+  currentStage?: string;
+  lastError?: string;
+  retryCount?: number | string;
+  blockedBy?: string;
+  fields?: Record<string, unknown>;
+}
+
+export interface GitHubProjectV2Metrics {
+  github_project_items_synced: number;
+  github_project_status_done: number;
+  github_project_lifecycle_completed: number;
+  github_project_pr_urls_synced: number;
+  github_project_merge_shas_synced: number;
+  github_project_status_mismatches: number;
+}
+
+interface ProjectField {
+  id: string;
+  name: string;
+  dataType?: string;
+  options?: Array<{ id: string; name: string }>;
+}
+
+interface FieldDiscovery {
+  fieldsByName: Map<string, ProjectField>;
+}
+
+export class GitHubProjectV2Client {
+  private readonly owner: string;
+  private readonly name: string;
+  private readonly projectId: string;
+  private readonly token: string;
+  private readonly fetchImpl: typeof fetch;
+  private fieldDiscovery?: FieldDiscovery;
+
+  constructor(options: GitHubProjectV2ClientOptions) {
+    const [owner, name] = options.repo.split("/");
+    if (!owner || !name) {
+      throw new Error("GitHub Project sync requires repo in owner/name format");
+    }
+    this.owner = owner;
+    this.name = name;
+    this.projectId = options.projectId;
+    this.token = options.token;
+    this.fetchImpl = options.fetch ?? fetch;
+  }
+
+  async syncIssueFields(input: GitHubProjectV2SyncInput): Promise<GitHubProjectV2Metrics> {
+    const itemId = await this.discoverIssueProjectItemId(input.issueNumber);
+    const fields = await this.discoverFields();
+    const normalized = normalizeInput(input);
+    const updates: Array<{ fieldName: string; value: unknown; kind: "single_select" | "scalar" }> = [];
+
+    if (normalized.lifecycle) {
+      updates.push({ fieldName: "Northstar Lifecycle", value: normalized.lifecycle, kind: "single_select" });
+      const status = lifecycleStatusByState[normalized.lifecycle as LifecycleState];
+      if (!status) {
+        throw new Error(`GitHub Project sync cannot map lifecycle "${normalized.lifecycle}" to Status`);
+      }
+      updates.push({ fieldName: "Status", value: status, kind: "single_select" });
+    }
+
+    pushProvided(updates, "PR URL", normalized.prUrl);
+    pushProvided(updates, "Merge SHA", normalized.mergeSha);
+    pushProvided(updates, "Current Stage", normalized.currentStage);
+    pushProvided(updates, "Last Error", normalized.lastError);
+    pushProvided(updates, "Retry Count", normalized.retryCount);
+    pushProvided(updates, "Blocked By", normalized.blockedBy);
+
+    for (const update of updates) {
+      const field = fields.fieldsByName.get(update.fieldName);
+      if (!field) {
+        throw new Error(`GitHub Project sync missing required Project field "${update.fieldName}"`);
+      }
+      await this.updateField(itemId, field, update.value, update.kind);
+    }
+
+    const expectedStatus = normalized.lifecycle ? lifecycleStatusByState[normalized.lifecycle as LifecycleState] : undefined;
+    return {
+      github_project_items_synced: 1,
+      github_project_status_done: expectedStatus === "Done" ? 1 : 0,
+      github_project_lifecycle_completed: normalized.lifecycle === "completed" ? 1 : 0,
+      github_project_pr_urls_synced: normalized.prUrl === undefined ? 0 : 1,
+      github_project_merge_shas_synced: normalized.mergeSha === undefined ? 0 : 1,
+      github_project_status_mismatches: normalized.status && expectedStatus && normalized.status !== expectedStatus ? 1 : 0,
+    };
+  }
+
+  private async discoverIssueProjectItemId(issueNumber: number): Promise<string> {
+    const data = await this.graphql<{
+      repository?: {
+        issue?: {
+          projectItems?: {
+            nodes?: Array<{ id?: string; project?: { id?: string } | null } | null>;
+          };
+        } | null;
+      } | null;
+    }>(`
+      query IssueProjectItem($owner: String!, $name: String!, $issueNumber: Int!) {
+        repository(owner: $owner, name: $name) {
+          issue(number: $issueNumber) {
+            projectItems(first: 100) {
+              nodes {
+                id
+                project {
+                  id
+                }
+              }
+            }
+          }
+        }
+      }
+    `, { owner: this.owner, name: this.name, issueNumber });
+
+    const issue = data.repository?.issue;
+    if (!issue) {
+      throw new Error(`GitHub Project sync could not find issue #${issueNumber} in ${this.owner}/${this.name}`);
+    }
+    const item = issue.projectItems?.nodes?.find((node) => node?.project?.id === this.projectId);
+    if (!item?.id) {
+      throw new Error(`GitHub Project sync could not find Project item for issue #${issueNumber} in configured project`);
+    }
+    return item.id;
+  }
+
+  private async discoverFields(): Promise<FieldDiscovery> {
+    if (this.fieldDiscovery) {
+      return this.fieldDiscovery;
+    }
+
+    const data = await this.graphql<{
+      node?: {
+        id?: string;
+        fields?: {
+          nodes?: Array<ProjectField | null>;
+        };
+      } | null;
+    }>(`
+      query ProjectFields($projectId: ID!) {
+        node(id: $projectId) {
+          ... on ProjectV2 {
+            id
+            fields(first: 100) {
+              nodes {
+                __typename
+                ... on ProjectV2Field {
+                  id
+                  name
+                  dataType
+                }
+                ... on ProjectV2SingleSelectField {
+                  id
+                  name
+                  options {
+                    id
+                    name
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    `, { projectId: this.projectId });
+
+    if (data.node?.id !== this.projectId) {
+      throw new Error("GitHub Project sync could not discover configured Project fields");
+    }
+
+    const fieldsByName = new Map<string, ProjectField>();
+    for (const field of data.node.fields?.nodes ?? []) {
+      if (field?.id && field.name) {
+        fieldsByName.set(field.name, field);
+      }
+    }
+
+    this.fieldDiscovery = { fieldsByName };
+    return this.fieldDiscovery;
+  }
+
+  private async updateField(
+    itemId: string,
+    field: ProjectField,
+    rawValue: unknown,
+    kind: "single_select" | "scalar",
+  ): Promise<void> {
+    const value = kind === "single_select"
+      ? { singleSelectOptionId: optionIdFor(field, String(rawValue)) }
+      : scalarProjectValue(field, rawValue);
+
+    await this.graphql<{
+      updateProjectV2ItemFieldValue?: { projectV2Item?: { id?: string } | null } | null;
+    }>(`
+      mutation UpdateProjectField($projectId: ID!, $itemId: ID!, $fieldId: ID!, $value: ProjectV2FieldValue!) {
+        updateProjectV2ItemFieldValue(input: {
+          projectId: $projectId
+          itemId: $itemId
+          fieldId: $fieldId
+          value: $value
+        }) {
+          projectV2Item {
+            id
+          }
+        }
+      }
+    `, {
+      projectId: this.projectId,
+      itemId,
+      fieldId: field.id,
+      value,
+    });
+  }
+
+  private async graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
+    const response = await this.fetchImpl("https://api.github.com/graphql", {
+      method: "POST",
+      headers: {
+        "accept": "application/vnd.github+json",
+        "authorization": `Bearer ${this.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ query, variables }),
+    });
+    const text = await response.text();
+    if (!response.ok) {
+      throw new Error(redactProjectError(`GitHub Project GraphQL HTTP ${response.status}: ${text}`));
+    }
+
+    let payload: { data?: T; errors?: Array<{ message?: string }> };
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      throw new Error(redactProjectError(`GitHub Project GraphQL returned invalid JSON: ${text}`));
+    }
+
+    if (payload.errors?.length) {
+      throw new Error(redactProjectError(`GitHub Project GraphQL failed: ${payload.errors.map((error) => error.message ?? "unknown error").join("; ")}`));
+    }
+    if (!payload.data) {
+      throw new Error("GitHub Project GraphQL returned no data");
+    }
+    return payload.data;
+  }
+}
+
+function normalizeInput(input: GitHubProjectV2SyncInput) {
+  const fields = input.fields ?? {};
+  return {
+    lifecycle: stringFrom(input.lifecycle ?? pick(fields, "lifecycle", "Lifecycle", "Northstar Lifecycle")),
+    status: stringFrom(pick(fields, "status", "Status")),
+    prUrl: stringFrom(input.prUrl ?? pick(fields, "pr_url", "prUrl", "PR URL", "PR")),
+    mergeSha: stringFrom(input.mergeSha ?? pick(fields, "merge_sha", "mergeSha", "Merge SHA")),
+    currentStage: stringFrom(input.currentStage ?? pick(fields, "current_stage", "currentStage", "Current Stage")),
+    lastError: stringFrom(input.lastError ?? pick(fields, "last_error", "lastError", "Last Error")),
+    retryCount: input.retryCount ?? pick(fields, "retry_count", "retryCount", "Retry Count"),
+    blockedBy: stringFrom(input.blockedBy ?? pick(fields, "blocked_by", "blockedBy", "Blocked By")),
+  };
+}
+
+function pick(fields: Record<string, unknown>, ...keys: string[]): unknown {
+  for (const key of keys) {
+    if (fields[key] !== undefined && fields[key] !== null && fields[key] !== "") {
+      return fields[key];
+    }
+  }
+  return undefined;
+}
+
+function stringFrom(value: unknown): string | undefined {
+  if (value === undefined || value === null || value === "") {
+    return undefined;
+  }
+  return String(value);
+}
+
+function pushProvided(
+  updates: Array<{ fieldName: string; value: unknown; kind: "single_select" | "scalar" }>,
+  fieldName: string,
+  value: unknown,
+): void {
+  if (value !== undefined && value !== null && value !== "") {
+    updates.push({ fieldName, value, kind: "scalar" });
+  }
+}
+
+function optionIdFor(field: ProjectField, optionName: string): string {
+  const option = field.options?.find((item) => item.name === optionName);
+  if (!option?.id) {
+    throw new Error(`GitHub Project sync missing option "${optionName}" for Project field "${field.name}"`);
+  }
+  return option.id;
+}
+
+function scalarProjectValue(field: ProjectField, rawValue: unknown): { text: string } | { number: number } {
+  if (field.dataType === "NUMBER") {
+    const number = typeof rawValue === "number" ? rawValue : Number(rawValue);
+    if (!Number.isFinite(number)) {
+      throw new Error(`GitHub Project sync field "${field.name}" requires a numeric value`);
+    }
+    return { number };
+  }
+  return { text: String(rawValue) };
+}
+
+function redactProjectError(value: string): string {
+  return redactSecrets(value).replace(/\b(?:ghp|gho|github_pat)_[A-Za-z0-9_]+\b/g, "[REDACTED]");
+}

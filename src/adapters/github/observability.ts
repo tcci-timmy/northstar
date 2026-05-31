@@ -1,5 +1,6 @@
 import { redactSecrets } from "../../runtime/redaction.ts";
 import { projectionFailureEvent } from "./projector.ts";
+import { GitHubProjectV2Client } from "./project-v2.ts";
 
 export interface GitHubObservabilityAdapterOptions {
   repo: string;
@@ -15,6 +16,7 @@ export class GitHubObservabilityAdapter {
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => string;
   private readonly retryDelaySeconds: number;
+  private readonly projectClients = new Map<string, GitHubProjectV2Client>();
 
   constructor(options: GitHubObservabilityAdapterOptions) {
     this.repo = options.repo;
@@ -75,7 +77,7 @@ export class GitHubObservabilityAdapter {
   async syncProjectFields(input: {
     issueNumber: number;
     projectId?: string;
-    fields?: Record<string, string>;
+    fields?: Record<string, unknown>;
   }) {
     if (!input.projectId) {
       return {
@@ -87,13 +89,29 @@ export class GitHubObservabilityAdapter {
         payload: input,
       };
     }
-    return {
-      type: "projection_result",
-      projection_target: "github_project",
-      status: "success",
-      mutates_lifecycle: false,
-      payload: input,
-    };
+    try {
+      const metrics = await this.projectClient(input.projectId).syncIssueFields({
+        issueNumber: input.issueNumber,
+        fields: input.fields,
+      });
+      return {
+        type: "projection_result",
+        projection_target: "github_project",
+        status: "success",
+        mutates_lifecycle: false,
+        payload: { ...input, metrics },
+      };
+    } catch (error) {
+      return {
+        ...projectionFailureEvent(
+          "github_project",
+          redactShortTokens(error instanceof Error ? error.message : String(error)),
+          addSeconds(this.now(), this.retryDelaySeconds),
+          { payload: input },
+        ),
+        mutates_lifecycle: false,
+      };
+    }
   }
 
   private async request<T = unknown>(path: string, method: string, body?: unknown): Promise<T> {
@@ -115,6 +133,21 @@ export class GitHubObservabilityAdapter {
       "content-type": "application/json",
       "x-github-api-version": "2022-11-28",
     };
+  }
+
+  private projectClient(projectId: string): GitHubProjectV2Client {
+    const existing = this.projectClients.get(projectId);
+    if (existing) {
+      return existing;
+    }
+    const client = new GitHubProjectV2Client({
+      repo: this.repo,
+      projectId,
+      token: this.token,
+      fetch: this.fetchImpl,
+    });
+    this.projectClients.set(projectId, client);
+    return client;
   }
 }
 
