@@ -117,7 +117,7 @@ test("github intake emits retryable native dependency warnings without failing i
   assert.equal(packets.length, 1);
   assert.equal(warnings[0].event_type, "intake_warning_retryable");
   assert.equal(warnings[0].payload.native_dependency_api_failure_retryable, 1);
-  assert.equal(warnings[0].payload.native_dependency_api_failure_lifecycle_failures, 0);
+  assert.equal("native_dependency_api_failure_lifecycle_failures" in warnings[0].payload, false);
 });
 
 test("intake upsert is idempotent and appends auditable history facts", async () => {

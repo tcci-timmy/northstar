@@ -27,7 +27,6 @@ export interface RetryableIntakeWarning {
     message: string;
     next_retry_at?: string;
     native_dependency_api_failure_retryable: 1;
-    native_dependency_api_failure_lifecycle_failures: 0;
   };
 }
 
@@ -86,7 +85,6 @@ export function nativeDependencyFailureWarning(input: {
       message: input.message,
       next_retry_at: input.nextRetryAt,
       native_dependency_api_failure_retryable: 1,
-      native_dependency_api_failure_lifecycle_failures: 0,
     },
   };
 }

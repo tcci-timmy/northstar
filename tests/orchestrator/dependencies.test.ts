@@ -73,5 +73,5 @@ test("native dependency API failure records retryable warning without lifecycle 
 
   assert.equal(warning.event_type, "intake_warning_retryable");
   assert.equal(warning.payload.native_dependency_api_failure_retryable, 1);
-  assert.equal(warning.payload.native_dependency_api_failure_lifecycle_failures, 0);
+  assert.equal("native_dependency_api_failure_lifecycle_failures" in warning.payload, false);
 });
