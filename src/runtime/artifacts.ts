@@ -94,9 +94,7 @@ export function validateArtifactPayload(value: unknown, workflow?: WorkflowDefin
     numberValue(record.pr_number, "pr_number");
     requireString(record.base_branch, "base_branch");
     requireArray(record.gate_results, "gate_results");
-    if (!isSyntheticOrchestratorVerifierArtifact(record)) {
-      objectValue(record.verifier, "verifier");
-    }
+    objectValue(record.verifier, "verifier");
     if (record.browser_required !== undefined && typeof record.browser_required !== "boolean") {
       throw new ArtifactValidationError("ARTIFACT_FIELD_TYPE", "browser_required", "browser_required must be a boolean");
     }
@@ -135,10 +133,6 @@ export function validateArtifactPayload(value: unknown, workflow?: WorkflowDefin
   return normalized;
 }
 
-function isSyntheticOrchestratorVerifierArtifact(record: Record<string, unknown>): boolean {
-  return record.summary === "verification passed";
-}
-
 export function artifactRejectionHistory(issueId: string, rejection: Record<string, unknown>): HistoryEntry {
   return {
     event_type: "artifact_rejected",
@@ -154,7 +148,11 @@ export function artifactRejectionHistory(issueId: string, rejection: Record<stri
 
 function objectValue(value: unknown, path: string): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new ArtifactValidationError("ARTIFACT_FIELD_TYPE", path, `${path} must be an object`);
+    throw new ArtifactValidationError(
+      value === undefined ? "ARTIFACT_MISSING_FIELD" : "ARTIFACT_FIELD_TYPE",
+      path,
+      `${path} must be an object`,
+    );
   }
   return value as Record<string, unknown>;
 }

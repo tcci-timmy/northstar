@@ -123,6 +123,17 @@ test("evidence_packet pass requires PR gate metadata", () => {
   });
 
   assert.equal(artifact.artifact_kind, "evidence_packet");
+
+  assert.throws(() => validateArtifactPayload({
+    ...common,
+    artifact_kind: "evidence_packet",
+    role: "pr_verifier",
+    status: "pass",
+    summary: "verification passed",
+    pr_number: 42,
+    base_branch: "main",
+    gate_results: [{ name: "npm test", status: "pass" }],
+  }), /ARTIFACT_MISSING_FIELD at verifier/);
 });
 
 test("evidence_packet requires browser evidence when browser acceptance is required", () => {

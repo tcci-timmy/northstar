@@ -96,6 +96,7 @@ export function submitVerifierArtifact(input: {
       pr_number: input.prNumber,
       base_branch: "main",
       gate_results: [{ name: "orchestrator gate", status: "pass" }],
+      verifier: { session_id: input.childRunId },
     },
   }]);
 }
