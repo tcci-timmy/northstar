@@ -280,8 +280,8 @@ class ResumeObservability {
     this.metrics.github_pr_verifier_comment_created += 1;
   }
 
-  async syncProjectFields(input: { fields?: Record<string, string> }) {
-    if (input.fields?.lifecycle) this.metrics.github_project_lifecycle_field_synced += 1;
+  async syncProjectFields(input: { lifecycleState: string; fields?: Record<string, string> }) {
+    if (input.lifecycleState) this.metrics.github_project_lifecycle_field_synced += 1;
     if (input.fields?.pr_url) this.metrics.github_project_pr_url_field_synced += 1;
     return {
       type: "projection_result",

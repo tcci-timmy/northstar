@@ -13,6 +13,14 @@ export const lifecycleStatusByState: Record<LifecycleState, string> = {
   quarantined: "Blocked",
 };
 
+export function projectStatusForLifecycle(lifecycleState: string): { lifecycle: string; status: string } {
+  const status = lifecycleStatusByState[lifecycleState as LifecycleState];
+  if (!status) {
+    throw new Error(`GitHub Project sync cannot map lifecycle "${lifecycleState}" to Status`);
+  }
+  return { lifecycle: lifecycleState, status };
+}
+
 export interface GitHubProjectV2ClientOptions {
   repo: string;
   projectId: string;
@@ -79,11 +87,8 @@ export class GitHubProjectV2Client {
     const updates: Array<{ fieldName: string; value: unknown; kind: "single_select" | "scalar" }> = [];
 
     if (normalized.lifecycle) {
-      updates.push({ fieldName: "Northstar Lifecycle", value: normalized.lifecycle, kind: "single_select" });
-      const status = lifecycleStatusByState[normalized.lifecycle as LifecycleState];
-      if (!status) {
-        throw new Error(`GitHub Project sync cannot map lifecycle "${normalized.lifecycle}" to Status`);
-      }
+      const { lifecycle, status } = projectStatusForLifecycle(normalized.lifecycle);
+      updates.push({ fieldName: "Northstar Lifecycle", value: lifecycle, kind: "single_select" });
       updates.push({ fieldName: "Status", value: status, kind: "single_select" });
     }
 
@@ -102,7 +107,7 @@ export class GitHubProjectV2Client {
       await this.updateField(itemId, field, update.value, update.kind);
     }
 
-    const expectedStatus = normalized.lifecycle ? lifecycleStatusByState[normalized.lifecycle as LifecycleState] : undefined;
+    const expectedStatus = normalized.lifecycle ? projectStatusForLifecycle(normalized.lifecycle).status : undefined;
     return {
       github_project_items_synced: 1,
       github_project_status_done: expectedStatus === "Done" ? 1 : 0,

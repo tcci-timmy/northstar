@@ -90,7 +90,7 @@ test("PR progress and skipped project field sync are lifecycle-neutral", async (
   });
 
   await adapter.syncPrProgress({ prNumber: 11, body: "Verifier approved" });
-  const skipped = await adapter.syncProjectFields({ issueNumber: 5 });
+  const skipped = await adapter.syncProjectFields({ issueNumber: 5, lifecycleState: "running" });
 
   assert.deepEqual(comments, [{ body: "Verifier approved" }]);
   assert.equal(skipped.status, "skipped");
@@ -99,13 +99,13 @@ test("PR progress and skipped project field sync are lifecycle-neutral", async (
 });
 
 test("project field sync calls Project v2 client and returns projection result with metrics", async () => {
-  const graphqlRequests: string[] = [];
+  const graphqlRequests: Array<{ query: string; variables: Record<string, unknown> }> = [];
   const adapter = new GitHubObservabilityAdapter({
     repo: "owner/repo",
     token: "ghp_token",
     fetch: async (_url, init) => {
       const body = JSON.parse(String(init?.body));
-      graphqlRequests.push(body.query);
+      graphqlRequests.push(body);
       if (body.query.includes("IssueProjectItem")) {
         return jsonResponse({
           data: {
@@ -142,15 +142,22 @@ test("project field sync calls Project v2 client and returns projection result w
   const synced = await adapter.syncProjectFields({
     issueNumber: 5,
     projectId: "PVT_project_1",
-    fields: { lifecycle: "completed", pr_url: "https://example.test/pr/11" },
+    lifecycleState: "completed",
+    fields: { pr_url: "https://example.test/pr/11" },
   });
+
+  const updates = graphqlRequests.filter((request) => request.query.includes("UpdateProjectField"));
 
   assert.equal(synced.status, "success");
   assert.equal(synced.projection_target, "github_project");
   assert.equal(synced.mutates_lifecycle, false);
   assert.equal(synced.payload.metrics.github_project_items_synced, 1);
+  assert.equal(synced.payload.metrics.github_project_lifecycle_completed, 1);
+  assert.equal(synced.payload.metrics.github_project_status_done, 1);
   assert.equal(synced.payload.metrics.github_project_pr_urls_synced, 1);
-  assert.equal(graphqlRequests.some((query) => query.includes("UpdateProjectField")), true);
+  assert.deepEqual(updates.map((request) => request.variables.fieldId), ["F_lifecycle", "F_status", "F_pr"]);
+  assert.deepEqual(updates[0].variables.value, { singleSelectOptionId: "F_lifecycle_completed" });
+  assert.deepEqual(updates[1].variables.value, { singleSelectOptionId: "F_status_Done" });
 });
 
 test("project field sync converts Project v2 errors into retryable lifecycle-neutral projection failures", async () => {
@@ -164,7 +171,7 @@ test("project field sync converts Project v2 errors into retryable lifecycle-neu
   const result = await adapter.syncProjectFields({
     issueNumber: 5,
     projectId: "PVT_project_1",
-    fields: { lifecycle: "completed" },
+    lifecycleState: "completed",
   });
 
   assert.equal(result.status, "failed");

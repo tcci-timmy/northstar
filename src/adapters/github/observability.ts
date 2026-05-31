@@ -76,6 +76,7 @@ export class GitHubObservabilityAdapter {
 
   async syncProjectFields(input: {
     issueNumber: number;
+    lifecycleState: string;
     projectId?: string;
     fields?: Record<string, unknown>;
   }) {
@@ -92,6 +93,7 @@ export class GitHubObservabilityAdapter {
     try {
       const metrics = await this.projectClient(input.projectId).syncIssueFields({
         issueNumber: input.issueNumber,
+        lifecycle: input.lifecycleState,
         fields: input.fields,
       });
       return {

@@ -4,6 +4,7 @@ import { test } from "node:test";
 import {
   GitHubProjectV2Client,
   lifecycleStatusByState,
+  projectStatusForLifecycle,
 } from "../../src/adapters/github/project-v2.ts";
 
 test("exports viewer status mapping for every Northstar lifecycle state", () => {
@@ -17,6 +18,10 @@ test("exports viewer status mapping for every Northstar lifecycle state", () => 
     completed: "Done",
     failed: "Failed",
     quarantined: "Blocked",
+  });
+  assert.deepEqual(projectStatusForLifecycle("verifying"), {
+    lifecycle: "verifying",
+    status: "In Review",
   });
 });
 

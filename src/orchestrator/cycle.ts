@@ -303,7 +303,7 @@ export interface ProductionObservability {
     statusMarkdown: string;
   }): Promise<{ status?: string; mutates_lifecycle?: boolean } | unknown>;
   syncPrProgress?(input: { prNumber: number; body: string }): Promise<void>;
-  syncProjectFields?(input: { issueNumber: number; fields?: Record<string, string> }): Promise<unknown>;
+  syncProjectFields?(input: { issueNumber: number; lifecycleState: string; fields?: Record<string, string> }): Promise<unknown>;
 }
 
 export function createProductionOrchestratorFromConfig(input: {
@@ -370,8 +370,8 @@ async function syncProjectFields(
   if (!observability?.syncProjectFields || !Number.isInteger(issueNumber) || issueNumber <= 0) return;
   await ignoreProjectionFailure(() => observability.syncProjectFields!({
     issueNumber,
+    lifecycleState: lifecycle,
     fields: {
-      lifecycle,
       ...(prUrl ? { pr_url: prUrl } : {}),
     },
   }));
