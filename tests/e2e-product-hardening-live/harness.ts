@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
-import { access, chmod, mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -736,16 +736,19 @@ async function runHeadlessBrowserEvidence(input: {
   if (!result.stdout.includes("product-hardening-live-browser-pass")) {
     throw new Error("Headless browser evidence DOM did not include the pass marker");
   }
-  const screenshot = await stat(input.screenshotPath);
-  if (screenshot.size <= 0) {
-    throw new Error("Headless browser evidence screenshot was empty");
+  const screenshot = await readFile(input.screenshotPath);
+  if (!isPngSignature(screenshot)) {
+    throw new Error("Headless browser evidence screenshot was not a valid PNG");
   }
 }
 
 async function resolveBrowserBinary(preferred?: string): Promise<string> {
+  const configured = preferred ?? process.env.NORTHSTAR_BROWSER_BIN;
+  if (configured) {
+    return await validateBrowserBinary(configured);
+  }
+
   const candidates = [
-    preferred,
-    process.env.NORTHSTAR_BROWSER_BIN,
     "google-chrome",
     "google-chrome-stable",
     "chromium",
@@ -756,26 +759,49 @@ async function resolveBrowserBinary(preferred?: string): Promise<string> {
 
   for (const candidate of candidates) {
     try {
-      await runCommand(candidate, ["--version"], {
-        cwd: repoRoot,
-        env: process.env,
-        commandLog: [],
-        timeoutMs: 15_000,
-      });
-      return candidate;
+      return await validateBrowserBinary(candidate);
     } catch {
-      if (candidate.includes("/")) {
-        try {
-          await access(candidate, constants.X_OK);
-          return candidate;
-        } catch {
-          // Try the next candidate.
-        }
-      }
+      // Try the next known browser binary name.
     }
   }
 
-  throw new Error("Headless browser evidence requires Chrome/Chromium. Set NORTHSTAR_BROWSER_BIN to a browser executable.");
+  throw new Error("Headless browser evidence requires Chrome, Chromium, Google Chrome, or Microsoft Edge. Set NORTHSTAR_BROWSER_BIN to a supported browser executable.");
+}
+
+async function validateBrowserBinary(candidate: string): Promise<string> {
+  await access(candidate, constants.X_OK).catch((error: unknown) => {
+    if (!candidate.includes("/")) return;
+    throw error;
+  });
+  const result = await runCommand(candidate, ["--version"], {
+    cwd: repoRoot,
+    env: process.env,
+    commandLog: [],
+    timeoutMs: 15_000,
+  });
+  const versionOutput = [result.stdout, result.stderr].join("\n");
+  if (!isSupportedBrowserVersionOutput(versionOutput)) {
+    throw new Error([
+      `Headless browser evidence requires Chrome, Chromium, Google Chrome, or Microsoft Edge; ${candidate} reported unsupported version output.`,
+      "Set NORTHSTAR_BROWSER_BIN to a supported browser executable.",
+    ].join(" "));
+  }
+  return candidate;
+}
+
+export function isSupportedBrowserVersionOutput(output: string): boolean {
+  const normalized = output.trim();
+  return [
+    /^Chromium \d+(?:\.\d+){0,3}(?:\s|$)/,
+    /^Google Chrome(?: for Testing)? \d+(?:\.\d+){0,3}(?:\s|$)/,
+    /^Chrome \d+(?:\.\d+){0,3}(?:\s|$)/,
+    /^Microsoft Edge \d+(?:\.\d+){0,3}(?:\s|$)/,
+  ].some((pattern) => pattern.test(normalized));
+}
+
+export function isPngSignature(content: Uint8Array): boolean {
+  const pngSignature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  return content.length >= pngSignature.length && pngSignature.every((byte, index) => content[index] === byte);
 }
 
 function planIssue(
