@@ -12,6 +12,7 @@ import {
   formatProductHardeningSummary,
 } from "./metrics.ts";
 import {
+  cleanupProductHardeningFailureArtifacts,
   createProductHardeningIssuePlan,
   productHardeningEvidenceRoot,
   productHardeningProjectReadBackFields,
@@ -104,6 +105,82 @@ test("offline harness requires independent Project field read-back", () => {
   ]);
 });
 
+test("offline failure cleanup labels/comments issues and closes/comments matching PRs", async () => {
+  const calls: Array<{ type: string; number: number; body?: string; labels?: string[] }> = [];
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+
+    if (path.endsWith("/search/issues")) {
+      return jsonResponse({
+        items: [
+          { number: 88, html_url: "https://github.test/owner/repo/pull/88" },
+          { number: 89, html_url: "https://github.test/owner/repo/pull/89" },
+        ],
+      });
+    }
+    if (path.endsWith("/issues/88/comments")) {
+      calls.push({ type: "pr-comment", number: 88, body: body.body });
+      return jsonResponse({});
+    }
+    if (path.endsWith("/issues/89/comments")) {
+      calls.push({ type: "pr-comment", number: 89, body: body.body });
+      return jsonResponse({});
+    }
+    if (path.endsWith("/pulls/88")) {
+      calls.push({ type: "pr-close", number: 88 });
+      return jsonResponse({});
+    }
+    if (path.endsWith("/pulls/89")) {
+      calls.push({ type: "pr-close", number: 89 });
+      return jsonResponse({});
+    }
+
+    return jsonResponse({});
+  };
+
+  await cleanupProductHardeningFailureArtifacts({
+    github: {
+      addLabels: async (number: number, labels: string[]) => {
+        calls.push({ type: "issue-label", number, labels });
+      },
+      addIssueComment: async (number: number, body: string) => {
+        calls.push({ type: "issue-comment", number, body });
+        return { html_url: `https://github.test/issues/${number}#comment` };
+      },
+      closeIssue: async (number: number) => {
+        calls.push({ type: "issue-close", number });
+        return { state: "closed" };
+      },
+    },
+    issues: [
+      {
+        key: "A",
+        dependsOn: [],
+        consumerRunId: "run-123",
+        outputFile: "product-hardening-live/run-123/A.txt",
+        expectedContent: "run-123:A",
+        issueNumber: 44,
+        issueUrl: "https://github.test/owner/repo/issues/44",
+      },
+    ],
+    error: new Error("assertion failed with token gho_should_be_redacted"),
+    repo: "owner/repo",
+    token: "gho_fake",
+    runId: "run-123",
+    fetch: fetchImpl,
+  });
+
+  assert.deepEqual(calls.filter((call) => call.type === "issue-label"), [
+    { type: "issue-label", number: 44, labels: ["northstar:product-hardening-live-cleanup"] },
+  ]);
+  assert.match(calls.find((call) => call.type === "issue-comment")?.body ?? "", /Product hardening live E2E failed and cleaned up this issue/);
+  assert.doesNotMatch(calls.find((call) => call.type === "issue-comment")?.body ?? "", /gho_should_be_redacted/);
+  assert.deepEqual(calls.filter((call) => call.type === "issue-close"), [{ type: "issue-close", number: 44 }]);
+  assert.deepEqual(calls.filter((call) => call.type === "pr-close").map((call) => call.number), [88, 89]);
+  assert.equal(calls.filter((call) => call.type === "pr-comment").length, 2);
+});
+
 test("offline harness keeps smoke-only set until real live assertions complete", () => {
   const metrics = emptyProductHardeningMetrics();
 
@@ -141,6 +218,13 @@ test("metrics summary includes every required product hardening metric", () => {
   }
   assert.match(summary, /live_smoke_only=1/);
 });
+
+function jsonResponse(value: unknown, status = 200): Response {
+  return new Response(JSON.stringify(value), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
 
 test("live harness refuses to fake acceptance when live config is incomplete", async () => {
   await assert.rejects(

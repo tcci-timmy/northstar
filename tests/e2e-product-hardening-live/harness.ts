@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { constants } from "node:fs";
-import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -73,6 +73,8 @@ export const productHardeningProjectReadBackFields = [
 ] as const;
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const productHardeningFailureCleanupLabel = "northstar:product-hardening-live-cleanup";
+const defaultCdpCommandTimeoutMs = 10_000;
 
 export function createProductHardeningIssuePlan(runId: string): ProductHardeningIssuePlanItem[] {
   return [
@@ -86,6 +88,10 @@ export function createProductHardeningIssuePlan(runId: string): ProductHardening
 
 export function productHardeningEvidenceRoot(consumerRoot: string): string {
   return join(consumerRoot, ".northstar/runtime/evidence/product-hardening-live");
+}
+
+export function productHardeningArtifactRoot(runId: string): string {
+  return join(tmpdir(), "northstar-product-hardening-live-artifacts", runId);
 }
 
 export async function runProductHardeningLiveE2E(env: ProductHardeningLiveEnv): Promise<ProductHardeningLiveResult> {
@@ -264,6 +270,34 @@ export async function writeBrowserEvidence(input: {
   return evidenceJsonPath;
 }
 
+export async function preserveBrowserEvidenceArtifact(input: {
+  browserEvidencePath: string;
+  runId: string;
+  artifactRoot?: string;
+}): Promise<string> {
+  const sourceRoot = dirname(input.browserEvidencePath);
+  const artifactRoot = input.artifactRoot ?? productHardeningArtifactRoot(input.runId);
+  await rm(artifactRoot, { recursive: true, force: true });
+  await mkdir(artifactRoot, { recursive: true });
+  await cp(sourceRoot, artifactRoot, { recursive: true });
+
+  const preservedEvidencePath = join(artifactRoot, "browser-evidence.json");
+  const preservedScreenshotPath = join(artifactRoot, "browser-evidence.png");
+  const evidence = JSON.parse(await readFile(preservedEvidencePath, "utf8")) as {
+    browser_evidence?: {
+      screenshot?: {
+        path?: string;
+      };
+    };
+  };
+  if (evidence.browser_evidence?.screenshot) {
+    evidence.browser_evidence.screenshot.path = preservedScreenshotPath;
+    await writeFile(preservedEvidencePath, JSON.stringify(redactSecrets(evidence), null, 2));
+  }
+
+  return preservedEvidencePath;
+}
+
 async function runRealProductHardeningLivePath(env: ProductHardeningLiveEnv): Promise<ProductHardeningLiveResult> {
   const metrics = emptyProductHardeningMetrics();
   const runId = `northstar-product-hardening-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -349,17 +383,30 @@ async function runRealProductHardeningLivePath(env: ProductHardeningLiveEnv): Pr
       browserEvidenceComplete: metrics.live_browser_tests_passed >= 1,
       runtimeHistoryMetricsComplete: metrics.live_parallel_active_issue_workers >= 2 && metrics.dependency_order_violations === 0,
     });
+    const preservedBrowserEvidencePath = await preserveBrowserEvidenceArtifact({
+      browserEvidencePath,
+      runId,
+    });
 
     return {
       metrics,
       issueUrls: createdIssues.map((issue) => issue.issueUrl),
       prUrls: runtime.issueResults.map((issue) => issue.prUrl),
-      browserEvidencePath,
+      browserEvidencePath: preservedBrowserEvidencePath,
     };
   } catch (error) {
-    await cleanupCreatedIssues(github, createdIssues, error);
+    await cleanupProductHardeningFailureArtifacts({
+      github,
+      issues: createdIssues,
+      error,
+      repo: env.repo,
+      token: env.token,
+      runId,
+    });
     const message = redactSecrets(error instanceof Error ? error.message : String(error));
     throw new Error(`Product hardening live E2E failed on the real production path: ${message}`);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
   }
 }
 
@@ -987,11 +1034,38 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 async function connectCdp(webSocketDebuggerUrl: string): Promise<CdpConnection> {
-  const socket = new WebSocket(webSocketDebuggerUrl);
+  return await createCdpConnection(webSocketDebuggerUrl, {
+    WebSocketCtor: WebSocket,
+    commandTimeoutMs: defaultCdpCommandTimeoutMs,
+  });
+}
+
+export async function connectCdpForTest(
+  webSocketDebuggerUrl: string,
+  options: {
+    WebSocketCtor: CdpWebSocketConstructor;
+    commandTimeoutMs?: number;
+  },
+): Promise<CdpConnection> {
+  return await createCdpConnection(webSocketDebuggerUrl, {
+    WebSocketCtor: options.WebSocketCtor,
+    commandTimeoutMs: options.commandTimeoutMs ?? defaultCdpCommandTimeoutMs,
+  });
+}
+
+async function createCdpConnection(
+  webSocketDebuggerUrl: string,
+  options: {
+    WebSocketCtor: CdpWebSocketConstructor;
+    commandTimeoutMs: number;
+  },
+): Promise<CdpConnection> {
+  const socket = new options.WebSocketCtor(webSocketDebuggerUrl);
   let nextId = 1;
   const pending = new Map<number, {
     resolve: (value: unknown) => void;
     reject: (error: Error) => void;
+    timeout: ReturnType<typeof setTimeout>;
   }>();
 
   await new Promise<void>((resolveOpen, rejectOpen) => {
@@ -1009,6 +1083,7 @@ async function connectCdp(webSocketDebuggerUrl: string): Promise<CdpConnection> 
     const waiter = pending.get(message.id);
     if (!waiter) return;
     pending.delete(message.id);
+    clearTimeout(waiter.timeout);
     if (message.error) {
       waiter.reject(new Error(message.error.message ?? "DevTools command failed"));
       return;
@@ -1017,6 +1092,7 @@ async function connectCdp(webSocketDebuggerUrl: string): Promise<CdpConnection> 
   });
   socket.addEventListener("close", () => {
     for (const waiter of pending.values()) {
+      clearTimeout(waiter.timeout);
       waiter.reject(new Error("DevTools websocket closed"));
     }
     pending.clear();
@@ -1027,7 +1103,13 @@ async function connectCdp(webSocketDebuggerUrl: string): Promise<CdpConnection> 
       const id = nextId;
       nextId += 1;
       return new Promise((resolveSend, rejectSend) => {
-        pending.set(id, { resolve: resolveSend, reject: rejectSend });
+        const timeout = setTimeout(() => {
+          const waiter = pending.get(id);
+          if (!waiter) return;
+          pending.delete(id);
+          rejectSend(new Error(`DevTools command ${method} timed out after ${options.commandTimeoutMs}ms`));
+        }, options.commandTimeoutMs);
+        pending.set(id, { resolve: resolveSend, reject: rejectSend, timeout });
         socket.send(JSON.stringify({ id, method, params: params ?? {} }));
       });
     },
@@ -1137,9 +1219,18 @@ interface CdpTarget {
   webSocketDebuggerUrl: string;
 }
 
-interface CdpConnection {
+export interface CdpConnection {
   send(method: string, params?: Record<string, unknown>): Promise<unknown>;
   close(): void;
+}
+
+interface CdpWebSocketLike extends EventTarget {
+  send(message: string): void;
+  close(): void;
+}
+
+interface CdpWebSocketConstructor {
+  new(url: string): CdpWebSocketLike;
 }
 
 function planIssue(
@@ -1264,22 +1355,135 @@ function countSecretLeaks(text: string): number {
   return /gh[opsu]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+/i.test(text) ? 1 : 0;
 }
 
-async function cleanupCreatedIssues(
-  github: GitHubSandboxClient,
-  issues: CreatedPlanIssue[],
-  error: unknown,
-): Promise<void> {
-  const reason = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 1000);
-  for (const issue of issues) {
+export async function cleanupProductHardeningFailureArtifacts(input: {
+  github: Pick<GitHubSandboxClient, "addLabels" | "addIssueComment" | "closeIssue">;
+  issues: CreatedPlanIssue[];
+  error: unknown;
+  repo: string;
+  token: string;
+  runId: string;
+  fetch?: typeof fetch;
+}): Promise<void> {
+  const reason = redactSecrets(input.error instanceof Error ? input.error.message : String(input.error)).slice(0, 1000);
+  for (const issue of input.issues) {
     try {
-      await github.addIssueComment(issue.issueNumber, `Product hardening live E2E failed and cleaned up this issue.\n\nReason: ${reason}`);
+      await input.github.addLabels(issue.issueNumber, [productHardeningFailureCleanupLabel]);
     } catch {
       // Best-effort cleanup only.
     }
     try {
-      await github.closeIssue(issue.issueNumber);
+      await input.github.addIssueComment(issue.issueNumber, `Product hardening live E2E failed and cleaned up this issue.\n\nCleanup label: ${productHardeningFailureCleanupLabel}\nReason: ${reason}`);
+    } catch {
+      // Best-effort cleanup only.
+    }
+    try {
+      await input.github.closeIssue(issue.issueNumber);
     } catch {
       // Best-effort cleanup only.
     }
   }
+
+  const pullRequests = await discoverProductHardeningCleanupPullRequests(input).catch(() => []);
+  for (const pullRequest of pullRequests) {
+    try {
+      await addGitHubIssueComment({
+        repo: input.repo,
+        token: input.token,
+        number: pullRequest.number,
+        body: `Product hardening live E2E failed and cleaned up this pull request.\n\nAssociated run: ${input.runId}\nReason: ${reason}`,
+        fetch: input.fetch,
+      });
+    } catch {
+      // Best-effort cleanup only.
+    }
+    try {
+      await closeGitHubPullRequest({
+        repo: input.repo,
+        token: input.token,
+        number: pullRequest.number,
+        fetch: input.fetch,
+      });
+    } catch {
+      // Best-effort cleanup only.
+    }
+  }
+}
+
+async function discoverProductHardeningCleanupPullRequests(input: {
+  repo: string;
+  token: string;
+  runId: string;
+  issues: CreatedPlanIssue[];
+  fetch?: typeof fetch;
+}): Promise<Array<{ number: number; html_url?: string }>> {
+  const fetchImpl = input.fetch ?? fetch;
+  const queries = [
+    `${input.runId} repo:${input.repo} is:pr is:open`,
+    ...input.issues.map((issue) => `#${issue.issueNumber} repo:${input.repo} is:pr is:open`),
+  ];
+  const byNumber = new Map<number, { number: number; html_url?: string }>();
+
+  for (const query of queries) {
+    const response = await fetchImpl(`https://api.github.com/search/issues?q=${encodeURIComponent(query)}`, {
+      method: "GET",
+      headers: githubHeaders(input.token),
+    });
+    if (!response.ok) {
+      throw new Error(`GitHub cleanup PR discovery failed with ${response.status}: ${redactSecrets(await response.text())}`);
+    }
+    const payload = await response.json() as {
+      items?: Array<{ number?: number; html_url?: string }>;
+    };
+    for (const item of payload.items ?? []) {
+      if (typeof item.number === "number") {
+        byNumber.set(item.number, { number: item.number, html_url: item.html_url });
+      }
+    }
+  }
+
+  return [...byNumber.values()];
+}
+
+async function addGitHubIssueComment(input: {
+  repo: string;
+  token: string;
+  number: number;
+  body: string;
+  fetch?: typeof fetch;
+}): Promise<void> {
+  const fetchImpl = input.fetch ?? fetch;
+  const response = await fetchImpl(`https://api.github.com/repos/${input.repo}/issues/${input.number}/comments`, {
+    method: "POST",
+    headers: githubHeaders(input.token),
+    body: JSON.stringify({ body: input.body }),
+  });
+  if (!response.ok) {
+    throw new Error(`GitHub cleanup PR comment failed with ${response.status}: ${redactSecrets(await response.text())}`);
+  }
+}
+
+async function closeGitHubPullRequest(input: {
+  repo: string;
+  token: string;
+  number: number;
+  fetch?: typeof fetch;
+}): Promise<void> {
+  const fetchImpl = input.fetch ?? fetch;
+  const response = await fetchImpl(`https://api.github.com/repos/${input.repo}/pulls/${input.number}`, {
+    method: "PATCH",
+    headers: githubHeaders(input.token),
+    body: JSON.stringify({ state: "closed" }),
+  });
+  if (!response.ok) {
+    throw new Error(`GitHub cleanup PR close failed with ${response.status}: ${redactSecrets(await response.text())}`);
+  }
+}
+
+function githubHeaders(token: string): HeadersInit {
+  return {
+    "accept": "application/vnd.github+json",
+    "authorization": `Bearer ${token}`,
+    "content-type": "application/json",
+    "x-github-api-version": "2022-11-28",
+  };
 }
