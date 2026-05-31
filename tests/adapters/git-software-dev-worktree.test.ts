@@ -28,7 +28,7 @@ test("plans issue worktree outside consumer root and uses argv arrays", async ()
   });
 });
 
-test("commit and push uses issue worktree and rejects empty changes", async () => {
+test("commit and push rejects empty unchanged branch", async () => {
   const calls: Array<{ command: string; args: string[] }> = [];
   const operator = new SoftwareDevWorktreeOperator({
     projectRoot: "/repo",
@@ -37,6 +37,8 @@ test("commit and push uses issue worktree and rejects empty changes", async () =
     runCommand: async (command) => {
       calls.push(command);
       if (command.args.includes("status")) return { exitCode: 0, stdout: "", stderr: "" };
+      if (command.args.includes("rev-parse") && command.args.includes("HEAD")) return { exitCode: 0, stdout: "abc\n", stderr: "" };
+      if (command.args.includes("rev-parse") && command.args.includes("main")) return { exitCode: 0, stdout: "abc\n", stderr: "" };
       return { exitCode: 0, stdout: "", stderr: "" };
     },
   });
@@ -50,6 +52,32 @@ test("commit and push uses issue worktree and rejects empty changes", async () =
     command: "git",
     args: ["-C", "/repo/.northstar/runtime/worktrees/issue-42-build-report", "status", "--porcelain"],
   });
+});
+
+test("commit and push returns existing commit sha for clean branch ahead of base", async () => {
+  const calls: Array<{ command: string; args: string[] }> = [];
+  const operator = new SoftwareDevWorktreeOperator({
+    projectRoot: "/repo",
+    worktreesDir: ".northstar/runtime/worktrees",
+    baseBranch: "main",
+    runCommand: async (command) => {
+      calls.push(command);
+      if (command.args.includes("status")) return { exitCode: 0, stdout: "", stderr: "" };
+      if (command.args.includes("rev-parse") && command.args.includes("HEAD")) return { exitCode: 0, stdout: "commit-ahead\n", stderr: "" };
+      if (command.args.includes("rev-parse") && command.args.includes("main")) return { exitCode: 0, stdout: "base-commit\n", stderr: "" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const result = await operator.commitAndPush({
+    worktreePath: "/repo/.northstar/runtime/worktrees/issue-42-build-report",
+    branch: "northstar/issue-42-build-report",
+    message: "northstar issue 42",
+  });
+
+  assert.deepEqual(result, { pushed: true, commit_sha: "commit-ahead", reused: true });
+  assert.equal(calls.some((command) => command.args.includes("commit")), false);
+  assert.equal(calls.some((command) => command.args.includes("push")), true);
 });
 
 test("prepare issue worktree reuses existing worktree instead of failing", async () => {
@@ -92,7 +120,7 @@ test("worktree command failures are redacted and surfaced with stable codes", as
   );
 });
 
-test("commit and push runs add commit push and redacts git failure", async () => {
+test("commit and push runs add commit push and returns commit sha", async () => {
   const calls: Array<{ command: string; args: string[] }> = [];
   const operator = new SoftwareDevWorktreeOperator({
     projectRoot: "/repo",
@@ -100,6 +128,26 @@ test("commit and push runs add commit push and redacts git failure", async () =>
     baseBranch: "main",
     runCommand: async (command) => {
       calls.push(command);
+      if (command.args.includes("status")) return { exitCode: 0, stdout: " M file.txt\n", stderr: "" };
+      if (command.args.includes("rev-parse") && command.args.includes("HEAD")) return { exitCode: 0, stdout: "new-commit-sha\n", stderr: "" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const result = await operator.commitAndPush({ worktreePath: "/repo/wt", branch: "northstar/issue-9-change", message: "northstar issue 9" });
+
+  assert.deepEqual(result, { pushed: true, commit_sha: "new-commit-sha" });
+  assert.deepEqual(calls[1], { command: "git", args: ["-C", "/repo/wt", "add", "-A"] });
+  assert.deepEqual(calls[2], { command: "git", args: ["-C", "/repo/wt", "commit", "-m", "northstar issue 9"] });
+  assert.deepEqual(calls[3], { command: "git", args: ["-C", "/repo/wt", "push", "origin", "northstar/issue-9-change"] });
+});
+
+test("commit and push redacts git failure", async () => {
+  const operator = new SoftwareDevWorktreeOperator({
+    projectRoot: "/repo",
+    worktreesDir: ".northstar/runtime/worktrees",
+    baseBranch: "main",
+    runCommand: async (command) => {
       if (command.args.includes("status")) return { exitCode: 0, stdout: " M file.txt\n", stderr: "" };
       if (command.args.includes("commit")) return { exitCode: 1, stdout: "", stderr: "remote xoxb_abcdefghijklmnop1234" };
       return { exitCode: 0, stdout: "", stderr: "" };
@@ -110,9 +158,6 @@ test("commit and push runs add commit push and redacts git failure", async () =>
     () => operator.commitAndPush({ worktreePath: "/repo/wt", branch: "northstar/issue-9-change", message: "northstar issue 9" }),
     (error) => error instanceof Error && "code" in error && error.code === "WORKTREE_GIT_FAILED" && !/xoxb_/.test(error.message),
   );
-  assert.equal(calls.length, 3);
-  assert.deepEqual(calls[1], { command: "git", args: ["-C", "/repo/wt", "add", "-A"] });
-  assert.deepEqual(calls[2], { command: "git", args: ["-C", "/repo/wt", "commit", "-m", "northstar issue 9"] });
 });
 
 test("root worktree never receives checkout or switch main", () => {

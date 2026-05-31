@@ -34,13 +34,22 @@ export class SoftwareDevWorktreeOperator {
     return { path, branch, reused: result.exitCode !== 0 };
   }
 
-  async commitAndPush(input: { worktreePath: string; branch: string; message: string }): Promise<{ pushed: true }> {
+  async commitAndPush(input: { worktreePath: string; branch: string; message: string }): Promise<{ pushed: true; commit_sha: string; reused?: true }> {
     const status = await this.options.runCommand(gitCommand(["-C", input.worktreePath, "status", "--porcelain"]));
     if (status.exitCode !== 0) {
       throw new GitOperationError("WORKTREE_STATUS_FAILED", redactSecrets(status.stderr));
     }
     if (status.stdout.trim().length === 0) {
-      throw new GitOperationError("WORKTREE_NO_CHANGES", "WORKTREE_NO_CHANGES");
+      const head = await this.readCommit(input.worktreePath, "HEAD");
+      const base = await this.readCommit(input.worktreePath, this.options.baseBranch);
+      if (head === base) {
+        throw new GitOperationError("WORKTREE_NO_CHANGES", "WORKTREE_NO_CHANGES");
+      }
+      const push = await this.options.runCommand(gitCommand(["-C", input.worktreePath, "push", "origin", input.branch]));
+      if (push.exitCode !== 0) {
+        throw new GitOperationError("WORKTREE_GIT_FAILED", redactSecrets(push.stderr));
+      }
+      return { pushed: true, commit_sha: head, reused: true };
     }
 
     for (const command of [
@@ -54,7 +63,15 @@ export class SoftwareDevWorktreeOperator {
       }
     }
 
-    return { pushed: true };
+    return { pushed: true, commit_sha: await this.readCommit(input.worktreePath, "HEAD") };
+  }
+
+  private async readCommit(worktreePath: string, ref: string): Promise<string> {
+    const result = await this.options.runCommand(gitCommand(["-C", worktreePath, "rev-parse", ref]));
+    if (result.exitCode !== 0) {
+      throw new GitOperationError("WORKTREE_GIT_FAILED", redactSecrets(result.stderr));
+    }
+    return result.stdout.trim();
   }
 }
 
