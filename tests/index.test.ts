@@ -11,6 +11,7 @@ import "./skills/northstar-doctor.test.ts";
 import "./skills/northstar-operator-commands.test.ts";
 import "./skills/northstar-project-viewer.test.ts";
 import "./skills/northstar-recovery.test.ts";
+import "./skills/northstar-spec-plan-intake.test.ts";
 import "./workflow/workflow.test.ts";
 import "./workflow/workflow-validation.test.ts";
 import "./workflow/domain-workflow.test.ts";

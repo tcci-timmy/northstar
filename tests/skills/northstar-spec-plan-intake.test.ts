@@ -1,0 +1,197 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+const intakeModule = "../../skills/northstar/scripts/lib/spec-plan-intake.mjs";
+
+const specText = `# Search Completeness Spec
+
+## Objective
+Ship reliable search filtering with visible metrics.
+
+## Acceptance Criteria
+- Filters can be combined by status and owner.
+- Empty search states explain the next action.
+
+## Quantitative Metrics
+- search_filter_latency_ms_p95 <= 250
+- search_empty_state_helpfulness = 1
+
+## Required Tests
+- node --disable-warning=ExperimentalWarning tests/search/filter.test.ts
+`;
+
+const planText = `# Search Completeness Plan
+
+## Task 1: Build Filter Model
+
+Objective: Create the shared filter model.
+
+Scope:
+- Add parser and serializer for filter query state.
+
+Acceptance Criteria:
+- Filter state round-trips through URL params.
+- Invalid filter values are ignored.
+
+Quantitative Metrics:
+- filter_model_roundtrip_coverage = 1
+
+Required Tests:
+- node --disable-warning=ExperimentalWarning tests/search/filter-model.test.ts
+
+## Task 2: Render Search Results
+
+Depends-On: Task 1
+
+Objective: Render filtered result rows and empty states.
+
+Scope:
+- Connect the filter model to result rendering.
+
+Acceptance Criteria:
+- Matching rows update when filters change.
+- Empty results show recovery copy.
+
+Quantitative Metrics:
+- search_result_render_latency_ms_p95 <= 250
+
+Required Tests:
+- node --disable-warning=ExperimentalWarning tests/search/results.test.ts
+`;
+
+test("northstar spec plan intake generates dry-run issue drafts from plan tasks", async () => {
+  const { generateIssueDraftsFromSpecPlan } = await import(intakeModule);
+
+  const result = generateIssueDraftsFromSpecPlan({
+    specText,
+    planText,
+    specPath: "docs/specs/search.md",
+    planPath: "docs/plans/search.md",
+    repo: "owner/repo",
+  });
+
+  assert.equal(result.mode, "dry-run");
+  assert.equal(result.canMutate, false);
+  assert.equal(result.issueDrafts.length, 2);
+  assert.equal(result.metrics.spec_plan_inputs_validated, 1);
+  assert.equal(result.metrics.issues_generated_from_plan >= 2, true);
+  assert.equal(result.metrics.issue_acceptance_criteria_present, 1);
+  assert.equal(result.metrics.issue_quantitative_metrics_present, 1);
+  assert.equal(result.metrics.dependency_graph_edges, 1);
+  assert.equal(result.metrics.dependency_graph_cycles, 0);
+  assert.equal(result.metrics.dry_run_requires_no_github_mutation, 1);
+  assert.equal(result.metrics.secret_leaks_in_generated_issues, 0);
+
+  assert.equal(result.issueDrafts[0].title, "Task 1: Build Filter Model");
+  assert.equal(result.issueDrafts[0].source.specPath, "docs/specs/search.md");
+  assert.equal(result.issueDrafts[0].source.planPath, "docs/plans/search.md");
+  for (const section of [
+    "## Objective",
+    "## Source Documents",
+    "## Scope",
+    "## Acceptance Criteria",
+    "## Quantitative Metrics",
+    "## Required Tests",
+    "## Dependencies",
+    "## Northstar Execution Notes",
+  ]) {
+    assert.match(result.issueDrafts[0].body, new RegExp(section.replaceAll("#", "\\#")));
+  }
+  assert.match(result.issueDrafts[1].body, /Depends-On: #1/);
+});
+
+test("northstar spec plan intake requires explicit confirmation before apply mode can mutate", async () => {
+  const { generateIssueDraftsFromSpecPlan } = await import(intakeModule);
+
+  assert.throws(
+    () => generateIssueDraftsFromSpecPlan({
+      specText,
+      planText,
+      specPath: "docs/specs/search.md",
+      planPath: "docs/plans/search.md",
+      repo: "owner/repo",
+      mode: "apply",
+    }),
+    (error) => error?.code === "NORTHSTAR_SPEC_PLAN_APPLY_REQUIRES_CONFIRMATION"
+      && /NORTHSTAR_SPEC_PLAN_APPLY_REQUIRES_CONFIRMATION/.test(error.message),
+  );
+
+  const result = generateIssueDraftsFromSpecPlan({
+    specText,
+    planText,
+    specPath: "docs/specs/search.md",
+    planPath: "docs/plans/search.md",
+    repo: "owner/repo",
+    projectId: "PVT_kwDOExample",
+    mode: "apply",
+    confirmed: true,
+  });
+
+  assert.equal(result.mode, "apply");
+  assert.equal(result.canMutate, true);
+  assert.equal(result.applyPlan.repo, "owner/repo");
+  assert.equal(result.applyPlan.projectId, "PVT_kwDOExample");
+  assert.equal(result.metrics.apply_requires_confirmation, 1);
+  assert.equal(result.metrics.preflight_missing_project_fields_detected, 0);
+});
+
+test("northstar spec plan intake detects dependency cycles before apply", async () => {
+  const { generateIssueDraftsFromSpecPlan } = await import(intakeModule);
+
+  const cyclicPlanText = `# Cyclic Plan
+
+## Task 1: First
+Depends-On: Task 2
+
+Acceptance Criteria:
+- First task is tracked.
+
+Quantitative Metrics:
+- first_metric = 1
+
+Required Tests:
+- node tests/first.test.ts
+
+## Task 2: Second
+Depends-On: Task 1
+
+Acceptance Criteria:
+- Second task is tracked.
+
+Quantitative Metrics:
+- second_metric = 1
+
+Required Tests:
+- node tests/second.test.ts
+`;
+
+  assert.throws(
+    () => generateIssueDraftsFromSpecPlan({
+      specText,
+      planText: cyclicPlanText,
+      specPath: "docs/specs/search.md",
+      planPath: "docs/plans/cyclic.md",
+      repo: "owner/repo",
+      mode: "apply",
+      confirmed: true,
+    }),
+    (error) => error?.code === "NORTHSTAR_SPEC_PLAN_DEPENDENCY_CYCLE"
+      && /NORTHSTAR_SPEC_PLAN_DEPENDENCY_CYCLE/.test(error.message),
+  );
+});
+
+test("northstar spec plan intake rejects secret-shaped values before generating issue drafts", async () => {
+  const { generateIssueDraftsFromSpecPlan } = await import(intakeModule);
+
+  assert.throws(
+    () => generateIssueDraftsFromSpecPlan({
+      specText,
+      planText: `${planText}\n\n## Task 3: Never Leak ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD\n`,
+      specPath: "docs/specs/search.md",
+      planPath: "docs/plans/search.md",
+      repo: "owner/repo",
+    }),
+    (error) => error?.code === "NORTHSTAR_SPEC_PLAN_SECRET_LEAK_DETECTED"
+      && /NORTHSTAR_SPEC_PLAN_SECRET_LEAK_DETECTED/.test(error.message),
+  );
+});

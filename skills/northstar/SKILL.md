@@ -27,6 +27,7 @@ Use this skill when the user asks to set up, operate, observe, or recover Norths
 - "Run issue #123."
 - "Inspect issue #123."
 - "Release issue #123."
+- "Plan issues from this spec and implementation plan."
 - "Show Northstar progress."
 - "Recover issue #123."
 - "Recover stuck issues."
@@ -52,6 +53,14 @@ Map issue operations to Northstar CLI command plans:
 - `release`
 - `inspect`
 - `watch`
+
+### Plan Issues
+
+1. Read the design spec and implementation plan named by the user.
+2. Generate issue drafts with the Spec-To-Issues intake helper in `dry-run` mode by default.
+3. Review generated titles, source spec/plan paths, dependency markers, acceptance criteria, quantitative metrics, required tests, and secret-scan results.
+4. Ask for explicit confirmation before `apply`; only proceed when `confirmed === true`.
+5. Stop before mutation if the dependency graph has a cycle or generated issue content contains secret-shaped values.
 
 ### Recover
 
