@@ -157,6 +157,46 @@ test("software-dev driver reuses existing PR and does not duplicate", async () =
   assert.equal(github.createdPrCount, 0);
 });
 
+test("software-dev driver requires browser verifier evidence for browser acceptance issues", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-browser",
+    github: new RecordingGitHub(),
+    worker: new BrowserAcceptanceWorker(false),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const context = domainContext({ issueBody: "Acceptance: verify the change in a browser before release." });
+  const prepared = await driver.prepareStage(context);
+
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] }),
+    /ARTIFACT_BROWSER_EVIDENCE_REQUIRED/,
+  );
+});
+
+test("software-dev driver accepts browser verifier evidence from runtime context", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-browser-runtime",
+    github: new RecordingGitHub(),
+    worker: new BrowserAcceptanceWorker(true),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const context = domainContext({
+    runtimeContext: { browser_required: true },
+  });
+  const prepared = await driver.prepareStage(context);
+  const pr = await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
+
+  assert.equal(pr.prNumber, 17);
+});
+
 test("software-dev driver rejects malformed worker output and records metric", () => {
   const metrics = emptyMetrics();
 
@@ -316,12 +356,13 @@ test("software-dev command plan uses argv arrays and avoids root checkout", () =
 });
 
 function domainContext(roleOverride: Record<string, unknown>): DomainDriverContext {
+  const { issueBody, runtimeContext, ...roleDefinitionOverride } = roleOverride;
   return {
     issue: {
       id: "github:7",
       number: 7,
       title: "Template issue",
-      body: "Body details",
+      body: typeof issueBody === "string" ? issueBody : "Body details",
       sourceUrl: "https://github.test/issues/7",
     },
     workflow: {
@@ -338,10 +379,10 @@ function domainContext(roleOverride: Record<string, unknown>): DomainDriverConte
         agent: "build",
         load_skills: ["tdd"],
         timeout_seconds: 600,
-        ...roleOverride,
+        ...roleDefinitionOverride,
       },
     },
-    runtimeContext: {},
+    runtimeContext: (runtimeContext as DomainDriverContext["runtimeContext"] | undefined) ?? {},
   };
 }
 
@@ -404,6 +445,42 @@ class RecordingWorker {
       child_run_id: "child-verification-1",
       session_id: "session-verification-1",
       final_response: "verification complete",
+      shell_fallbacks: 0 as const,
+    };
+  }
+}
+
+class BrowserAcceptanceWorker extends RecordingWorker {
+  private readonly includeBrowserEvidence: boolean;
+
+  constructor(includeBrowserEvidence: boolean) {
+    super();
+    this.includeBrowserEvidence = includeBrowserEvidence;
+  }
+
+  override async runVerification() {
+    const artifact = {
+      schema_version: "1.0",
+      artifact_kind: "evidence_packet",
+      issue_number: 7,
+      role: "pr_verifier",
+      status: "pass",
+      observed_at: "2026-05-29T04:00:00.000Z",
+      summary: "verified",
+      retryable: false,
+      pr_number: 17,
+      base_branch: "main",
+      gate_results: [{ name: "npm test", status: "pass" }],
+      verifier: { session_id: "verifier-1" },
+      ...(this.includeBrowserEvidence
+        ? { browser_evidence: { ran: true, tests_passed: 2, screenshots: ["evidence/browser.png"] } }
+        : {}),
+    };
+    return {
+      root_session_id: "root-verification-1",
+      child_run_id: "child-verification-1",
+      session_id: "session-verification-1",
+      final_response: JSON.stringify(artifact),
       shell_fallbacks: 0 as const,
     };
   }

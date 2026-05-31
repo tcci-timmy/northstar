@@ -1,4 +1,5 @@
 import { commandSpec, type CommandSpec } from "../adapters/platform/process.ts";
+import { ArtifactValidationError, validateArtifactPayload } from "../runtime/artifacts.ts";
 import type { HostAdapter, HostChildRunResult, StartBackgroundChildRequest, StartRootSessionRequest } from "../types/host.ts";
 import type {
   DomainDriver,
@@ -263,6 +264,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       prompt,
     });
     validateWorkerOutput(this.kind, "verification", verification.final_response, this.metrics);
+    validateVerifierArtifactIfBrowserRequired(input, verification.final_response, this.metrics);
     this.metrics.software_dev_driver_shell_fallbacks += verification.shell_fallbacks;
     this.host.enqueue({
       rootSessionId: verification.root_session_id,
@@ -398,6 +400,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       prompt: verificationPrompt,
     });
     validateWorkerOutput(this.kind, "verification", verification.final_response, this.metrics);
+    validateVerifierArtifactIfBrowserRequired(input, verification.final_response, this.metrics);
     this.metrics.software_dev_driver_shell_fallbacks += verification.shell_fallbacks;
     this.host.enqueue({
       rootSessionId: verification.root_session_id,
@@ -474,6 +477,39 @@ export function validateWorkerOutput(kind: string, role: string, finalResponse: 
     metrics.software_dev_driver_secret_leaks += 1;
     throw new Error(`${kind} ${role} worker response contained a secret-shaped value`);
   }
+}
+
+function validateVerifierArtifactIfBrowserRequired(
+  context: DomainDriverContext,
+  finalResponse: string,
+  metrics: SoftwareDevMetrics,
+): void {
+  if (!browserAcceptanceRequired(context)) return;
+  let artifact: unknown;
+  try {
+    artifact = JSON.parse(finalResponse);
+  } catch (error) {
+    metrics.software_dev_malformed_artifacts_rejected += 1;
+    throw new Error("browser acceptance requires a structured verifier evidence artifact", { cause: error });
+  }
+  if (typeof artifact !== "object" || artifact === null || Array.isArray(artifact)) {
+    metrics.software_dev_malformed_artifacts_rejected += 1;
+    throw new Error("browser acceptance requires a structured verifier evidence artifact");
+  }
+  try {
+    validateArtifactPayload({ ...(artifact as Record<string, unknown>), browser_required: true });
+  } catch (error) {
+    if (error instanceof ArtifactValidationError) {
+      metrics.software_dev_malformed_artifacts_rejected += 1;
+    }
+    throw error;
+  }
+}
+
+function browserAcceptanceRequired(context: DomainDriverContext): boolean {
+  const runtimeContext = context.runtimeContext as Record<string, unknown>;
+  if (runtimeContext.browser_required === true || runtimeContext.browser_acceptance_required === true) return true;
+  return /\b(browser acceptance|browser_required|browser required|verify\b[^.]{0,80}\bbrowser|playwright|screenshot)\b/i.test(context.issue.body);
 }
 
 export function createSoftwareDevCommandPlan(input: {
