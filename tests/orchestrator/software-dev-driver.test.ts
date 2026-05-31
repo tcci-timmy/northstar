@@ -24,6 +24,8 @@ test("software-dev prompt uses workflow template and issue/worktree context", ()
   assert.match(prompt, /\/tmp\/northstar\/worktrees\/issue-7/);
   assert.match(prompt, /northstar\/7-template/);
   assert.match(prompt, /branch, commit_sha, changed_files/);
+  assert.match(prompt, /Do not leave long-running foreground commands/);
+  assert.match(prompt, /npm run dev/);
 });
 
 test("software-dev prompt has deterministic default when template is omitted", () => {
@@ -39,6 +41,7 @@ test("software-dev prompt has deterministic default when template is omitted", (
   assert.match(prompt, /Stage: implementation/);
   assert.match(prompt, /Role: issue_worker/);
   assert.match(prompt, /Expected artifact fields: branch, commit_sha/);
+  assert.match(prompt, /Use build, unit, coverage, or Playwright commands that terminate/);
 });
 
 test("software-dev driver reuses an existing branch and queues live host sessions", async () => {

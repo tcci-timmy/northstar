@@ -340,7 +340,7 @@ export function buildSoftwareDevPrompt(input: {
       "Expected artifact fields: {{expected_artifact_fields}}",
     ].join("\n");
 
-  return template
+  const rendered = template
     .replaceAll("{{issue_title}}", input.context.issue.title)
     .replaceAll("{{issue_body}}", input.context.issue.body)
     .replaceAll("{{stage_name}}", input.context.stage.name)
@@ -348,6 +348,15 @@ export function buildSoftwareDevPrompt(input: {
     .replaceAll("{{worktree_path}}", input.worktreePath)
     .replaceAll("{{branch}}", input.branch)
     .replaceAll("{{expected_artifact_fields}}", input.expectedArtifactFields.join(", "));
+  return [
+    rendered,
+    "",
+    "Production execution constraints:",
+    "- Do not leave long-running foreground commands running. Do not run `npm run dev` as a foreground command.",
+    "- Use build, unit, coverage, or Playwright commands that terminate.",
+    "- If a dev server is required for browser tests, rely on the Playwright webServer config or start and stop it within the same command.",
+    "- Before final response, stop any server process you started and summarize the terminating verification commands you ran.",
+  ].join("\n");
 }
 
 export function validateWorkerOutput(kind: string, role: string, finalResponse: string, metrics: SoftwareDevMetrics): void {
