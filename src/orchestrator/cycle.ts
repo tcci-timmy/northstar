@@ -257,9 +257,10 @@ export function createProductionOrchestrator(options: {
         ["ready", "running", "verifying", "verified", "release_pending"].includes(snapshot.lifecycle_state)
       );
       for (const snapshot of allIssues) {
-        if (terminalProjectProjectionNeeded(options.store, snapshot)) {
+        if (terminalProjectProjectionNeeded(options.store, snapshot, options.now())) {
           await syncProjectProjection(options.observability, manual, options.store, snapshot, workflow, options.projectId, {
             persistSyncedMarker: true,
+            persistRetryMarker: true,
           });
         }
       }
@@ -389,7 +390,7 @@ async function syncProjectProjection(
   snapshot: IssueSnapshot,
   workflow: WorkflowDefinition,
   projectId: string | undefined,
-  options: { persistSyncedMarker?: boolean } = {},
+  options: { persistSyncedMarker?: boolean; persistRetryMarker?: boolean } = {},
 ): Promise<void> {
   const issueNumber = issueNumberFromSnapshot(snapshot);
   if (!observability?.syncProjectFields || !Number.isInteger(issueNumber) || issueNumber <= 0) return;
@@ -401,7 +402,9 @@ async function syncProjectProjection(
       projectId,
       fields,
     });
-    const status = recordProjectProjectionResult(metrics, store, snapshot, workflow, result, fields);
+    const status = recordProjectProjectionResult(metrics, store, snapshot, workflow, result, fields, {
+      persistRetryMarker: options.persistRetryMarker === true,
+    });
     if (options.persistSyncedMarker && (status === "success" || status === "skipped")) {
       persistProjectProjectionMarker(store, snapshot, fields, status);
     }
@@ -449,12 +452,17 @@ function recordProjectProjectionResult(
   workflow: WorkflowDefinition,
   result: unknown,
   fields: Record<string, unknown>,
+  options: { persistRetryMarker?: boolean } = {},
 ): "success" | "failed" | "skipped" | "unknown" {
   const record = typeof result === "object" && result !== null ? result as Record<string, unknown> : {};
   if (record.status === "failed") {
     metrics.github_projection_failures_retryable += 1;
     metrics.github_projection_failures_do_not_mutate_lifecycle += record.mutates_lifecycle === true ? 0 : 1;
-    persistProjectionFailure(store, snapshot, workflow, projectionFailureFromRecord(record));
+    const event = projectionFailureFromRecord(record);
+    persistProjectionFailure(store, snapshot, workflow, event);
+    if (options.persistRetryMarker) {
+      persistProjectProjectionRetryMarker(store, snapshot, event);
+    }
     return "failed";
   }
   if (record.status === "skipped") return "skipped";
@@ -499,13 +507,44 @@ function persistProjectProjectionMarker(
   });
 }
 
-function terminalProjectProjectionNeeded(store: SqliteControlPlaneStore, snapshot: IssueSnapshot): boolean {
+function persistProjectProjectionRetryMarker(
+  store: SqliteControlPlaneStore,
+  snapshot: IssueSnapshot,
+  event: Extract<RuntimeEvent, { type: "projection_result" }>,
+): void {
+  store.recordIdempotentHistory(snapshot.issue_id, {
+    event_type: "project_projection_retry_scheduled",
+    payload: {
+      projection_target: "github_project",
+      lifecycle: snapshot.lifecycle_state,
+      next_retry_at: event.next_retry_at,
+      last_error: event.last_error,
+      idempotency_key: `${terminalProjectProjectionKey(snapshot)}:retry:${event.next_retry_at}`,
+    },
+  });
+}
+
+function terminalProjectProjectionNeeded(store: SqliteControlPlaneStore, snapshot: IssueSnapshot, now: string): boolean {
   if (snapshot.lifecycle_state !== "failed" && snapshot.lifecycle_state !== "quarantined") return false;
-  return !store.listHistory(snapshot.issue_id).some((entry) =>
+  const history = store.listHistory(snapshot.issue_id);
+  if (history.some((entry) =>
     entry.event_type === "project_projection_synced" &&
     entry.payload.projection_target === "github_project" &&
     entry.payload.lifecycle === snapshot.lifecycle_state
-  );
+  )) {
+    return false;
+  }
+
+  const retry = history
+    .filter((entry) =>
+      entry.event_type === "project_projection_retry_scheduled" &&
+      entry.payload.projection_target === "github_project" &&
+      entry.payload.lifecycle === snapshot.lifecycle_state &&
+      typeof entry.payload.next_retry_at === "string"
+    )
+    .at(-1);
+  if (!retry) return true;
+  return Date.parse(String(retry.payload.next_retry_at)) <= Date.parse(now);
 }
 
 function terminalProjectProjectionKey(snapshot: IssueSnapshot): string {

@@ -343,6 +343,60 @@ test("production run cycle syncs terminal Project lifecycle projections once", a
   }
 });
 
+test("production run cycle gates terminal Project projection retries until retry time", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-terminal-retry-project-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  let now = "2026-05-31T00:00:00.000Z";
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return {
+        type: "projection_result",
+        projection_target: "github_project",
+        status: "failed",
+        last_error: "project outage",
+        next_retry_at: "2026-05-31T00:05:00.000Z",
+        mutates_lifecycle: false,
+      };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:49", {
+      lifecycle_state: "failed",
+      runtime_context_json: { issue_packet: { issue_number: "49" }, stage_cursor: "implementation", last_error: "terminal failure" },
+    }));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => now,
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    now = "2026-05-31T00:05:01.000Z";
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+
+    assert.deepEqual(projectSyncs.map((sync) => sync.lifecycleState), ["failed", "failed"]);
+    assert.equal(store.getIssue("github:49").lifecycle_state, "failed");
+    assert.equal(store.listHistory("github:49").filter((entry) => entry.event_type === "projection_failed").length, 2);
+    assert.equal(store.listHistory("github:49").filter((entry) => entry.event_type === "project_projection_retry_scheduled").length, 1);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 class DeterministicHost implements HostAdapter {
   private root = 0;
   private child = 0;
