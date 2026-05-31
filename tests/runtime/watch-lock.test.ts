@@ -226,6 +226,56 @@ test("invalid lock is reclaimed with invalid lock reason", async () => {
   }
 });
 
+test("superseded lease cannot heartbeat or release reclaimed lock", async () => {
+  const root = await tmpRoot("superseded-owner");
+  const lockPath = join(root, "watch.lock");
+  const configPath = join(root, ".northstar.yaml");
+  try {
+    const first = await acquireFileWatchWriter({
+      path: lockPath,
+      projectRoot: root,
+      configPath,
+      staleAfterSeconds: 120,
+      now: () => "2026-05-31T01:00:00.000Z",
+      isPidAlive: () => true,
+      host: "first-host",
+    });
+    assert.equal(first.acquired, true);
+
+    const second = await acquireFileWatchWriter({
+      path: lockPath,
+      projectRoot: root,
+      configPath,
+      staleAfterSeconds: 120,
+      now: () => "2026-05-31T01:03:00.000Z",
+      isPidAlive: () => false,
+      host: "second-host",
+    });
+    assert.equal(second.acquired, true);
+    assert.equal(second.reclaimed, true);
+
+    const secondRecord = JSON.parse(await readFile(lockPath, "utf8"));
+    await assert.rejects(
+      () => first.lease!.heartbeat("2026-05-31T01:04:00.000Z"),
+      /stale watch lock owner/,
+    );
+    assert.deepEqual(JSON.parse(await readFile(lockPath, "utf8")), secondRecord);
+
+    await first.lease!.release();
+    assert.deepEqual(JSON.parse(await readFile(lockPath, "utf8")), secondRecord);
+
+    await second.lease!.heartbeat("2026-05-31T01:05:00.000Z");
+    const heartbeatRecord = JSON.parse(await readFile(lockPath, "utf8"));
+    assert.equal(heartbeatRecord.host, "second-host");
+    assert.equal(heartbeatRecord.heartbeat_at, "2026-05-31T01:05:00.000Z");
+
+    await second.lease!.release();
+    await assert.rejects(() => readFile(lockPath, "utf8"), /ENOENT/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("store records compact admin history for reclaimed watch locks", async () => {
   const root = await tmpRoot("admin-history");
   try {
