@@ -442,6 +442,55 @@ test("interleaved reclaim cannot produce two usable owners", async () => {
   }
 });
 
+test("reclaim publish link contention returns not acquired instead of throwing", async () => {
+  const root = await tmpRoot("link-contention");
+  const lockPath = join(root, "watch.lock");
+  const configPath = join(root, ".northstar.yaml");
+  let second: Awaited<ReturnType<typeof acquireFileWatchWriter>> | undefined;
+  try {
+    await writeFile(lockPath, JSON.stringify({
+      pid: 111,
+      started_at: "2026-05-31T01:00:00.000Z",
+      heartbeat_at: "2026-05-31T01:00:00.000Z",
+      project_root: root,
+      config_path: configPath,
+      host: "stale-host",
+    }));
+
+    const first = await acquireFileWatchWriter({
+      path: lockPath,
+      projectRoot: root,
+      configPath,
+      staleAfterSeconds: 120,
+      now: () => "2026-05-31T01:03:00.000Z",
+      isPidAlive: () => false,
+      host: "first-reclaimer",
+      testHooks: {
+        beforeReclaimLink: async () => {
+          second = await acquireFileWatchWriter({
+            path: lockPath,
+            projectRoot: root,
+            configPath,
+            staleAfterSeconds: 120,
+            now: () => "2026-05-31T01:04:00.000Z",
+            isPidAlive: () => false,
+            host: "second-reclaimer",
+          });
+        },
+      },
+    });
+
+    assert.equal(second?.acquired, true);
+    assert.equal(first.acquired, false);
+    assert.equal(first.reason, "fresh_writer_exists");
+    assert.equal(first.lease, undefined);
+    assert.equal(JSON.parse(await readFile(lockPath, "utf8")).host, "second-reclaimer");
+    await second!.lease!.release();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 async function ownerFiles(root: string): Promise<string[]> {
   return (await readdir(root)).filter((file) => file.endsWith(".owner"));
 }

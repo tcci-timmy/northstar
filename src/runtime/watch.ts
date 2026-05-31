@@ -42,7 +42,11 @@ export function createWatchLoop(options: WatchLoopOptions) {
           }
           await options.runCycle();
           cycles += 1;
-          await writer.heartbeat?.((options.now ?? (() => new Date().toISOString()))());
+          try {
+            await writer.heartbeat?.((options.now ?? (() => new Date().toISOString()))());
+          } catch {
+            return { cycles, skipped_reason: "writer_lock_lost" };
+          }
           if (options.shouldStop() || cycles === options.maxCycles) {
             break;
           }

@@ -50,6 +50,7 @@ interface WatchLockTestHooks {
   beforeHeartbeatWrite?: () => Promise<void>;
   beforeReleaseRemove?: () => Promise<void>;
   beforeReclaimPublish?: () => Promise<void>;
+  beforeReclaimLink?: () => Promise<void>;
 }
 
 export async function acquireFileWatchWriter(input: WatchLockAcquireInput): Promise<WatchLockAcquireResult> {
@@ -240,10 +241,17 @@ async function tryReplaceLock(
     return false;
   }
   await rm(path, { force: true });
+  await testHooks?.beforeReclaimLink?.();
   try {
     await link(ownerPath, path);
   } catch (error) {
     await rm(ownerPath, { force: true });
+    if (error instanceof Error && "code" in error && (error as { code?: string }).code === "EEXIST") {
+      return false;
+    }
+    if (await readLock(path)) {
+      return false;
+    }
     throw new Error(`Unable to publish watch lock ownership: ${error instanceof Error ? error.message : String(error)}`);
   }
   if (!await isCurrentOwner(path, record.lease_id)) {

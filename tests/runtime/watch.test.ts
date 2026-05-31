@@ -120,6 +120,33 @@ test("watch loop stops before a cycle when writer ownership is lost", async () =
   assert.equal(result.skipped_reason, "writer_lock_lost");
 });
 
+test("watch loop reports ownership loss when heartbeat fails after a completed cycle", async () => {
+  let cycles = 0;
+  const loop = createWatchLoop({
+    intervalMs: 1,
+    maxCycles: 2,
+    acquireWriter: async () => ({
+      assertCurrentOwner: async () => undefined,
+      heartbeat: async () => {
+        throw new Error("stale watch lock owner");
+      },
+      release: async () => undefined,
+    }),
+    runCycle: async () => {
+      cycles += 1;
+      return { activeIssues: 1, effectsStarted: 0 };
+    },
+    sleep: async () => undefined,
+    shouldStop: () => false,
+  });
+
+  const result = await loop.run();
+
+  assert.equal(cycles, 1);
+  assert.equal(result.cycles, 1);
+  assert.equal(result.skipped_reason, "writer_lock_lost");
+});
+
 test("file watch writer lock rejects a second writer", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-watch-lock-"));
   try {
