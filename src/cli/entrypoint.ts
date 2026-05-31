@@ -68,6 +68,11 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     return 0;
   }
 
+  if (["intake", "start", "reconcile", "release", "inspect"].includes(argv[0] ?? "") && (argv[1] === "--help" || argv[1] === "-h")) {
+    console.log(formatNorthstarHelp());
+    return 0;
+  }
+
   if (argv[0] === "watch") {
     return await runWatchCommand(argv.slice(1));
   }

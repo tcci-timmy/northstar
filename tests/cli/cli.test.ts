@@ -136,6 +136,22 @@ test("watch help documents daemon e2e safe bounded flags", () => {
   assert.match(help, /--log-json/);
 });
 
+test("manual command help prints without loading project config", async () => {
+  const output: string[] = [];
+  const originalLog = console.log;
+  console.log = (value?: unknown) => {
+    output.push(String(value ?? ""));
+  };
+  try {
+    assert.equal(await main(["inspect", "--help"]), 0);
+  } finally {
+    console.log = originalLog;
+  }
+
+  assert.match(output.join("\n"), /northstar inspect/);
+  assert.match(output.join("\n"), /northstar release/);
+});
+
 test("watch command parses bounded daemon options", () => {
   const parsed = runNorthstarCli(["watch", "--max-cycles", "5", "--interval-ms", "50", "--log-json"]);
 
