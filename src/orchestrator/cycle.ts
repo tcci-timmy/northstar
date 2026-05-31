@@ -261,6 +261,7 @@ export function createProductionOrchestrator(options: {
           await syncProjectProjection(options.observability, manual, options.store, snapshot, workflow, options.projectId, {
             persistSyncedMarker: true,
             persistRetryMarker: true,
+            now: options.now(),
           });
         }
       }
@@ -390,7 +391,7 @@ async function syncProjectProjection(
   snapshot: IssueSnapshot,
   workflow: WorkflowDefinition,
   projectId: string | undefined,
-  options: { persistSyncedMarker?: boolean; persistRetryMarker?: boolean } = {},
+  options: { persistSyncedMarker?: boolean; persistRetryMarker?: boolean; now?: string } = {},
 ): Promise<void> {
   const issueNumber = issueNumberFromSnapshot(snapshot);
   if (!observability?.syncProjectFields || !Number.isInteger(issueNumber) || issueNumber <= 0) return;
@@ -411,14 +412,18 @@ async function syncProjectProjection(
   } catch (error) {
     metrics.github_projection_failures_retryable += 1;
     metrics.github_projection_failures_do_not_mutate_lifecycle += 1;
-    persistProjectionFailure(store, snapshot, workflow, {
+    const event: Extract<RuntimeEvent, { type: "projection_result" }> = {
       type: "projection_result",
       projection_target: "github_project",
       status: "failed",
       last_error: error instanceof Error ? error.message : String(error),
-      next_retry_at: new Date(Date.now() + 60_000).toISOString(),
+      next_retry_at: addSeconds(options.now ?? new Date().toISOString(), 60),
       payload: { issueNumber, lifecycleState: snapshot.lifecycle_state, projectId, fields },
-    });
+    };
+    persistProjectionFailure(store, snapshot, workflow, event);
+    if (options.persistRetryMarker) {
+      persistProjectProjectionRetryMarker(store, snapshot, event);
+    }
   }
 }
 
@@ -593,6 +598,10 @@ function blockedByForSnapshot(snapshot: IssueSnapshot): string {
   const value = snapshot.runtime_context_json.blocked_by;
   if (Array.isArray(value)) return value.map(String).join(", ");
   return value === undefined || value === null ? "" : String(value);
+}
+
+function addSeconds(value: string, seconds: number): string {
+  return new Date(Date.parse(value) + seconds * 1000).toISOString();
 }
 
 export interface WorkflowGeneralityScan {

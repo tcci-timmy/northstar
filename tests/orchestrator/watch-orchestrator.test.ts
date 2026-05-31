@@ -397,6 +397,58 @@ test("production run cycle gates terminal Project projection retries until retry
   }
 });
 
+test("production run cycle gates thrown terminal Project projection retries until retry time", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-terminal-throw-project-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  let now = "2026-05-31T00:00:00.000Z";
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      throw new Error("project transport down");
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:50", {
+      lifecycle_state: "quarantined",
+      runtime_context_json: { issue_packet: { issue_number: "50" }, stage_cursor: "implementation", blocked_by: ["operator"] },
+    }));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => now,
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    assert.deepEqual(projectSyncs.map((sync) => sync.lifecycleState), ["quarantined"]);
+    assert.equal(store.getIssue("github:50").lifecycle_state, "quarantined");
+    assert.equal(store.listHistory("github:50").filter((entry) => entry.event_type === "projection_failed").length, 1);
+    assert.equal(store.listHistory("github:50").filter((entry) => entry.event_type === "project_projection_retry_scheduled").length, 1);
+
+    now = "2026-05-31T00:01:01.000Z";
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+
+    assert.deepEqual(projectSyncs.map((sync) => sync.lifecycleState), ["quarantined", "quarantined"]);
+    assert.equal(store.getIssue("github:50").lifecycle_state, "quarantined");
+    assert.equal(store.listHistory("github:50").filter((entry) => entry.event_type === "projection_failed").length, 2);
+    assert.equal(store.listHistory("github:50").filter((entry) => entry.event_type === "project_projection_retry_scheduled").length, 2);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 class DeterministicHost implements HostAdapter {
   private root = 0;
   private child = 0;
