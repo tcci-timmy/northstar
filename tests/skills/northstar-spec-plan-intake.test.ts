@@ -100,6 +100,47 @@ test("northstar spec plan intake generates dry-run issue drafts from plan tasks"
   assert.match(result.issueDrafts[1].body, /Depends-On: #1/);
 });
 
+test("northstar spec plan intake maps issue-number dependency markers to graph edges and issue bodies", async () => {
+  const { generateIssueDraftsFromSpecPlan } = await import(intakeModule);
+
+  const issueReferencePlanText = planText.replace("Depends-On: Task 1", "Depends-On: #1");
+
+  const result = generateIssueDraftsFromSpecPlan({
+    specText,
+    planText: issueReferencePlanText,
+    specPath: "docs/specs/search.md",
+    planPath: "docs/plans/search.md",
+    repo: "owner/repo",
+  });
+
+  assert.deepEqual(result.dependencyGraph.edges, [
+    { from: "Task 2", to: "Task 1" },
+  ]);
+  assert.equal(result.metrics.dependency_graph_edges, 1);
+  assert.match(result.issueDrafts[1].body, /## Dependencies\nDepends-On: #1/);
+  assert.doesNotMatch(result.issueDrafts[1].body, /## Dependencies\nNone\./);
+});
+
+test("northstar spec plan intake uses exact source labels and required execution notes", async () => {
+  const { generateIssueDraftsFromSpecPlan } = await import(intakeModule);
+
+  const result = generateIssueDraftsFromSpecPlan({
+    specText,
+    planText,
+    specPath: "docs/specs/search.md",
+    planPath: "docs/plans/search.md",
+    repo: "owner/repo",
+  });
+
+  assert.match(result.issueDrafts[0].body, /## Source Documents\n- Spec: docs\/specs\/search\.md\n- Implementation Plan: docs\/plans\/search\.md/);
+  assert.doesNotMatch(result.issueDrafts[0].body, /- Plan: docs\/plans\/search\.md/);
+  assert.match(result.issueDrafts[0].body, /## Northstar Execution Notes/);
+  assert.match(result.issueDrafts[0].body, /- domain: software_development/);
+  assert.match(result.issueDrafts[0].body, /- expected driver: software-dev/);
+  assert.match(result.issueDrafts[0].body, /- requires live GitHub: no/);
+  assert.match(result.issueDrafts[0].body, /- requires browser evidence: no/);
+});
+
 test("northstar spec plan intake requires explicit confirmation before apply mode can mutate", async () => {
   const { generateIssueDraftsFromSpecPlan } = await import(intakeModule);
 
@@ -169,6 +210,51 @@ Required Tests:
     () => generateIssueDraftsFromSpecPlan({
       specText,
       planText: cyclicPlanText,
+      specPath: "docs/specs/search.md",
+      planPath: "docs/plans/cyclic.md",
+      repo: "owner/repo",
+      mode: "apply",
+      confirmed: true,
+    }),
+    (error) => error?.code === "NORTHSTAR_SPEC_PLAN_DEPENDENCY_CYCLE"
+      && /NORTHSTAR_SPEC_PLAN_DEPENDENCY_CYCLE/.test(error.message),
+  );
+});
+
+test("northstar spec plan intake detects dependency cycles through issue-number references", async () => {
+  const { generateIssueDraftsFromSpecPlan } = await import(intakeModule);
+
+  const cyclicIssueReferencePlanText = `# Cyclic Plan
+
+## Task 1: First
+Depends-On: #2
+
+Acceptance Criteria:
+- First task is tracked.
+
+Quantitative Metrics:
+- first_metric = 1
+
+Required Tests:
+- node tests/first.test.ts
+
+## Task 2: Second
+Depends-On: #1
+
+Acceptance Criteria:
+- Second task is tracked.
+
+Quantitative Metrics:
+- second_metric = 1
+
+Required Tests:
+- node tests/second.test.ts
+`;
+
+  assert.throws(
+    () => generateIssueDraftsFromSpecPlan({
+      specText,
+      planText: cyclicIssueReferencePlanText,
       specPath: "docs/specs/search.md",
       planPath: "docs/plans/cyclic.md",
       repo: "owner/repo",

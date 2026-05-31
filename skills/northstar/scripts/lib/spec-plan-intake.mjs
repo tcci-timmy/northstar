@@ -40,6 +40,7 @@ export function generateIssueDraftsFromSpecPlan(input = {}) {
   const issueDrafts = tasks.map((task, index) => issueDraftForTask({
     task,
     index,
+    mode,
     specSections,
     specPath: normalized.specPath,
     planPath: normalized.planPath,
@@ -118,6 +119,7 @@ function parsePlanTasks(planText) {
     const task = {
       id: `Task ${match[1]}`,
       number: Number(match[1]),
+      issueNumber: index + 1,
       title: `Task ${match[1]}: ${match[2].trim()}`,
       content,
       dependencies: parseDependencies(content),
@@ -176,12 +178,20 @@ function parseDependencies(content) {
 
 function buildDependencyGraph(tasks) {
   const taskIds = new Set(tasks.map((task) => task.id));
+  const taskIdsByIssueReference = new Map(tasks.map((task) => [`#${task.issueNumber}`, task.id]));
+  const taskIdsByTaskNumberReference = new Map(tasks.map((task) => [`#${task.number}`, task.id]));
   const edges = [];
 
   for (const task of tasks) {
     for (const dependency of task.dependencies) {
-      if (taskIds.has(dependency)) {
-        edges.push({ from: task.id, to: dependency });
+      const dependencyTaskId = resolveDependencyTaskId({
+        dependency,
+        taskIds,
+        taskIdsByIssueReference,
+        taskIdsByTaskNumberReference,
+      });
+      if (dependencyTaskId) {
+        edges.push({ from: task.id, to: dependencyTaskId });
       }
     }
   }
@@ -190,6 +200,25 @@ function buildDependencyGraph(tasks) {
     nodes: tasks.map((task) => task.id),
     edges,
   };
+}
+
+function resolveDependencyTaskId({
+  dependency,
+  taskIds,
+  taskIdsByIssueReference,
+  taskIdsByTaskNumberReference,
+}) {
+  if (taskIds.has(dependency)) {
+    return dependency;
+  }
+
+  if (/^#\d+$/.test(dependency)) {
+    return taskIdsByIssueReference.get(dependency)
+      ?? taskIdsByTaskNumberReference.get(dependency)
+      ?? "";
+  }
+
+  return "";
 }
 
 function findDependencyCycles(graph) {
@@ -226,7 +255,7 @@ function findDependencyCycles(graph) {
   return cycles;
 }
 
-function issueDraftForTask({ task, index, specSections, specPath, planPath, repo, dependencyGraph }) {
+function issueDraftForTask({ task, index, mode, specSections, specPath, planPath, repo, dependencyGraph }) {
   const section = (name, fallback = "Not specified.") => task.sections[name] || specSections[name] || fallback;
   const dependencyMarkers = dependencyGraph.edges
     .filter((edge) => edge.from === task.id)
@@ -238,7 +267,7 @@ function issueDraftForTask({ task, index, specSections, specPath, planPath, repo
     "",
     "## Source Documents",
     `- Spec: ${specPath}`,
-    `- Plan: ${planPath}`,
+    `- Implementation Plan: ${planPath}`,
     "",
     "## Scope",
     section("Scope"),
@@ -258,6 +287,10 @@ function issueDraftForTask({ task, index, specSections, specPath, planPath, repo
     "## Northstar Execution Notes",
     `- Generated from ${planPath} for ${repo}.`,
     `- Plan task index: ${index + 1}.`,
+    "- domain: software_development",
+    "- expected driver: software-dev",
+    `- requires live GitHub: ${mode === "apply" ? "yes" : "no"}`,
+    "- requires browser evidence: no",
     "- Run through Northstar after operator review.",
   ].join("\n");
 
