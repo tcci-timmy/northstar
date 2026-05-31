@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import "./browser-evidence.test.ts";
+import "./spec-to-issues-live.test.ts";
 import {
   productHardeningLiveEnabled,
   requireProductHardeningLiveEnv,

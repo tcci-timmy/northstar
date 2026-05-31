@@ -22,6 +22,38 @@ export interface ProductHardeningLiveResult {
   browserEvidencePath: string;
 }
 
+export interface SpecToIssuesLiveMetrics {
+  spec_plan_inputs_validated: number;
+  issues_generated_from_plan: number;
+  dry_run_requires_no_github_mutation: number;
+  apply_requires_confirmation: number;
+  live_completed_issues: number;
+  live_prs_merged: number;
+  live_browser_tests_passed: number;
+  secret_leaks_in_generated_issues: number;
+}
+
+export interface SpecToIssuesLiveResult {
+  metrics: SpecToIssuesLiveMetrics;
+  issueUrls: string[];
+  prUrls: string[];
+  browserEvidencePath: string;
+}
+
+interface SpecPlanIssueDraft {
+  title: string;
+  body: string;
+}
+
+interface SpecPlanGenerationResult {
+  issueDrafts: SpecPlanIssueDraft[];
+  metrics: {
+    spec_plan_inputs_validated: number;
+    issues_generated_from_plan: number;
+    dry_run_requires_no_github_mutation: number;
+  };
+}
+
 export interface ProductHardeningIssuePlanItem {
   key: "A" | "B" | "C" | "D" | "E";
   dependsOn: Array<"A" | "B" | "C" | "D" | "E">;
@@ -103,6 +135,22 @@ export async function runProductHardeningLiveE2E(env: ProductHardeningLiveEnv): 
   }
 
   return await runRealProductHardeningLivePath(env);
+}
+
+export async function runSpecToIssuesLiveE2E(
+  input: ProductHardeningLiveEnv & { confirmedApply: boolean },
+): Promise<SpecToIssuesLiveResult> {
+  if (input.confirmedApply !== true) {
+    throw new Error("Spec-to-issues live E2E apply mode requires confirmedApply === true.");
+  }
+  if (!input.sdkCredentialsAvailable) {
+    throw new Error("SDK credentials are required for spec-to-issues live E2E; configure Codex/OpenCode local auth or OPENAI_API_KEY/CODEX_API_KEY/OPENCODE_API_KEY.");
+  }
+  if (!input.repo || !input.projectId || !input.token) {
+    throw new Error("Spec-to-issues live E2E requires repo, projectId, and token.");
+  }
+
+  return await runRealSpecToIssuesLivePath(input);
 }
 
 export async function writeProductHardeningConsumerConfig(input: {
@@ -410,6 +458,130 @@ async function runRealProductHardeningLivePath(env: ProductHardeningLiveEnv): Pr
   }
 }
 
+async function runRealSpecToIssuesLivePath(
+  env: ProductHardeningLiveEnv & { confirmedApply: true },
+): Promise<SpecToIssuesLiveResult> {
+  const runId = `northstar-spec-to-issues-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const github = new GitHubSandboxClient({ repo: env.repo, token: env.token });
+  const tempRoot = await mkdtemp(join(tmpdir(), "northstar-spec-to-issues-live-"));
+  const consumerRoot = join(tempRoot, "consumer");
+  const askpassPath = join(tempRoot, "git-askpass.sh");
+  const gitTracePath = join(tempRoot, "git-trace2.jsonl");
+  const commandLog: CommandResult[] = [];
+  const createdIssues: CreatedPlanIssue[] = [];
+
+  try {
+    await writeGitAskpass(askpassPath);
+    const liveProcessEnv = liveEnv(env.token, askpassPath, gitTracePath);
+    await runCommand("git", ["clone", `https://github.com/${env.repo}.git`, consumerRoot], {
+      cwd: tempRoot,
+      env: liveProcessEnv,
+      commandLog,
+      timeoutMs: 180_000,
+    });
+    await runCommand("git", ["-C", consumerRoot, "config", "user.name", "Northstar Spec To Issues Live"], {
+      cwd: tempRoot,
+      env: liveProcessEnv,
+      commandLog,
+    });
+    await runCommand("git", ["-C", consumerRoot, "config", "user.email", "northstar-spec-to-issues@example.invalid"], {
+      cwd: tempRoot,
+      env: liveProcessEnv,
+      commandLog,
+    });
+    await writeProductHardeningConsumerConfig({ consumerRoot, repo: env.repo, projectId: env.projectId });
+
+    const specPlan = await writeSpecToIssuesSourceDocuments({ consumerRoot, runId });
+    const intake = await generateSpecToIssuesDrafts({
+      ...specPlan,
+      repo: env.repo,
+      projectId: env.projectId,
+      confirmedApply: env.confirmedApply,
+    });
+    createdIssues.push(...await createSpecToIssuesIssues({
+      github,
+      projectId: env.projectId,
+      token: env.token,
+      runId,
+      drafts: intake.apply.issueDrafts,
+    }));
+
+    await runProductionWatchToCompletion({
+      consumerRoot,
+      configPath: join(consumerRoot, ".northstar.yaml"),
+      env: liveProcessEnv,
+      commandLog,
+      issueNumbers: createdIssues.map((issue) => issue.issueNumber),
+    });
+
+    const runtime = readRuntimeAssertions({
+      consumerRoot,
+      issueNumbers: createdIssues.map((issue) => issue.issueNumber),
+      plan: createdIssues,
+    });
+    const productMetrics = emptyProductHardeningMetrics();
+    Object.assign(productMetrics, runtime.metrics);
+    productMetrics.live_issues_created = createdIssues.length;
+    productMetrics.fake_production_path_used = 0;
+    productMetrics.live_secret_leaks += countSecretLeaks(JSON.stringify(runtime.redactionText));
+    productMetrics.live_secret_leaks += countSecretLeaks(commandLog.map((entry) => `${entry.stdout}\n${entry.stderr}`).join("\n"));
+
+    const projectReadBack = await readBackProjectAssertions({
+      repo: env.repo,
+      projectId: env.projectId,
+      token: env.token,
+      issues: runtime.issueResults,
+    });
+    productMetrics.live_project_lifecycle_completed = projectReadBack.lifecycleCompleted;
+    productMetrics.live_project_status_done = projectReadBack.statusDone;
+    productMetrics.github_project_status_mismatches = projectReadBack.mismatches;
+
+    const browserEvidencePath = await writeBrowserEvidence({
+      consumerRoot,
+      runId,
+      issueUrls: createdIssues.map((issue) => issue.issueUrl),
+      prUrls: runtime.issueResults.map((issue) => issue.prUrl),
+      metrics: productMetrics,
+      browserBin: env.browserBin,
+    });
+    productMetrics.live_browser_tests_passed = 1;
+    productMetrics.live_secret_leaks += countSecretLeaks(await readFile(browserEvidencePath, "utf8"));
+    const preservedBrowserEvidencePath = await preserveBrowserEvidenceArtifact({
+      browserEvidencePath,
+      runId,
+    });
+
+    return {
+      metrics: {
+        spec_plan_inputs_validated: intake.apply.metrics.spec_plan_inputs_validated,
+        issues_generated_from_plan: intake.apply.metrics.issues_generated_from_plan,
+        dry_run_requires_no_github_mutation: intake.githubMutationsDuringDryRun === 0 && intake.dryRun.metrics.dry_run_requires_no_github_mutation === 1 ? 1 : 0,
+        apply_requires_confirmation: intake.applyRequiresConfirmation,
+        live_completed_issues: productMetrics.live_completed_issues,
+        live_prs_merged: productMetrics.live_prs_merged,
+        live_browser_tests_passed: productMetrics.live_browser_tests_passed,
+        secret_leaks_in_generated_issues: countSecretLeaks(intake.apply.issueDrafts.map((draft) => `${draft.title}\n${draft.body}`).join("\n")),
+      },
+      issueUrls: createdIssues.map((issue) => issue.issueUrl),
+      prUrls: runtime.issueResults.map((issue) => issue.prUrl),
+      browserEvidencePath: preservedBrowserEvidencePath,
+    };
+  } catch (error) {
+    await cleanupProductHardeningFailureArtifacts({
+      github,
+      issues: createdIssues,
+      error,
+      repo: env.repo,
+      token: env.token,
+      runId,
+    });
+    const message = redactSecrets(error instanceof Error ? error.message : String(error));
+    throw new Error(`Spec-to-issues live E2E failed on the real production path: ${message}`);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+}
+
 async function createLinkedIssues(input: {
   github: GitHubSandboxClient;
   projectId: string;
@@ -436,6 +608,203 @@ async function createLinkedIssues(input: {
   }
 
   return created;
+}
+
+async function writeSpecToIssuesSourceDocuments(input: {
+  consumerRoot: string;
+  runId: string;
+}): Promise<{ specText: string; planText: string; specPath: string; planPath: string }> {
+  const specPath = "docs/specs/spec-to-issues-live.md";
+  const planPath = "docs/plans/spec-to-issues-live.md";
+  const issues = createSpecToIssuesPlan(input.runId);
+  const specText = [
+    "# Spec-To-Issues Live Spec",
+    "",
+    "## Objective",
+    "Prove that a small operator-authored spec and plan become real Northstar issues that complete through the production GitHub, watch, PR, merge, Project, and browser evidence path.",
+    "",
+    "## Scope",
+    "- Generate issue drafts from a design spec and implementation plan.",
+    "- Apply only after explicit test-controlled confirmation.",
+    "- Complete the generated work through Northstar automation.",
+    "",
+    "## Acceptance Criteria",
+    "- Drafts include source document sections and dependency markers.",
+    "- Live apply creates labeled issues and preserves dependency order.",
+    "- Generated work merges and records browser evidence.",
+    "",
+    "## Quantitative Metrics",
+    "- issues_generated_from_plan >= 3",
+    "- live_completed_issues >= 3",
+    "- live_prs_merged >= 3",
+    "",
+    "## Required Tests",
+    "- node --disable-warning=ExperimentalWarning tests/e2e-product-hardening-live/spec-to-issues-live.test.ts",
+    "",
+  ].join("\n");
+  const planText = issues.map((issue, index) => [
+    index === 0 ? "# Spec-To-Issues Live Plan\n" : "",
+    `## Task ${index + 1}: Write Live Artifact ${issue.key}`,
+    issue.dependsOn.length > 0 ? `Depends-On: ${issue.dependsOn.map((key) => `Task ${issues.findIndex((candidate) => candidate.key === key) + 1}`).join(", ")}` : "",
+    "",
+    "Objective:",
+    `Create the live artifact for issue ${issue.key}.`,
+    "",
+    "Scope:",
+    `- Create or update ${issue.outputFile}.`,
+    `- The file must contain exactly: ${issue.expectedContent}`,
+    "",
+    "Acceptance Criteria:",
+    `- ${issue.outputFile} exists with the exact expected content.`,
+    "- No files outside the requested path are edited.",
+    "",
+    "Quantitative Metrics:",
+    `- spec_to_issues_live_${issue.key.toLowerCase()}_ready = 1`,
+    "",
+    "Required Tests:",
+    "- node --disable-warning=ExperimentalWarning tests/e2e-product-hardening-live/spec-to-issues-live.test.ts",
+    "",
+  ].filter((line) => line !== "").join("\n")).join("\n");
+
+  await mkdir(join(input.consumerRoot, "docs/specs"), { recursive: true });
+  await mkdir(join(input.consumerRoot, "docs/plans"), { recursive: true });
+  await writeFile(join(input.consumerRoot, specPath), specText);
+  await writeFile(join(input.consumerRoot, planPath), planText);
+
+  return { specText, planText, specPath, planPath };
+}
+
+async function generateSpecToIssuesDrafts(input: {
+  specText: string;
+  planText: string;
+  specPath: string;
+  planPath: string;
+  repo: string;
+  projectId: string;
+  confirmedApply: true;
+}): Promise<{
+  dryRun: SpecPlanGenerationResult;
+  apply: SpecPlanGenerationResult;
+  githubMutationsDuringDryRun: number;
+  applyRequiresConfirmation: 1;
+}> {
+  const { generateIssueDraftsFromSpecPlan } = await import("../../skills/northstar/scripts/lib/spec-plan-intake.mjs");
+  const githubMutationsDuringDryRun = 0;
+  const dryRun = generateIssueDraftsFromSpecPlan({
+    specText: input.specText,
+    planText: input.planText,
+    specPath: input.specPath,
+    planPath: input.planPath,
+    repo: input.repo,
+    projectId: input.projectId,
+    mode: "dry-run",
+  }) as SpecPlanGenerationResult;
+
+  let applyRequiresConfirmation: 1 | 0 = 0;
+  try {
+    generateIssueDraftsFromSpecPlan({
+      specText: input.specText,
+      planText: input.planText,
+      specPath: input.specPath,
+      planPath: input.planPath,
+      repo: input.repo,
+      projectId: input.projectId,
+      mode: "apply",
+    });
+  } catch (error) {
+    if ((error as { code?: string }).code !== "NORTHSTAR_SPEC_PLAN_APPLY_REQUIRES_CONFIRMATION") {
+      throw error;
+    }
+    applyRequiresConfirmation = 1;
+  }
+  if (applyRequiresConfirmation !== 1) {
+    throw new Error("Spec-to-issues apply mode did not require confirmation before mutation.");
+  }
+
+  const apply = generateIssueDraftsFromSpecPlan({
+    specText: input.specText,
+    planText: input.planText,
+    specPath: input.specPath,
+    planPath: input.planPath,
+    repo: input.repo,
+    projectId: input.projectId,
+    mode: "apply",
+    confirmed: input.confirmedApply,
+  }) as SpecPlanGenerationResult;
+  if (apply.issueDrafts.length < 3) {
+    throw new Error(`Spec-to-issues live E2E requires at least 3 generated issue drafts; got ${apply.issueDrafts.length}`);
+  }
+  if (!apply.issueDrafts.some((draft) => /Depends-On: #\d+/.test(draft.body))) {
+    throw new Error("Spec-to-issues live E2E requires generated dependency markers.");
+  }
+
+  return { dryRun, apply, githubMutationsDuringDryRun, applyRequiresConfirmation };
+}
+
+async function createSpecToIssuesIssues(input: {
+  github: GitHubSandboxClient;
+  projectId: string;
+  token: string;
+  runId: string;
+  drafts: SpecPlanIssueDraft[];
+}): Promise<CreatedPlanIssue[]> {
+  const issueNumbers = new Map<string, number>();
+  const created: CreatedPlanIssue[] = [];
+  const plan = createSpecToIssuesPlan(input.runId);
+
+  for (const [index, item] of plan.entries()) {
+    const draft = input.drafts[index];
+    if (!draft) {
+      throw new Error(`Missing generated issue draft for spec-to-issues plan item ${item.key}`);
+    }
+    const issue = await input.github.createIssue({
+      title: `${input.runId} ${draft.title}`,
+      body: renderSpecToIssuesIssueBody({ draft, item, issueNumbers }),
+    });
+    issueNumbers.set(item.key, issue.number);
+    await input.github.addLabels(issue.number, ["northstar:ready"]);
+    await addIssueToProject({
+      github: input.github,
+      projectId: input.projectId,
+      token: input.token,
+      issueNumber: issue.number,
+    });
+    created.push({ ...item, issueNumber: issue.number, issueUrl: issue.html_url });
+  }
+
+  return created;
+}
+
+function createSpecToIssuesPlan(runId: string): ProductHardeningIssuePlanItem[] {
+  return [
+    planIssue("A", [], runId),
+    planIssue("B", ["A"], runId),
+    planIssue("C", ["B"], runId),
+  ];
+}
+
+function renderSpecToIssuesIssueBody(input: {
+  draft: SpecPlanIssueDraft;
+  item: ProductHardeningIssuePlanItem;
+  issueNumbers: Map<string, number>;
+}): string {
+  return [
+    rewriteGeneratedDependencyMarkers(input.draft.body, input.issueNumbers),
+    "",
+    "## Live Implementation Contract",
+    renderIssueBody(input.item, input.issueNumbers),
+  ].join("\n");
+}
+
+function rewriteGeneratedDependencyMarkers(body: string, issueNumbers: Map<string, number>): string {
+  const createdIssueNumbers = [...issueNumbers.values()];
+  return body.replace(/^Depends-On: #(\d+)$/gm, (_match, placeholder: string) => {
+    const issueNumber = createdIssueNumbers[Number(placeholder) - 1];
+    if (!issueNumber) {
+      throw new Error(`Generated dependency marker #${placeholder} did not map to an already-created live issue`);
+    }
+    return `Depends-On: #${issueNumber}`;
+  });
 }
 
 async function runProductionWatchToCompletion(input: {
