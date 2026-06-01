@@ -7,6 +7,7 @@ import type {
   DomainDriverContext,
   FinalizeWorkerArtifactInput,
   PullRequestResult,
+  RefreshCompletedBaseInput,
   ReleaseResult,
   ReleaseSyncWorktreeResult,
   ReleaseVerifiedItemInput,
@@ -366,6 +367,10 @@ export class SoftwareDevDomainDriver implements DomainDriver {
         mergeSha: merge.sha,
       };
     }
+  }
+
+  async refreshCompletedBase(input: RefreshCompletedBaseInput): Promise<ReleaseSyncWorktreeResult> {
+    return await this.syncBaseWorktreeAfterMerge(input.mergeSha);
   }
 
   private async syncBaseWorktreeAfterMerge(expectedCommit: string): Promise<ReleaseSyncWorktreeResult> {

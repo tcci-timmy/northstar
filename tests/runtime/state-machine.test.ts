@@ -614,6 +614,41 @@ test("release result records successful sync worktree refresh audit after comple
   assert.equal(result.history.some((entry) => entry.event_type === "sync_worktree_refreshed"), true);
 });
 
+test("external merge recovery records successful sync worktree refresh audit after completion", () => {
+  const result = applyRuntimeEvents(
+    newIssueSnapshot("external-sync-worktree-success-1", {
+      lifecycle_state: "running",
+      owner_lease: lease,
+      stage_cursor: "implementation",
+    }),
+    workflow,
+    [{
+      type: "external_merge_detected",
+      pr_number: 99,
+      pr_url: "https://github.test/owner/repo/pull/99",
+      head_commit: "head-99",
+      merge_sha: "merge-sync-external-1",
+      at: now,
+      sync_worktree: {
+        status: "synced",
+        path: "/repo/.northstar/runtime/sync-worktrees/main",
+        head_commit: "merge-sync-external-1",
+        expected_commit: "merge-sync-external-1",
+      },
+    }],
+  );
+
+  assert.equal(result.snapshot.lifecycle_state, "completed");
+  assert.deepEqual(result.snapshot.runtime_context_json.release?.sync_worktree_refresh, {
+    status: "synced",
+    path: "/repo/.northstar/runtime/sync-worktrees/main",
+    head_commit: "merge-sync-external-1",
+    expected_commit: "merge-sync-external-1",
+  });
+  assert.equal(result.history.some((entry) => entry.event_type === "external_merge_detected"), true);
+  assert.equal(result.history.some((entry) => entry.event_type === "sync_worktree_refreshed"), true);
+});
+
 test("release result records failed sync worktree refresh as recoverable audit without reversing completion", () => {
   const result = applyRuntimeEvents(
     newIssueSnapshot("sync-worktree-failed-1", {

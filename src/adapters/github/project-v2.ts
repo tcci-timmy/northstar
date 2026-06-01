@@ -54,7 +54,7 @@ interface ProjectField {
   id: string;
   name: string;
   dataType?: string;
-  options?: Array<{ id: string; name: string }>;
+  options?: Array<{ id?: string; name: string; color?: string; description?: string }>;
 }
 
 interface FieldDiscovery {
@@ -217,6 +217,8 @@ export class GitHubProjectV2Client {
                   options {
                     id
                     name
+                    color
+                    description
                   }
                 }
               }
@@ -248,7 +250,7 @@ export class GitHubProjectV2Client {
     kind: "single_select" | "scalar",
   ): Promise<void> {
     const value = kind === "single_select"
-      ? { singleSelectOptionId: optionIdFor(field, String(rawValue)) }
+      ? { singleSelectOptionId: await this.optionIdFor(field, String(rawValue)) }
       : scalarProjectValue(field, rawValue);
 
     await this.graphql<{
@@ -272,6 +274,82 @@ export class GitHubProjectV2Client {
       fieldId: field.id,
       value,
     });
+  }
+
+  private async optionIdFor(field: ProjectField, optionName: string): Promise<string> {
+    const existing = optionFor(field, optionName);
+    if (existing?.id) {
+      return existing.id;
+    }
+    if (isRepairableSingleSelectField(field.name)) {
+      const repaired = await this.repairMissingSingleSelectOption(field, optionName);
+      if (repaired?.id) {
+        return repaired.id;
+      }
+    }
+    throw new Error(`GitHub Project sync missing option "${optionName}" for Project field "${field.name}"`);
+  }
+
+  private async repairMissingSingleSelectOption(
+    field: ProjectField,
+    optionName: string,
+  ): Promise<{ id?: string; name: string } | undefined> {
+    const existingOptions = field.options ?? [];
+    const singleSelectOptions = [
+      ...existingOptions.map((option) => ({
+        ...(option.id ? { id: option.id } : {}),
+        name: option.name,
+        color: option.color ?? projectOptionColor(field.name, option.name),
+        description: option.description ?? "",
+      })),
+      {
+        name: optionName,
+        color: projectOptionColor(field.name, optionName),
+        description: projectOptionDescription(field.name, optionName),
+      },
+    ];
+
+    const data = await this.graphql<{
+      updateProjectV2Field?: {
+        projectV2Field?: ProjectField | null;
+      } | null;
+    }>(`
+      mutation RepairProjectSingleSelectOption($fieldId: ID!, $singleSelectOptions: [ProjectV2SingleSelectFieldOptionInput!]!) {
+        updateProjectV2Field(input: {
+          fieldId: $fieldId
+          singleSelectOptions: $singleSelectOptions
+        }) {
+          projectV2Field {
+            ... on ProjectV2SingleSelectField {
+              id
+              name
+              options {
+                id
+                name
+                color
+                description
+              }
+            }
+          }
+        }
+      }
+    `, {
+      fieldId: field.id,
+      singleSelectOptions,
+    });
+
+    const updatedField = data.updateProjectV2Field?.projectV2Field;
+    if (updatedField?.options) {
+      field.options = updatedField.options;
+    } else {
+      this.fieldDiscovery = undefined;
+      const refreshed = await this.discoverFields();
+      const refreshedField = refreshed.fieldsByName.get(field.name);
+      if (refreshedField?.options) {
+        field.options = refreshedField.options;
+      }
+    }
+    return optionFor(field, optionName);
   }
 
   private async graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
@@ -346,14 +424,6 @@ function pushProvided(
   }
 }
 
-function optionIdFor(field: ProjectField, optionName: string): string {
-  const option = optionFor(field, optionName);
-  if (!option?.id) {
-    throw new Error(`GitHub Project sync missing option "${optionName}" for Project field "${field.name}"`);
-  }
-  return option.id;
-}
-
 function fieldForUpdate(fieldsByName: Map<string, ProjectField>, fieldName: string): ProjectField | undefined {
   for (const candidate of fieldAliases(fieldName)) {
     const field = fieldsByName.get(candidate);
@@ -362,6 +432,10 @@ function fieldForUpdate(fieldsByName: Map<string, ProjectField>, fieldName: stri
     }
   }
   return undefined;
+}
+
+function isRepairableSingleSelectField(fieldName: string): boolean {
+  return fieldName === "Northstar Lifecycle";
 }
 
 function fieldAliases(fieldName: string): string[] {
@@ -408,6 +482,29 @@ function optionAliases(optionName: string): string[] {
 
 function normalizeOptionName(value: string): string {
   return value.trim().replace(/\s+/g, " ").toLocaleLowerCase("en-US");
+}
+
+function projectOptionColor(fieldName: string, optionName: string): string {
+  if (fieldName !== "Northstar Lifecycle") return "GRAY";
+  const colors: Record<string, string> = {
+    ready: "GRAY",
+    claimed: "YELLOW",
+    running: "YELLOW",
+    verifying: "PURPLE",
+    verified: "GREEN",
+    release_pending: "ORANGE",
+    completed: "GREEN",
+    cancelled: "GRAY",
+    failed: "RED",
+    quarantined: "RED",
+  };
+  return colors[optionName] ?? "GRAY";
+}
+
+function projectOptionDescription(fieldName: string, optionName: string): string {
+  return fieldName === "Northstar Lifecycle"
+    ? `Northstar runtime lifecycle: ${optionName}`
+    : "";
 }
 
 function scalarProjectValue(field: ProjectField, rawValue: unknown): { text: string } | { number: number } {

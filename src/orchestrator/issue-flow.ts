@@ -153,6 +153,7 @@ export function submitExternalMerge(input: {
   branch?: string;
   headCommit?: string;
   mergeSha: string;
+  syncWorktree?: ReleaseSyncWorktreeResult;
   now: string;
 }): StateMachineResult {
   return applyRuntimeEvents(input.snapshot, input.workflow, [{
@@ -163,6 +164,7 @@ export function submitExternalMerge(input: {
     branch: input.branch,
     head_commit: input.headCommit,
     merge_sha: input.mergeSha,
+    ...(input.syncWorktree ? { sync_worktree: syncWorktreeResultToEvent(input.syncWorktree) } : {}),
   }]);
 }
 

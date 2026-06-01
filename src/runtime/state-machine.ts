@@ -53,6 +53,7 @@ export type RuntimeEvent =
       branch?: string;
       head_commit?: string;
       merge_sha: string;
+      sync_worktree?: ReleaseSyncWorktreeEvent;
     }
   | {
       type: "external_issue_closed_detected";
@@ -421,24 +422,13 @@ function recordReleaseResult(
       ...(result.snapshot.runtime_context_json.release ?? {}),
       pr_merged: true,
       ...(event.merge_sha ? { merge_sha: event.merge_sha } : {}),
-      ...(event.sync_worktree ? { sync_worktree_refresh: event.sync_worktree } : {}),
     };
-    if (event.sync_worktree?.status === "failed") {
-      result.snapshot.runtime_context_json.last_error = event.sync_worktree.last_error ?? "sync worktree refresh failed";
-      result.snapshot.runtime_context_json.blocked_by = ["sync_worktree"];
-    }
     normalizeTerminalRuntime(result.snapshot);
     appendHistory(result, "release_completed", {
       pr_merged: true,
       ...(event.merge_sha ? { merge_sha: event.merge_sha } : {}),
     });
-    if (event.sync_worktree?.status === "synced") {
-      appendHistory(result, "sync_worktree_refreshed", event.sync_worktree);
-    } else if (event.sync_worktree?.status === "failed") {
-      appendHistory(result, "sync_worktree_refresh_failed", event.sync_worktree);
-    } else if (event.sync_worktree?.status === "skipped") {
-      appendHistory(result, "sync_worktree_refresh_skipped", event.sync_worktree);
-    }
+    recordSyncWorktreeRefresh(result, event.sync_worktree);
     return;
   }
 
@@ -476,6 +466,29 @@ function recordExternalMergeDetected(
     merge_sha: event.merge_sha,
     source: "external_merge",
   });
+  recordSyncWorktreeRefresh(result, event.sync_worktree);
+}
+
+function recordSyncWorktreeRefresh(
+  result: StateMachineResult,
+  syncWorktree: ReleaseSyncWorktreeEvent | undefined,
+): void {
+  if (!syncWorktree) return;
+  result.snapshot.runtime_context_json.release = {
+    ...(result.snapshot.runtime_context_json.release ?? {}),
+    sync_worktree_refresh: syncWorktree,
+  };
+  if (syncWorktree.status === "failed") {
+    result.snapshot.runtime_context_json.last_error = syncWorktree.last_error ?? "sync worktree refresh failed";
+    result.snapshot.runtime_context_json.blocked_by = ["sync_worktree"];
+  }
+  if (syncWorktree.status === "synced") {
+    appendHistory(result, "sync_worktree_refreshed", syncWorktree);
+  } else if (syncWorktree.status === "failed") {
+    appendHistory(result, "sync_worktree_refresh_failed", syncWorktree);
+  } else if (syncWorktree.status === "skipped") {
+    appendHistory(result, "sync_worktree_refresh_skipped", syncWorktree);
+  }
 }
 
 function recordExternalIssueClosedDetected(

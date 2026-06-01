@@ -484,7 +484,15 @@ test("run cycle reconciles externally merged active issue with audit history and
     assert.equal((snapshot.runtime_context_json.pr as { headCommit?: string }).headCommit, "external-head-99");
     assert.equal((snapshot.runtime_context_json.pr as { mergeSha?: string }).mergeSha, "external-merge-99");
     assert.equal((snapshot.runtime_context_json.release as { merge_sha?: string }).merge_sha, "external-merge-99");
+    assert.deepEqual(snapshot.runtime_context_json.release?.sync_worktree_refresh, {
+      status: "synced",
+      path: "/repo/.northstar/runtime/sync-worktrees/main",
+      head_commit: "external-merge-99",
+      expected_commit: "external-merge-99",
+    });
     assert.equal(history.some((entry) => entry.event_type === "external_merge_detected"), true);
+    assert.equal(history.some((entry) => entry.event_type === "sync_worktree_refreshed"), true);
+    assert.equal(domain.syncRefreshes, 1);
     assert.equal(domain.dispatches, 0);
     assert.equal(cycle.effectsStarted, 0);
     assert.equal(projectSyncs.at(-1)?.lifecycleState, "completed");
@@ -1082,6 +1090,7 @@ class ThrowingDomainDriver extends FakeDomainDriver {
 
 class ExternallyCompletedDomainDriver extends ThrowingDomainDriver {
   dispatches = 0;
+  syncRefreshes = 0;
 
   async reconcileExternalCompletion() {
     return {
@@ -1091,6 +1100,16 @@ class ExternallyCompletedDomainDriver extends ThrowingDomainDriver {
       branch: "northstar/issue-53",
       commitSha: "external-head-99",
       mergeSha: "external-merge-99",
+    };
+  }
+
+  async refreshCompletedBase() {
+    this.syncRefreshes += 1;
+    return {
+      status: "synced" as const,
+      path: "/repo/.northstar/runtime/sync-worktrees/main",
+      headCommit: "external-merge-99",
+      expectedCommit: "external-merge-99",
     };
   }
 }

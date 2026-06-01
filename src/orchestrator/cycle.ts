@@ -693,6 +693,15 @@ async function reconcileExternalCompletionIfAvailable(input: {
   if (!completion?.completed || !completion.mergeSha) {
     return undefined;
   }
+  const context = domainContext({
+    snapshot: input.snapshot,
+    workflow: input.workflow,
+    stageName,
+    roleName,
+  });
+  const syncWorktree = input.domain.refreshCompletedBase
+    ? await refreshCompletedBaseAfterExternalMerge(input.domain, context, completion.mergeSha)
+    : undefined;
 
   const result = submitExternalMerge({
     snapshot: input.snapshot,
@@ -702,6 +711,7 @@ async function reconcileExternalCompletionIfAvailable(input: {
     branch: completion.branch,
     headCommit: completion.commitSha,
     mergeSha: completion.mergeSha,
+    syncWorktree,
     now: input.now,
   });
   input.store.appendHistoryBatchAndUpdateSnapshot(input.snapshot.issue_id, result.history, result.snapshot);
@@ -720,6 +730,25 @@ async function reconcileExternalCompletionIfAvailable(input: {
     message: "Issue completed by external merged PR recovery",
   });
   return { snapshot: result.snapshot };
+}
+
+async function refreshCompletedBaseAfterExternalMerge(
+  domain: DomainDriver,
+  context: DomainDriverContext,
+  mergeSha: string,
+) {
+  if (!domain.refreshCompletedBase) return undefined;
+  try {
+    return await domain.refreshCompletedBase({ ...context, mergeSha });
+  } catch (error) {
+    return {
+      status: "failed" as const,
+      expectedCommit: mergeSha,
+      code: errorCode(error) ?? "SYNC_WORKTREE_REFRESH_FAILED",
+      lastError: errorMessage(error),
+      retryable: true,
+    };
+  }
 }
 
 async function reconcileClosedReadyIssuesBeforeScheduling(input: {

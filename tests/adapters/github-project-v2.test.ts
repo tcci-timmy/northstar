@@ -200,6 +200,81 @@ test("syncIssueFields adds issue to configured Project when item is missing", as
   assert.equal(metrics.github_project_items_synced, 1);
 });
 
+test("syncIssueFields repairs missing Northstar lifecycle option before projecting cancelled", async () => {
+  const requests: Array<{ query: string; variables: Record<string, unknown> }> = [];
+  let lifecycleOptions = ["ready", "completed"];
+  const client = new GitHubProjectV2Client({
+    repo: "owner/repo",
+    projectId: "PVT_project_1",
+    token: "ghp_testtoken",
+    fetch: async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      requests.push(body);
+
+      if (body.query.includes("IssueProjectItem")) {
+        return jsonResponse({
+          data: {
+            repository: {
+              issue: {
+                projectItems: {
+                  nodes: [{ id: "PVTI_item_1", project: { id: "PVT_project_1" } }],
+                },
+              },
+            },
+          },
+        });
+      }
+
+      if (body.query.includes("ProjectFields")) {
+        return jsonResponse({
+          data: {
+            node: {
+              id: "PVT_project_1",
+              fields: {
+                nodes: [
+                  singleSelectField("F_lifecycle", "Northstar Lifecycle", lifecycleOptions),
+                  singleSelectField("F_status", "Status", ["Todo", "Cancelled", "Done"]),
+                ],
+              },
+            },
+          },
+        });
+      }
+
+      if (body.query.includes("RepairProjectSingleSelectOption")) {
+        assert.equal(body.variables.fieldId, "F_lifecycle");
+        assert.deepEqual(
+          (body.variables.singleSelectOptions as Array<{ name: string }>).map((option) => option.name),
+          ["ready", "completed", "cancelled"],
+        );
+        lifecycleOptions = ["ready", "completed", "cancelled"];
+        return jsonResponse({
+          data: {
+            updateProjectV2Field: {
+              projectV2Field: singleSelectField("F_lifecycle", "Northstar Lifecycle", lifecycleOptions),
+            },
+          },
+        });
+      }
+
+      if (body.query.includes("UpdateProjectField")) {
+        return jsonResponse({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: "PVTI_item_1" } } } });
+      }
+
+      throw new Error(`unexpected query ${body.query}`);
+    },
+  });
+
+  await client.syncIssueFields({ issueNumber: 7, lifecycle: "cancelled" });
+
+  assert.equal(requests.filter((request) => request.query.includes("RepairProjectSingleSelectOption")).length, 1);
+  const updates = requests.filter((request) => request.query.includes("UpdateProjectField"));
+  assert.deepEqual(updates.map((request) => request.variables.value), [
+    { singleSelectOptionId: "F_lifecycle_cancelled" },
+    { singleSelectOptionId: "F_status_Cancelled" },
+  ]);
+});
+
 test("syncIssueFields supports GitHub default Status casing and Northstar field aliases", async () => {
   const requests: Array<{ query: string; variables: Record<string, unknown> }> = [];
   const client = new GitHubProjectV2Client({
