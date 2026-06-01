@@ -370,13 +370,62 @@ function applyChildArtifact(
   const stage = currentStage(result.snapshot, workflow);
   const target = childTarget(stage, event.status);
   if (target) {
-    applyTransitionTarget(result.snapshot, workflow, target);
+    applyTransitionTargetWithRetryBudget(result, workflow, stage, target, event.status);
   }
   appendHistory(result, "child_artifact_received", {
     child_run_id: event.child_run_id,
     status: event.status,
     artifact_history_id: event.artifact_history_id,
   });
+}
+
+function applyTransitionTargetWithRetryBudget(
+  result: StateMachineResult,
+  workflow: WorkflowDefinition,
+  stage: ReturnType<typeof currentStage>,
+  target: string,
+  status: string,
+): void {
+  if (status !== "failed_retryable") {
+    applyTransitionTarget(result.snapshot, workflow, target);
+    return;
+  }
+
+  const targetStage = workflow.stages[target];
+  if (!targetStage) {
+    applyTransitionTarget(result.snapshot, workflow, target);
+    return;
+  }
+
+  const role = workflow.roles[targetStage.role];
+  const maxAttempts = role?.retry_policy?.max_attempts;
+  const retryCount = numericRetryCount(result.snapshot.runtime_context_json.retry_count) + 1;
+  result.snapshot.runtime_context_json.retry_count = retryCount;
+
+  if (typeof maxAttempts === "number" && retryCount >= maxAttempts) {
+    const terminalTarget = stage.on_failed_terminal ?? stage.on_fail_terminal ?? "failed";
+    appendHistory(result, "retry_budget_exhausted", {
+      target_stage: target,
+      target_role: targetStage.role,
+      retry_count: retryCount,
+      max_attempts: maxAttempts,
+      terminal_target: terminalTarget,
+    });
+    applyTransitionTarget(result.snapshot, workflow, terminalTarget);
+    return;
+  }
+
+  appendHistory(result, "retry_scheduled", {
+    target_stage: target,
+    target_role: targetStage.role,
+    retry_count: retryCount,
+    ...(typeof maxAttempts === "number" ? { max_attempts: maxAttempts } : {}),
+  });
+  applyTransitionTarget(result.snapshot, workflow, target);
+}
+
+function numericRetryCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
 function recordProjectionFailure(

@@ -129,6 +129,7 @@ export class SoftwareDevOperatorActionError extends Error {
 export class QueuedHostSessionBridge implements HostAdapter {
   private readonly queue: Array<{ rootSessionId: string; childRunId: string; sessionId: string }> = [];
   private pending: { rootSessionId: string; childRunId: string; sessionId: string } | undefined;
+  private generated = 0;
 
   enqueue(run: { rootSessionId: string; childRunId: string; sessionId: string }): void {
     this.queue.push(run);
@@ -136,7 +137,15 @@ export class QueuedHostSessionBridge implements HostAdapter {
 
   startRootSession(_request: StartRootSessionRequest): { root_session_id: string } {
     this.pending = this.queue.shift();
-    if (!this.pending) throw new Error("Live host queue is empty; SDK worker did not produce a root session");
+    if (!this.pending) {
+      this.generated += 1;
+      const rootSessionId = `planned-root-${this.generated}`;
+      this.pending = {
+        rootSessionId,
+        childRunId: `${rootSessionId}:child`,
+        sessionId: rootSessionId,
+      };
+    }
     return { root_session_id: this.pending.rootSessionId };
   }
 
@@ -227,33 +236,11 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       : { path: `live://${this.kind}/${this.runId}`, branch: `${this.runId}-issue-${input.issue.number}` };
     this.branch = worktree.branch;
     this.worktreePath = worktree.path;
-    const prompt = buildSoftwareDevPrompt({
-      context: input,
-      worktreePath: this.worktreePath,
-      branch: this.branch,
-      expectedArtifactFields: ["branch", "commit_sha", "changed_files"],
-    });
-    const implementation = await this.worker.runImplementation({
-      issue_number: input.issue.number,
-      issue_url: input.issue.sourceUrl,
-      repo: this.repo,
-      branch: this.branch,
-      worktree_path: this.worktreePath,
-      fixture_path: this.fixturePath,
-      fixture_content: this.fixtureContent,
-      prompt,
-    });
-    validateWorkerOutput(this.kind, "implementation", implementation.final_response, this.metrics);
-    this.metrics.software_dev_driver_shell_fallbacks += implementation.shell_fallbacks;
-    this.host.enqueue({
-      rootSessionId: implementation.root_session_id,
-      childRunId: implementation.child_run_id,
-      sessionId: implementation.session_id ?? implementation.child_run_id,
-    });
     return { worktreePath: this.worktreePath, branch: this.branch };
   }
 
   async finalizeWorkerArtifact(input: FinalizeWorkerArtifactInput): Promise<PullRequestResult> {
+    await this.runImplementationWorker(input);
     const branch = this.worktree ? await this.commitPreparedWorktree(input) : await this.ensureFixtureBranch(input);
     const pullRequestInput = {
       title: `${this.runId} issue ${input.issue.number}`,
@@ -293,6 +280,29 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       branch: branch.branch,
       commitSha: branch.commit_sha,
     };
+  }
+
+  private async runImplementationWorker(input: DomainDriverContext): Promise<void> {
+    const branch = this.branch || String(input.runtimeContext.branch ?? `${this.runId}-issue-${input.issue.number}`);
+    const worktreePath = this.worktreePath || (typeof input.runtimeContext.worktree_path === "string" ? input.runtimeContext.worktree_path : undefined);
+    const prompt = buildSoftwareDevPrompt({
+      context: input,
+      worktreePath: worktreePath ?? `live://${this.kind}/${this.runId}`,
+      branch,
+      expectedArtifactFields: ["branch", "commit_sha", "changed_files"],
+    });
+    const implementation = await this.worker.runImplementation({
+      issue_number: input.issue.number,
+      issue_url: input.issue.sourceUrl,
+      repo: this.repo,
+      branch,
+      worktree_path: worktreePath,
+      fixture_path: this.fixturePath,
+      fixture_content: this.fixtureContent,
+      prompt,
+    });
+    validateWorkerOutput(this.kind, "implementation", implementation.final_response, this.metrics);
+    this.metrics.software_dev_driver_shell_fallbacks += implementation.shell_fallbacks;
   }
 
   private async commitPreparedWorktree(input: FinalizeWorkerArtifactInput): Promise<{ branch: string; commit_sha: string }> {
@@ -567,12 +577,10 @@ function validateVerifierArtifactIfBrowserRequired(
   metrics: SoftwareDevMetrics,
 ): void {
   if (!browserAcceptanceRequired(context)) return;
-  let artifact: unknown;
-  try {
-    artifact = JSON.parse(finalResponse);
-  } catch (error) {
+  const artifact = extractStructuredVerifierArtifact(finalResponse);
+  if (artifact === undefined) {
     metrics.software_dev_malformed_artifacts_rejected += 1;
-    throw new Error("browser acceptance requires a structured verifier evidence artifact", { cause: error });
+    throw new Error("browser acceptance requires a structured verifier evidence artifact");
   }
   if (typeof artifact !== "object" || artifact === null || Array.isArray(artifact)) {
     metrics.software_dev_malformed_artifacts_rejected += 1;
@@ -585,6 +593,28 @@ function validateVerifierArtifactIfBrowserRequired(
       metrics.software_dev_malformed_artifacts_rejected += 1;
     }
     throw error;
+  }
+}
+
+function extractStructuredVerifierArtifact(finalResponse: string): unknown {
+  const trimmed = finalResponse.trim();
+  if (trimmed.length === 0) return undefined;
+  const direct = parseJsonObject(trimmed);
+  if (direct !== undefined) return direct;
+
+  const fencedBlocks = [...trimmed.matchAll(/```(?:json|northstar:evidence_packet)?\s*\n([\s\S]*?)```/gi)];
+  for (const block of fencedBlocks) {
+    const parsed = parseJsonObject(block[1]?.trim() ?? "");
+    if (parsed !== undefined) return parsed;
+  }
+  return undefined;
+}
+
+function parseJsonObject(value: string): unknown {
+  try {
+    return JSON.parse(value);
+  } catch {
+    return undefined;
   }
 }
 

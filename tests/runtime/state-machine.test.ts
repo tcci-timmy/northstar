@@ -427,6 +427,68 @@ test("domain workflow advances by canonical child artifacts without coding role 
   assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.role, "writer");
 });
 
+test("retryable verification failure consumes retry budget before returning to implementation", () => {
+  const snapshot = newIssueSnapshot("retry-budget-1", {
+    lifecycle_state: "verifying",
+    owner_lease: { ...lease, role: "pr_verifier" },
+    stage_cursor: "verification",
+    child_runs: [{
+      child_run_id: "verify-child-1",
+      lease_id: "lease-1",
+      root_session_id: "root-1",
+      role: "pr_verifier",
+      status: "running",
+      session_id: "verify-session-1",
+      started_at: now,
+      last_seen_at: now,
+    }],
+  });
+
+  const result = applyRuntimeEvents(snapshot, workflow, [{
+    type: "child_artifact",
+    child_run_id: "verify-child-1",
+    status: "failed_retryable",
+    artifact_history_id: 201,
+    at: now,
+  }]);
+
+  assert.equal(result.snapshot.lifecycle_state, "running");
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
+  assert.equal(result.snapshot.runtime_context_json.retry_count, 1);
+  assert.equal(result.history.some((entry) => entry.event_type === "retry_scheduled"), true);
+});
+
+test("retryable verification failure exhausts target role retry budget", () => {
+  const snapshot = newIssueSnapshot("retry-budget-2", {
+    lifecycle_state: "verifying",
+    owner_lease: { ...lease, role: "pr_verifier" },
+    stage_cursor: "verification",
+    runtime_context_json: { retry_count: 1 },
+    child_runs: [{
+      child_run_id: "verify-child-2",
+      lease_id: "lease-1",
+      root_session_id: "root-1",
+      role: "pr_verifier",
+      status: "running",
+      session_id: "verify-session-2",
+      started_at: now,
+      last_seen_at: now,
+    }],
+  });
+
+  const result = applyRuntimeEvents(snapshot, workflow, [{
+    type: "child_artifact",
+    child_run_id: "verify-child-2",
+    status: "failed_retryable",
+    artifact_history_id: 202,
+    at: now,
+  }]);
+
+  assert.equal(result.snapshot.lifecycle_state, "failed");
+  assert.equal(result.snapshot.runtime_context_json.retry_count, 2);
+  assert.equal(result.history.some((entry) => entry.event_type === "retry_budget_exhausted"), true);
+});
+
 test("domain workflow records gate, heartbeat, projection, and effect facts through canonical events", () => {
   const domainWorkflow = loadWorkflow(join(repoRoot, "tests/fixtures/workflows/content-creation-publish.yaml"));
   const domainLease = createOwnerLease({

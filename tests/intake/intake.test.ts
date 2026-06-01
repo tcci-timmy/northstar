@@ -145,7 +145,7 @@ test("intake upsert is idempotent and appends auditable history facts", async ()
     assert.equal(issues[0].runtime_context_json.issue_packet.title, "Local seed updated");
 
     const history = store.listHistoryForTests("local:local-1");
-    assert.equal(history.filter((entry) => entry.event_type === "intake_packet").length, 2);
+    assert.deepEqual(history.map((entry) => entry.event_type), ["intake_packet", "intake_packet_updated"]);
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });

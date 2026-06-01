@@ -86,6 +86,59 @@ test("idempotent command/effect result recording returns existing history row", 
   }
 });
 
+test("upsertIssuePacket does not duplicate unchanged intake history", async () => {
+  const { store, cleanup } = await createTempStore();
+  try {
+    const packet = {
+      issue_number: "25",
+      title: "Browser follow-up",
+      source: "github" as const,
+      source_url: "https://github.test/owner/repo/issues/25",
+      branch: "northstar/25",
+      base_branch: "main",
+      labels: ["northstar:ready"],
+      dependencies: ["24"],
+      raw_text: "Enhance browser app",
+      ready_for_agent: true,
+    };
+
+    store.upsertIssuePacket(packet);
+    store.upsertIssuePacket({ ...packet });
+
+    assert.deepEqual(store.listHistory("github:25").map((entry) => entry.event_type), ["intake_packet"]);
+  } finally {
+    store.close();
+    await cleanup();
+  }
+});
+
+test("upsertIssuePacket records changed intake packet as update", async () => {
+  const { store, cleanup } = await createTempStore();
+  try {
+    const packet = {
+      issue_number: "26",
+      title: "Browser follow-up",
+      source: "github" as const,
+      source_url: "https://github.test/owner/repo/issues/26",
+      branch: "northstar/26",
+      base_branch: "main",
+      labels: ["northstar:ready"],
+      dependencies: [],
+      raw_text: "Initial body",
+      ready_for_agent: true,
+    };
+
+    store.upsertIssuePacket(packet);
+    store.upsertIssuePacket({ ...packet, raw_text: "Updated body" });
+
+    assert.deepEqual(store.listHistory("github:26").map((entry) => entry.event_type), ["intake_packet", "intake_packet_updated"]);
+    assert.equal(store.getIssue("github:26").runtime_context_json.issue_packet?.raw_text, "Updated body");
+  } finally {
+    store.close();
+    await cleanup();
+  }
+});
+
 test("failed effect result recording is idempotent by idempotency key", async () => {
   const { store, cleanup } = await createTempStore();
   try {

@@ -45,7 +45,7 @@ test("software-dev prompt has deterministic default when template is omitted", (
   assert.match(prompt, /Use build, unit, coverage, or Playwright commands that terminate/);
 });
 
-test("software-dev driver reuses an existing branch and queues live host sessions", async () => {
+test("software-dev driver prepares before dispatch and runs implementation during artifact finalization", async () => {
   const host = new QueuedHostSessionBridge();
   const metrics = emptyMetrics();
   const github = new RecordingGitHub({ createBranchError: new Error("Reference already exists") });
@@ -61,6 +61,7 @@ test("software-dev driver reuses an existing branch and queues live host session
   });
 
   const prepared = await driver.prepareStage(domainContext({}));
+  assert.equal(worker.implementationPrompt, "");
   const root = host.startRootSession({
     issue_id: "github:7",
     role_name: "issue_worker",
@@ -76,7 +77,7 @@ test("software-dev driver reuses an existing branch and queues live host session
   const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prepared.branch, changedFiles: ["fixture.json"] });
 
   assert.equal(prepared.branch, "northstar-test-issue-7");
-  assert.equal(child.child_run_id, "child-implementation-1");
+  assert.equal(child.child_run_id, "planned-root-1:child");
   assert.equal(pr.branch, "northstar-test-issue-7");
   assert.equal(pr.commitSha, "reused-branch-sha");
   assert.equal(metrics.software_dev_branch_reuse_cases, 1);
@@ -129,6 +130,7 @@ test("software-dev driver prepares real issue worktree and commits pushed branch
   const prep = await driver.prepareStage(domainContext({}));
   assert.equal(prep.worktreePath, "/repo/.northstar/runtime/worktrees/issue-7-template-issue");
   assert.equal(prep.branch, "northstar/issue-7-template-issue");
+  assert.deepEqual(calls, ["prepare-worktree"]);
 
   await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prep.branch, changedFiles: ["fixture.json"] });
 
@@ -340,6 +342,26 @@ test("software-dev driver accepts browser verifier evidence from runtime context
     runId: "northstar-browser-runtime",
     github: new RecordingGitHub(),
     worker: new BrowserAcceptanceWorker(true),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const context = domainContext({
+    runtimeContext: { browser_required: true },
+  });
+  const prepared = await driver.prepareStage(context);
+  const pr = await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
+
+  assert.equal(pr.prNumber, 17);
+});
+
+test("software-dev driver accepts browser verifier evidence from fenced json", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-browser-fenced",
+    github: new RecordingGitHub(),
+    worker: new BrowserAcceptanceWorker(true, { fenced: true }),
     host: new QueuedHostSessionBridge(),
     metrics: emptyMetrics(),
   });
@@ -659,10 +681,12 @@ class RecordingWorker {
 
 class BrowserAcceptanceWorker extends RecordingWorker {
   private readonly includeBrowserEvidence: boolean;
+  private readonly fenced: boolean;
 
-  constructor(includeBrowserEvidence: boolean) {
+  constructor(includeBrowserEvidence: boolean, options: { fenced?: boolean } = {}) {
     super();
     this.includeBrowserEvidence = includeBrowserEvidence;
+    this.fenced = options.fenced === true;
   }
 
   override async runVerification() {
@@ -687,7 +711,9 @@ class BrowserAcceptanceWorker extends RecordingWorker {
       root_session_id: "root-verification-1",
       child_run_id: "child-verification-1",
       session_id: "session-verification-1",
-      final_response: JSON.stringify(artifact),
+      final_response: this.fenced
+        ? `Browser verification completed.\n\n\`\`\`json\n${JSON.stringify(artifact)}\n\`\`\``
+        : JSON.stringify(artifact),
       shell_fallbacks: 0 as const,
     };
   }

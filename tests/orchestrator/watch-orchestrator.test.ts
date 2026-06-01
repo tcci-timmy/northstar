@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { createWatchOrchestratorRunner, runWatchCycleWithProductionIntake } from "../../src/cli/watch-command.ts";
 import { createProductionOrchestrator, type ProductionObservability } from "../../src/orchestrator/cycle.ts";
 import { FakeDomainDriver } from "../../src/orchestrator/domain-driver.ts";
+import { ArtifactValidationError } from "../../src/runtime/artifacts.ts";
 import { SqliteControlPlaneStore } from "../../src/runtime/store.ts";
 import { newIssueSnapshot } from "../../src/runtime/state-machine.ts";
 import type { HostAdapter, StartBackgroundChildRequest, StartRootSessionRequest } from "../../src/types/host.ts";
@@ -117,7 +118,18 @@ test("production orchestrator syncs Project fields at each lifecycle transition"
     await orchestrator.releaseIssue({ issueId: "github:42", autoRelease: true });
 
     const byLifecycle = new Map(projectSyncs.map((sync) => [sync.lifecycleState, sync]));
+    const projectionMarkers = store.listHistory("github:42")
+      .filter((entry) => entry.event_type === "project_projection_synced")
+      .map((entry) => entry.payload.lifecycle);
     assert.deepEqual([...byLifecycle.keys()], [
+      "ready",
+      "running",
+      "verifying",
+      "verified",
+      "release_pending",
+      "completed",
+    ]);
+    assert.deepEqual(projectionMarkers, [
       "ready",
       "running",
       "verifying",
@@ -517,6 +529,125 @@ test("run cycle reconciles externally merged active issue with audit history and
       "external_merge_detected",
       "completed",
     ]);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("reconcile recovers external merge after verifier artifact ingestion failure", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-verifier-fail-external-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(runningIssueSnapshot(58));
+    const domain = new VerifierArtifactFailureThenExternalCompletionDomainDriver();
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain,
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    const result = await orchestrator.reconcileIssue({ issueId: "github:58" });
+    const snapshot = store.getIssue("github:58");
+    const history = store.listHistory("github:58").map((entry) => entry.event_type);
+
+    assert.equal(result.issue.lifecycle_state, "completed");
+    assert.equal(snapshot.lifecycle_state, "completed");
+    assert.equal(history.includes("external_merge_detected"), true);
+    assert.equal(history.includes("release_completed"), true);
+    assert.equal(history.includes("verifier_artifact_rejected"), false);
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "completed");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("reconcile quarantines verifier artifact ingestion failure without hard exit", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-verifier-fail-quarantine-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(runningIssueSnapshot(59));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new VerifierArtifactFailureDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    const result = await orchestrator.reconcileIssue({ issueId: "github:59" });
+    const snapshot = store.getIssue("github:59");
+    const history = store.listHistory("github:59");
+
+    assert.equal(result.issue.lifecycle_state, "quarantined");
+    assert.equal(snapshot.lifecycle_state, "quarantined");
+    assert.equal(snapshot.runtime_context_json.last_error, "browser acceptance requires a structured verifier evidence artifact");
+    assert.deepEqual(snapshot.runtime_context_json.blocked_by, ["verifier_artifact"]);
+    assert.equal(history.some((entry) => entry.event_type === "verifier_artifact_rejected"), true);
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "quarantined");
+    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Blocked");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("reconcile treats typed artifact validation failures as issue-scoped quarantine", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-artifact-validation-quarantine-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+
+  try {
+    store.createIssue(runningIssueSnapshot(60));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new ArtifactValidationFailureDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    const result = await orchestrator.reconcileIssue({ issueId: "github:60" });
+    const snapshot = store.getIssue("github:60");
+
+    assert.equal(result.issue.lifecycle_state, "quarantined");
+    assert.equal(snapshot.lifecycle_state, "quarantined");
+    assert.deepEqual(snapshot.runtime_context_json.blocked_by, ["verifier_artifact"]);
+    assert.equal(store.listHistory("github:60").some((entry) => entry.event_type === "verifier_artifact_rejected"), true);
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
@@ -1195,6 +1326,39 @@ class ReleaseSyncWorktreeFailureDomainDriver extends FakeDomainDriver {
   }
 }
 
+class VerifierArtifactFailureDomainDriver extends FakeDomainDriver {
+  override async finalizeWorkerArtifact(): Promise<never> {
+    throw new Error("browser acceptance requires a structured verifier evidence artifact");
+  }
+
+  async reconcileExternalCompletion() {
+    return undefined;
+  }
+}
+
+class VerifierArtifactFailureThenExternalCompletionDomainDriver extends VerifierArtifactFailureDomainDriver {
+  private attempts = 0;
+
+  override async reconcileExternalCompletion() {
+    this.attempts += 1;
+    if (this.attempts === 1) return undefined;
+    return {
+      completed: true,
+      prNumber: 58,
+      prUrl: "https://github.test/owner/repo/pull/58",
+      branch: "northstar/issue-58",
+      commitSha: "external-head-58",
+      mergeSha: "external-merge-58",
+    };
+  }
+}
+
+class ArtifactValidationFailureDomainDriver extends FakeDomainDriver {
+  override async finalizeWorkerArtifact(): Promise<never> {
+    throw new ArtifactValidationError("ARTIFACT_MISSING_FIELD", "artifact_kind", "artifact_kind must be a non-empty string");
+  }
+}
+
 class ThrowingHost implements HostAdapter {
   startRootSession(): never {
     throw new Error("host dispatch should not start when sync worktree is blocked");
@@ -1243,6 +1407,43 @@ function readyIssue(input: { number: number; title: string }) {
       nativeLinkedIssueApiFailureDoesNotFailLifecycle: 1 as const,
     },
   };
+}
+
+function runningIssueSnapshot(issueNumber: number) {
+  return newIssueSnapshot(`github:${issueNumber}`, {
+    lifecycle_state: "running",
+    current_session_id: `root-${issueNumber}`,
+    owner_lease: {
+      lease_id: `lease-implementation-github:${issueNumber}`,
+      root_session_id: `root-${issueNumber}`,
+      role: "issue_worker",
+      generation: 1,
+      heartbeat_seq: 0,
+      last_heartbeat_at: "2026-06-02T00:00:00.000Z",
+      expires_at: "2026-06-02T00:10:00.000Z",
+    },
+    stage_cursor: "implementation",
+    child_runs: [{
+      child_run_id: `child-${issueNumber}`,
+      lease_id: `lease-implementation-github:${issueNumber}`,
+      root_session_id: `root-${issueNumber}`,
+      role: "issue_worker",
+      status: "running",
+      session_id: `session-${issueNumber}`,
+      started_at: "2026-06-02T00:00:00.000Z",
+      last_seen_at: "2026-06-02T00:00:00.000Z",
+    }],
+    runtime_context_json: {
+      issue_packet: {
+        issue_number: String(issueNumber),
+        title: `Verifier artifact issue ${issueNumber}`,
+        raw_text: "Browser evidence malformed after worker finished",
+        source_url: `https://github.test/owner/repo/issues/${issueNumber}`,
+      },
+      branch: `northstar/issue-${issueNumber}`,
+    },
+    worktree_path: `/repo/.northstar/runtime/worktrees/issue-${issueNumber}`,
+  });
 }
 
 async function waitForProgress(events: string[], event: string): Promise<void> {

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { projectStatusForLifecycle } from "../adapters/github/project-v2.ts";
 import type { RuntimeConfig } from "../config/schema.ts";
 import { issuePacketId, type IssuePacket } from "../intake/types.ts";
+import { ArtifactValidationError } from "../runtime/artifacts.ts";
 import { applyRuntimeEvents, type RuntimeEvent } from "../runtime/state-machine.ts";
 import { SqliteControlPlaneStore } from "../runtime/store.ts";
 import type { IssueSnapshot, RuntimeContext } from "../types/control-plane.ts";
@@ -249,16 +250,61 @@ export function createProductionOrchestrator(options: {
       const implementationChild = snapshot.runtime_context_json.child_runs?.find((run) => run.role === implementationRoleName);
       if (!implementationChild) throw new Error(`Issue ${input.issueId} does not have an implementation child run`);
 
-      const pr = await options.domain.finalizeWorkerArtifact({
-        ...domainContext({
+      let pr;
+      try {
+        pr = await options.domain.finalizeWorkerArtifact({
+          ...domainContext({
+            snapshot,
+            workflow,
+            stageName: implementationStageName,
+            roleName: implementationRoleName,
+          }),
+          branch: String(snapshot.runtime_context_json.branch ?? `northstar/${input.issueId}`),
+          changedFiles: ["northstar-orchestrator-smoke.txt"],
+        });
+      } catch (error) {
+        if (!isVerifierArtifactRejection(error)) throw error;
+        const externallyCompletedAfterFailure = options.externalCompletionEnabled === false
+          ? undefined
+          : await reconcileExternalCompletionIfAvailable({
+              snapshot,
+              store: options.store,
+              domain: options.domain,
+              workflow,
+              now: options.now(),
+              progress: options.progress,
+              cleanupPolicy: options.cleanupPolicy,
+              cleanup: options.cleanup,
+              projectRoot: options.projectRoot,
+              worktreesDir: options.worktreesDir,
+            });
+        if (externallyCompletedAfterFailure) {
+          await syncIssueProgress(options.observability, externallyCompletedAfterFailure.snapshot, options.now(), "External merged PR detected");
+          await syncProjectProjection(options.observability, manual, options.store, externallyCompletedAfterFailure.snapshot, workflow, options.projectId, {
+            persistSyncedMarker: true,
+            persistRetryMarker: true,
+            now: options.now(),
+            progress: options.progress,
+          });
+          return { next_action: "external_completion_reconciled", issue: externallyCompletedAfterFailure.snapshot };
+        }
+
+        const rejected = verifierArtifactRejectedResult({
           snapshot,
           workflow,
-          stageName: implementationStageName,
-          roleName: implementationRoleName,
-        }),
-        branch: String(snapshot.runtime_context_json.branch ?? `northstar/${input.issueId}`),
-        changedFiles: ["northstar-orchestrator-smoke.txt"],
-      });
+          error,
+          now: options.now(),
+        });
+        options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, rejected.history, rejected.snapshot);
+        await syncIssueProgress(options.observability, rejected.snapshot, options.now(), errorMessage(error));
+        await syncProjectProjection(options.observability, manual, options.store, rejected.snapshot, workflow, options.projectId, {
+          persistSyncedMarker: true,
+          persistRetryMarker: true,
+          now: options.now(),
+          progress: options.progress,
+        });
+        return { next_action: "verifier_artifact_rejected", issue: rejected.snapshot };
+      }
       let result = submitWorkerArtifact({
         snapshot,
         workflow,
@@ -938,7 +984,7 @@ async function syncProjectProjection(
     const status = recordProjectProjectionResult(metrics, store, snapshot, workflow, result, fields, {
       persistRetryMarker: options.persistRetryMarker === true,
     });
-    if (options.persistSyncedMarker && (status === "success" || status === "skipped")) {
+    if (options.persistSyncedMarker !== false && (status === "success" || status === "skipped")) {
       persistProjectProjectionMarker(store, snapshot, fields, status);
     }
     await emitProgress(options.progress, {
@@ -1034,6 +1080,43 @@ function recoverableDispatchBlockedResult(input: {
     },
   });
   return result;
+}
+
+function verifierArtifactRejectedResult(input: {
+  snapshot: IssueSnapshot;
+  workflow: WorkflowDefinition;
+  error: unknown;
+  now: string;
+}) {
+  const message = errorMessage(input.error);
+  const result = applyRuntimeEvents(input.snapshot, input.workflow, [{
+    type: "operator_quarantine",
+    reason: `Verifier artifact rejected: ${message}`,
+  }]);
+  result.snapshot.runtime_context_json = {
+    ...result.snapshot.runtime_context_json,
+    last_error: message,
+    blocked_by: ["verifier_artifact"],
+  };
+  result.history.push({
+    event_type: "verifier_artifact_rejected",
+    payload: {
+      reason: message,
+      blocked_by: "verifier_artifact",
+      at: input.now,
+    },
+  });
+  return result;
+}
+
+function isVerifierArtifactRejection(error: unknown): boolean {
+  if (error instanceof ArtifactValidationError) return true;
+  if (typeof error === "object" && error !== null && typeof (error as { code?: unknown }).code === "string") {
+    const code = (error as { code: string }).code;
+    if (code.startsWith("ARTIFACT_")) return true;
+  }
+  return /browser acceptance requires a structured verifier evidence artifact|ARTIFACT_BROWSER_EVIDENCE_REQUIRED|ArtifactValidationError/i
+    .test(errorMessage(error));
 }
 
 function isRecoverableDispatchBlocker(error: unknown): boolean {

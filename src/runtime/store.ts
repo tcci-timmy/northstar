@@ -160,6 +160,8 @@ export class SqliteControlPlaneStore {
     const snapshot = existingRow
       ? JSON.parse(String((existingRow as { snapshot_json: string }).snapshot_json)) as IssueSnapshot
       : newIssueSnapshot(issueId, { lifecycle_state: packet.ready_for_agent ? "ready" : "quarantined" });
+    const existingPacket = snapshot.runtime_context_json.issue_packet;
+    const packetChanged = JSON.stringify(existingPacket ?? null) !== JSON.stringify(packet);
 
     snapshot.runtime_context_json = {
       ...snapshot.runtime_context_json,
@@ -168,11 +170,13 @@ export class SqliteControlPlaneStore {
 
     this.db.exec("BEGIN");
     try {
-      const sequence = this.nextSequence(issueId);
-      this.insertHistory(issueId, sequence, {
-        event_type: "intake_packet",
-        payload: packet,
-      });
+      if (!existingRow || packetChanged) {
+        const sequence = this.nextSequence(issueId);
+        this.insertHistory(issueId, sequence, {
+          event_type: existingRow ? "intake_packet_updated" : "intake_packet",
+          payload: packet,
+        });
+      }
       if (existingRow) {
         this.updateSnapshot(issueId, snapshot);
       } else {
