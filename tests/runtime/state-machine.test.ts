@@ -93,7 +93,6 @@ const transitionCases = [
     snapshot: newIssueSnapshot("9", { lifecycle_state: "running", owner_lease: lease, stage_cursor: "implementation" }),
     events: [{ type: "child_artifact", child_run_id: "missing", status: "blocked", artifact_history_id: 11, at: now }],
     expectedLifecycle: "quarantined",
-    expectedStage: "implementation",
   },
   {
     name: "retryable child failure stays on implementation",
@@ -471,6 +470,8 @@ test("validated child artifacts derive issue number from intake packet for prefi
       base_branch: "main",
       commit_sha: "abc123",
       changed_files: ["src/example.ts"],
+      commands_run: [{ command: "npm test", status: "passed" }],
+      test_summary: { passed: 1, failed: 0 },
       self_check_summary: "npm test passed",
     },
   }]);
@@ -497,4 +498,43 @@ test("verified issue can acquire release owner lease without leaving verified", 
   assert.equal(result.snapshot.lifecycle_state, "verified");
   assert.equal(result.snapshot.runtime_context_json.owner_lease?.role, "release_worker");
   assert.equal(result.history.at(-1)?.event_type, "owner_lease_acquired");
+});
+
+test("terminal lifecycle clears active runtime ownership and resolves running children", () => {
+  const snapshot = newIssueSnapshot("terminal-cleanup-1", {
+    lifecycle_state: "running",
+    current_session_id: "root-1",
+    owner_lease: lease,
+    stage_cursor: "implementation",
+    child_runs: [{
+      child_run_id: "child-1",
+      lease_id: "lease-1",
+      root_session_id: "root-1",
+      role: "issue_worker",
+      status: "running",
+      session_id: "session-1",
+      started_at: now,
+      last_seen_at: now,
+    }],
+  });
+
+  const completed = applyRuntimeEvents(snapshot, workflow, [
+    { type: "release_result", status: "success", pr_merged: true, merge_sha: "merge-1", at: now },
+  ]);
+
+  assert.equal(completed.snapshot.lifecycle_state, "completed");
+  assert.equal(completed.snapshot.current_session_id, undefined);
+  assert.equal(completed.snapshot.runtime_context_json.owner_lease, undefined);
+  assert.equal(completed.snapshot.runtime_context_json.stage_cursor, undefined);
+  assert.equal(completed.snapshot.runtime_context_json.child_runs?.[0]?.status, "succeeded");
+
+  const quarantined = applyRuntimeEvents(snapshot, workflow, [
+    { type: "operator_quarantine", reason: "operator stopped stale active run" },
+  ]);
+
+  assert.equal(quarantined.snapshot.lifecycle_state, "quarantined");
+  assert.equal(quarantined.snapshot.current_session_id, undefined);
+  assert.equal(quarantined.snapshot.runtime_context_json.owner_lease, undefined);
+  assert.equal(quarantined.snapshot.runtime_context_json.stage_cursor, undefined);
+  assert.equal(quarantined.snapshot.runtime_context_json.child_runs?.[0]?.status, "blocked");
 });

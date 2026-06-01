@@ -1,6 +1,58 @@
 #!/usr/bin/env node
-import { buildCliCommand, formatNorthstarHelp, formatNorthstarVersion, formatNorthstarWatchHelp } from "./northstar.ts";
+import { createProductionOrchestratorFromDefaultFactory } from "../orchestrator/production-factory.ts";
+import type { GitHubReadyIssue } from "../adapters/github/issues.ts";
+import type { BuiltCliCommand } from "./northstar.ts";
+import { buildCliCommand, formatNorthstarHelp, formatNorthstarVersion, formatNorthstarWatchHelp, optionValue, requireOption } from "./northstar.ts";
 import { runWatchCommand } from "./watch-command.ts";
+
+export interface ManualOrchestratorCommandTarget {
+  intakeIssue(input: { issueNumber: number; title: string; body: string; sourceUrl: string; labels: string[] }): Promise<unknown>;
+  startIssue(input: { issueId: string }): Promise<unknown>;
+  reconcileIssue(input: { issueId: string }): Promise<unknown>;
+  releaseIssue(input: { issueId: string; autoRelease: boolean }): Promise<unknown>;
+  retrySyncIssue(input: { issueId: string }): Promise<unknown>;
+  inspectIssue(input: { issueId: string }): unknown;
+}
+
+export function createManualOrchestratorCommandRunner(options: {
+  createOrchestrator(command: BuiltCliCommand): Promise<ManualOrchestratorCommandTarget>;
+  readIssue?: (issueNumber: number, command: BuiltCliCommand) => Promise<GitHubReadyIssue>;
+}) {
+  return async (argv: string[]): Promise<unknown> => {
+    const command = buildCliCommand(argv);
+    const issue = optionValue(command.args, "--issue");
+    const dryRun = command.args.includes("--dry-run");
+
+    if (["start", "reconcile", "release", "retry-sync", "inspect"].includes(command.command) && !issue) {
+      throw new Error("--issue is required");
+    }
+    if (command.command === "intake" && !issue && !optionValue(command.args, "--label")) {
+      throw new Error("intake requires --issue or --label");
+    }
+    if (dryRun) return { type: command.command, issue };
+
+    const orchestrator = await options.createOrchestrator(command);
+    if (command.command === "start") return await orchestrator.startIssue({ issueId: issueId(issue) });
+    if (command.command === "reconcile") return await orchestrator.reconcileIssue({ issueId: issueId(issue) });
+    if (command.command === "release") return await orchestrator.releaseIssue({ issueId: issueId(issue), autoRelease: command.config.runtime.autoRelease });
+    if (command.command === "retry-sync") return await orchestrator.retrySyncIssue({ issueId: issueId(issue) });
+    if (command.command === "inspect") return orchestrator.inspectIssue({ issueId: issueId(issue) });
+    if (command.command === "intake") {
+      const issueNumber = Number(issue);
+      const githubIssue = issue && Number.isFinite(issueNumber)
+        ? await options.readIssue?.(issueNumber, command)
+        : undefined;
+      return await orchestrator.intakeIssue({
+        issueNumber,
+        title: githubIssue?.title ?? optionValue(command.args, "--title") ?? `Issue ${issue}`,
+        body: githubIssue?.body ?? optionValue(command.args, "--body") ?? "",
+        sourceUrl: githubIssue?.sourceUrl ?? optionValue(command.args, "--source-url") ?? `https://github.com/${command.config.github.repo}/issues/${issue}`,
+        labels: githubIssue?.labels ?? [optionValue(command.args, "--label") ?? command.config.github.intake.label],
+      });
+    }
+    return command.engineCommand;
+  };
+}
 
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   if (argv.length === 0 || argv[0] === "--help" || argv[0] === "-h" || argv[0] === "help") {
@@ -18,13 +70,50 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     return 0;
   }
 
+  if (["intake", "start", "reconcile", "release", "retry-sync", "inspect"].includes(argv[0] ?? "") && (argv[1] === "--help" || argv[1] === "-h")) {
+    console.log(formatNorthstarHelp());
+    return 0;
+  }
+
   if (argv[0] === "watch") {
     return await runWatchCommand(argv.slice(1));
   }
 
-  const command = buildCliCommand(argv);
-  console.log(JSON.stringify(command.engineCommand));
-  return 0;
+  if (["intake", "start", "reconcile", "release", "retry-sync", "inspect"].includes(argv[0] ?? "")) {
+    let builtPromise: ReturnType<typeof createProductionOrchestratorFromDefaultFactory> | undefined;
+    const builtFor = (command: BuiltCliCommand) => {
+      builtPromise ??= createProductionOrchestratorFromDefaultFactory({
+        config: command.config,
+        usage: "cli",
+      });
+      return builtPromise;
+    };
+    const runner = createManualOrchestratorCommandRunner({
+      createOrchestrator: async (command) => (await builtFor(command)).orchestrator,
+      readIssue: async (issueNumber, command) => await (await builtFor(command)).dependencies.issueIntake.readIssue(issueNumber),
+    });
+    try {
+      const result = await runner(argv);
+      console.log(JSON.stringify(result));
+      return 0;
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      return 1;
+    }
+  }
+
+  try {
+    const command = buildCliCommand(argv);
+    console.log(JSON.stringify(command.engineCommand));
+    return 0;
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    return 1;
+  }
+}
+
+function issueId(issue: string | undefined): string {
+  return `github:${requireOption(["--issue", issue ?? ""], "--issue")}`;
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

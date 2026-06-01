@@ -1,9 +1,10 @@
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { loadConfig } from "../config/load-config.ts";
+import type { GitHubReadyIssue } from "../adapters/github/issues.ts";
+import { createProductionOrchestratorFromDefaultFactory } from "../orchestrator/production-factory.ts";
 import { compactWatchLogLine } from "../runtime/watch-logger.ts";
 import { acquireFileWatchWriter } from "../runtime/watch-lock.ts";
-import { SqliteControlPlaneStore } from "../runtime/store.ts";
 import { createWatchLoop } from "../runtime/watch.ts";
 
 export interface WatchCommandOptions {
@@ -22,11 +23,50 @@ export function parseWatchOptions(args: string[]): WatchCommandOptions {
   };
 }
 
+export function createWatchOrchestratorRunner(options: {
+  runCycle(): Promise<{ activeIssues: number; effectsStarted: number; historyRows?: number; summary?: Record<string, unknown> }>;
+}) {
+  return async () => {
+    const result = await options.runCycle();
+    return {
+      activeIssues: result.activeIssues,
+      effectsStarted: result.effectsStarted,
+      historyRows: result.historyRows ?? 0,
+      summary: result.summary ?? {},
+    };
+  };
+}
+
+export async function runWatchCycleWithProductionIntake(input: {
+  intakeEnabled?: boolean;
+  listReadyIssues(): Promise<GitHubReadyIssue[]>;
+  orchestrator: {
+    intakeIssue(input: { issueNumber: number; title: string; body: string; sourceUrl: string; labels: string[] }): Promise<unknown>;
+    runCycle(input: { autoRelease: boolean; maxStarts: number }): Promise<{ activeIssues: number; effectsStarted: number; historyRows?: number }>;
+  };
+  maxStarts: number;
+  autoRelease: boolean;
+}): Promise<{ activeIssues: number; effectsStarted: number; historyRows?: number }> {
+  const issues = input.intakeEnabled === false ? [] : await input.listReadyIssues();
+  for (const issue of [...issues].sort((a, b) => a.number - b.number)) {
+    await input.orchestrator.intakeIssue({
+      issueNumber: issue.number,
+      title: issue.title,
+      body: issue.body,
+      sourceUrl: issue.sourceUrl,
+      labels: issue.labels,
+    });
+  }
+  return await input.orchestrator.runCycle({
+    autoRelease: input.autoRelease,
+    maxStarts: input.maxStarts,
+  });
+}
+
 export async function runWatchCommand(args: string[], io: { log(line: string): void } = { log: console.log }): Promise<number> {
   const options = parseWatchOptions(args);
   const config = loadConfig(options.configPath);
   const runtimeDir = resolve(config.project.root, ".northstar/runtime");
-  const dbPath = resolve(config.project.root, config.runtime.dbPath);
   await mkdir(runtimeDir, { recursive: true });
   const lockPath = join(runtimeDir, "watch.lock");
   let stopping = false;
@@ -35,25 +75,45 @@ export async function runWatchCommand(args: string[], io: { log(line: string): v
   };
   process.once("SIGTERM", onSigterm);
   try {
+    const runner = createWatchOrchestratorRunner({
+      runCycle: async () => {
+        const production = await createProductionOrchestratorFromDefaultFactory({
+          config,
+          usage: "watch",
+          progress: async (event) => {
+            io.log(compactWatchLogLine(event));
+          },
+        });
+        return await runWatchCycleWithProductionIntake({
+          listReadyIssues: async () => await production.dependencies.issueIntake.listReadyIssues(),
+          orchestrator: production.orchestrator,
+          autoRelease: config.runtime.autoRelease,
+          maxStarts: config.runtime.developmentCapacity,
+          intakeEnabled: config.github.intake.enabled,
+        });
+      },
+    });
     const loop = createWatchLoop({
       intervalMs: options.intervalMs,
       maxCycles: options.maxCycles,
-      acquireWriter: async () => await acquireFileWatchWriter(lockPath),
+      acquireWriter: async () => {
+        const result = await acquireFileWatchWriter({
+          path: lockPath,
+          projectRoot: config.project.root,
+          configPath: resolve(options.configPath),
+          staleAfterSeconds: config.runtime.watchLockStaleSeconds,
+        });
+        return result.lease;
+      },
       runCycle: async () => {
-        const store = SqliteControlPlaneStore.open(dbPath);
-        try {
-          const activeIssues = store.listActiveIssues();
-          const historyRows = activeIssues.reduce((total, issue) => total + store.listRecentHistory(issue.issue_id, 20).length, 0);
-          io.log(compactWatchLogLine({
-            event: "watch_cycle",
-            active_issues: activeIssues.length,
-            history_rows: historyRows,
-            effects_started: 0,
-          }));
-          return { activeIssues: activeIssues.length, effectsStarted: 0 };
-        } finally {
-          store.close();
-        }
+        const result = await runner();
+        io.log(compactWatchLogLine({
+          event: "watch_cycle",
+          active_issues: result.activeIssues,
+          history_rows: result.historyRows,
+          effects_started: result.effectsStarted,
+        }));
+        return { activeIssues: result.activeIssues, effectsStarted: result.effectsStarted };
       },
       sleep: async (ms) => await new Promise((resolveSleep) => setTimeout(resolveSleep, ms)),
       shouldStop: () => stopping,

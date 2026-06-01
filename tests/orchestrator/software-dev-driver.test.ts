@@ -1,0 +1,692 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  buildSoftwareDevPrompt,
+  createSoftwareDevCommandPlan,
+  QueuedHostSessionBridge,
+  SoftwareDevDomainDriver,
+  SoftwareDevRetryableError,
+  validateWorkerOutput,
+} from "../../src/orchestrator/software-dev-driver.ts";
+import { GitOperationError } from "../../src/adapters/git/executor.ts";
+import type { DomainDriverContext } from "../../src/orchestrator/domain-driver.ts";
+
+test("software-dev prompt uses workflow template and issue/worktree context", () => {
+  const prompt = buildSoftwareDevPrompt({
+    context: domainContext({
+      prompt_template: "Implement {{issue_title}} at {{worktree_path}} on {{branch}} with {{expected_artifact_fields}}",
+    }),
+    worktreePath: "/tmp/northstar/worktrees/issue-7",
+    branch: "northstar/7-template",
+    expectedArtifactFields: ["branch", "commit_sha", "changed_files"],
+  });
+
+  assert.match(prompt, /Implement Template issue/);
+  assert.match(prompt, /\/tmp\/northstar\/worktrees\/issue-7/);
+  assert.match(prompt, /northstar\/7-template/);
+  assert.match(prompt, /branch, commit_sha, changed_files/);
+  assert.match(prompt, /Do not leave long-running foreground commands/);
+  assert.match(prompt, /npm run dev/);
+});
+
+test("software-dev prompt has deterministic default when template is omitted", () => {
+  const prompt = buildSoftwareDevPrompt({
+    context: domainContext({}),
+    worktreePath: "/tmp/northstar/worktrees/issue-7",
+    branch: "northstar/7-default",
+    expectedArtifactFields: ["branch", "commit_sha"],
+  });
+
+  assert.match(prompt, /Issue title: Template issue/);
+  assert.match(prompt, /Issue body: Body details/);
+  assert.match(prompt, /Stage: implementation/);
+  assert.match(prompt, /Role: issue_worker/);
+  assert.match(prompt, /Expected artifact fields: branch, commit_sha/);
+  assert.match(prompt, /Use build, unit, coverage, or Playwright commands that terminate/);
+});
+
+test("software-dev driver reuses an existing branch and queues live host sessions", async () => {
+  const host = new QueuedHostSessionBridge();
+  const metrics = emptyMetrics();
+  const github = new RecordingGitHub({ createBranchError: new Error("Reference already exists") });
+  const worker = new RecordingWorker();
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-test",
+    github,
+    worker,
+    host,
+    metrics,
+  });
+
+  const prepared = await driver.prepareStage(domainContext({}));
+  const root = host.startRootSession({
+    issue_id: "github:7",
+    role_name: "issue_worker",
+    role: domainContext({}).role.definition,
+  });
+  const child = host.startBackgroundChild({
+    issue_id: "github:7",
+    lease_id: "lease-1",
+    root_session_id: root.root_session_id,
+    role_name: "issue_worker",
+    role: domainContext({}).role.definition,
+  });
+  const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prepared.branch, changedFiles: ["fixture.json"] });
+
+  assert.equal(prepared.branch, "northstar-test-issue-7");
+  assert.equal(child.child_run_id, "child-implementation-1");
+  assert.equal(pr.branch, "northstar-test-issue-7");
+  assert.equal(pr.commitSha, "reused-branch-sha");
+  assert.equal(metrics.software_dev_branch_reuse_cases, 1);
+  assert.equal(metrics.software_dev_driver_shell_fallbacks, 0);
+  assert.deepEqual(github.calls, ["createFixtureBranch", "readBranchCommit", "createOrReusePullRequest"]);
+  assert.match(worker.implementationPrompt, /Template issue/);
+});
+
+test("software-dev driver preserves prepared safe branch when orchestrator passes generic issue branch", async () => {
+  const github = new RecordingGitHub();
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-test",
+    github,
+    worker: new RecordingWorker(),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  await driver.prepareStage(domainContext({}));
+  const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: "northstar/github:7", changedFiles: ["fixture.json"] });
+
+  assert.equal(pr.branch, "northstar-test-issue-7");
+  assert.equal(github.createdBranch, "northstar-test-issue-7");
+});
+
+test("software-dev driver prepares real issue worktree and commits pushed branch after worker", async () => {
+  const calls: string[] = [];
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-test",
+    github: new RecordingGitHub({ calls }),
+    worker: new RecordingWorker(calls),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+    baseBranch: "main",
+    worktree: {
+      prepareIssueWorktree: async () => {
+        calls.push("prepare-worktree");
+        return { path: "/repo/.northstar/runtime/worktrees/issue-7-template-issue", branch: "northstar/issue-7-template-issue" };
+      },
+      commitAndPush: async () => {
+        calls.push("commit-push");
+      },
+    },
+  });
+
+  const prep = await driver.prepareStage(domainContext({}));
+  assert.equal(prep.worktreePath, "/repo/.northstar/runtime/worktrees/issue-7-template-issue");
+  assert.equal(prep.branch, "northstar/issue-7-template-issue");
+
+  await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prep.branch, changedFiles: ["fixture.json"] });
+
+  assert.deepEqual(calls, ["prepare-worktree", "implementation-worker", "commit-push", "createPullRequest", "verification-worker"]);
+});
+
+test("software-dev release syncs dedicated base worktree after successful merge", async () => {
+  const calls: string[] = [];
+  const github = new RecordingGitHub({ calls });
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-test",
+    github,
+    worker: new RecordingWorker(calls),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+    worktree: {
+      prepareIssueWorktree: async () => {
+        calls.push("prepare-worktree");
+        return { path: "/repo/.northstar/runtime/worktrees/issue-7-template-issue", branch: "northstar/issue-7-template-issue" };
+      },
+      commitAndPush: async () => {
+        calls.push("commit-push");
+      },
+      syncBaseBranch: async () => {
+        calls.push("sync-base-worktree");
+        return { path: "/repo/.northstar/runtime/sync-worktrees/main", commitSha: "merge-sha-17" };
+      },
+    },
+  });
+
+  const prep = await driver.prepareStage(domainContext({}));
+  const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prep.branch, changedFiles: ["fixture.json"] });
+  const release = await driver.releaseVerifiedItem({ ...domainContext({}), releaseMetadata: { prNumber: pr.prNumber } });
+
+  assert.equal(release.confirmed, true);
+  assert.equal(release.mergeSha, "merge-sha-17");
+  assert.deepEqual(github.calls.slice(-2), ["mergePullRequest", "closeIssue"]);
+  assert.equal(calls.at(-1), "sync-base-worktree");
+});
+
+test("software-dev driver reuses existing PR and does not duplicate", async () => {
+  const github = new RecordingGitHub({ reusedPr: true });
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-test",
+    github,
+    worker: new RecordingWorker(),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+    worktree: {
+      prepareIssueWorktree: async () => ({ path: "/repo/.northstar/runtime/worktrees/issue-7-template-issue", branch: "northstar/issue-7-template-issue" }),
+      commitAndPush: async () => undefined,
+    },
+  });
+
+  await driver.prepareStage(domainContext({}));
+  const result = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: "northstar/issue-7-template-issue", changedFiles: ["fixture.json"] });
+
+  assert.equal(result.prNumber, 10);
+  assert.equal(github.createdPrCount, 0);
+});
+
+test("software-dev driver reports externally merged same-branch PR for duplicate dispatch guard", async () => {
+  const github = new RecordingGitHub({ mergedPr: true });
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-test",
+    github,
+    worker: new RecordingWorker(),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const completion = await driver.reconcileExternalCompletion(domainContext({
+    runtimeContext: { branch: "northstar/issue-7-template-issue" },
+  }));
+
+  assert.deepEqual(completion, {
+    completed: true,
+    prNumber: 10,
+    prUrl: "https://github.test/pull/10",
+    branch: "northstar/issue-7-template-issue",
+    commitSha: "head-sha-10",
+    mergeSha: "merge-sha-10",
+  });
+  assert.deepEqual(github.calls, ["findMergedPullRequestForIssue"]);
+  assert.equal(github.createdPrCount, 0);
+});
+
+test("software-dev driver requires browser verifier evidence for browser acceptance issues", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-browser",
+    github: new RecordingGitHub(),
+    worker: new BrowserAcceptanceWorker(false),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const context = domainContext({ issueBody: "Acceptance: verify the change in a browser before release." });
+  const prepared = await driver.prepareStage(context);
+
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] }),
+    /ARTIFACT_BROWSER_EVIDENCE_REQUIRED/,
+  );
+});
+
+test("software-dev driver accepts browser verifier evidence from runtime context", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-browser-runtime",
+    github: new RecordingGitHub(),
+    worker: new BrowserAcceptanceWorker(true),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const context = domainContext({
+    runtimeContext: { browser_required: true },
+  });
+  const prepared = await driver.prepareStage(context);
+  const pr = await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
+
+  assert.equal(pr.prNumber, 17);
+});
+
+test("software-dev driver requires browser evidence from runtime context text markers", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-browser-runtime-text",
+    github: new RecordingGitHub(),
+    worker: new BrowserAcceptanceWorker(false),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const context = domainContext({
+    runtimeContext: { acceptance: "Browser acceptance required before release." },
+  });
+  const prepared = await driver.prepareStage(context);
+
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] }),
+    /ARTIFACT_BROWSER_EVIDENCE_REQUIRED/,
+  );
+});
+
+test("software-dev driver rejects malformed worker output and records metric", () => {
+  const metrics = emptyMetrics();
+
+  assert.throws(() => validateWorkerOutput("codex", "implementation", "", metrics), /empty response/);
+  assert.throws(() => validateWorkerOutput("codex", "implementation", "token sk-test-secret", metrics), /secret-shaped/);
+  assert.equal(metrics.software_dev_malformed_artifacts_rejected, 2);
+});
+
+test("software-dev driver wraps retryable GitHub failures", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-test",
+    github: new RecordingGitHub({ createBranchError: new Error("rate limited") }),
+    worker: new RecordingWorker(),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...domainContext({}), branch: "northstar-test-issue-7", changedFiles: ["fixture.json"] }),
+    (error) => error instanceof SoftwareDevRetryableError && error.code === "SOFTWARE_DEV_RETRYABLE_EFFECT_FAILURE",
+  );
+});
+
+test("software-dev driver reports redacted worktree commit failure details", async () => {
+  const metrics = emptyMetrics();
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-test",
+    github: new RecordingGitHub(),
+    worker: new RecordingWorker(),
+    host: new QueuedHostSessionBridge(),
+    metrics,
+    worktree: {
+      prepareIssueWorktree: async () => ({ path: "/repo/.northstar/runtime/worktrees/issue-7-template-issue", branch: "northstar/issue-7-template-issue" }),
+      commitAndPush: async () => {
+        throw new GitOperationError("WORKTREE_NO_CHANGES", "no changes; token sk_1234567890abcdef");
+      },
+    },
+  });
+
+  const prepared = await driver.prepareStage(domainContext({}));
+
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prepared.branch, changedFiles: ["fixture.json"] }),
+    (error) => error instanceof SoftwareDevRetryableError
+      && /WORKTREE_NO_CHANGES/.test(error.message)
+      && !/sk_1234567890abcdef/.test(error.message),
+  );
+  assert.equal(metrics.software_dev_retryable_effect_failures, 1);
+});
+
+test("software-dev release recovers merge conflict and reuses existing PR", async () => {
+  const metrics = emptyMetrics();
+  const github = new MergeConflictThenSuccessGitHub();
+  const calls = github.calls;
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-conflict",
+    github,
+    worker: new RecordingWorker(calls),
+    host: new QueuedHostSessionBridge(),
+    metrics,
+    worktree: {
+      prepareIssueWorktree: async () => ({ path: "/repo/.northstar/runtime/worktrees/issue-7-template-issue", branch: "northstar/issue-7-template-issue" }),
+      commitAndPush: async (input) => {
+        calls.push(`commit-push:${input.branch}`);
+        return { commit_sha: "recovery-sha" };
+      },
+    },
+  });
+
+  const prep = await driver.prepareStage(domainContext({}));
+  const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prep.branch, changedFiles: ["fixture.json"] });
+  const release = await driver.releaseVerifiedItem({ ...domainContext({}), releaseMetadata: { prNumber: pr.prNumber } });
+
+  assert.equal(release.confirmed, true);
+  assert.equal(release.mergeSha, "merge-sha-after-recovery");
+  assert.equal(metrics.merge_conflicts_detected, 1);
+  assert.equal(metrics.merge_conflict_recovery_attempts, 1);
+  assert.equal(metrics.merge_conflict_recovered_prs_merged, 1);
+  assert.equal(metrics.merge_conflict_terminal_failures, 0);
+  assert.equal(metrics.resume_duplicate_prs_created, 0);
+  assert.equal(github.createdPrCount, 1);
+  assert.equal(calls.filter((call) => call === "createOrReusePullRequest").length, 1);
+  assert.equal(calls.filter((call) => call.startsWith("commit-push:northstar/issue-7-template-issue")).length, 2);
+  assert.equal(calls.filter((call) => call === "verification-worker").length, 2);
+});
+
+test("software-dev merge conflict recovery initializes missing conflict metrics", async () => {
+  const metrics = emptyMetricsWithoutConflictCounters();
+  const github = new MergeConflictThenSuccessGitHub();
+  const calls = github.calls;
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-conflict-missing-metrics",
+    github,
+    worker: new RecordingWorker(calls),
+    host: new QueuedHostSessionBridge(),
+    metrics,
+    worktree: {
+      prepareIssueWorktree: async () => ({ path: "/repo/.northstar/runtime/worktrees/issue-7-template-issue", branch: "northstar/issue-7-template-issue" }),
+      commitAndPush: async () => ({ commit_sha: "recovery-sha" }),
+    },
+  });
+
+  const prep = await driver.prepareStage(domainContext({}));
+  const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prep.branch, changedFiles: ["fixture.json"] });
+  await driver.releaseVerifiedItem({ ...domainContext({}), releaseMetadata: { prNumber: pr.prNumber } });
+
+  assert.equal(metrics.merge_conflicts_detected, 1);
+  assert.equal(metrics.merge_conflict_recovery_attempts, 1);
+  assert.equal(metrics.merge_conflict_recovered_prs_merged, 1);
+  assert.equal(metrics.merge_conflict_terminal_failures, 0);
+  assert.equal(metrics.resume_duplicate_prs_created, 0);
+});
+
+test("software-dev merge conflict cap returns quarantine recovery result without duplicate PR", async () => {
+  const metrics = emptyMetrics({ maxRecoveryAttempts: 1 });
+  const github = new AlwaysConflictGitHub();
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-conflict-cap",
+    github,
+    worker: new RecordingWorker(),
+    host: new QueuedHostSessionBridge(),
+    metrics,
+  });
+
+  await driver.prepareStage(domainContext({}));
+  const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: "northstar-conflict-cap-issue-7", changedFiles: ["fixture.json"] });
+  await assert.rejects(
+    () => driver.releaseVerifiedItem({ ...domainContext({}), releaseMetadata: { prNumber: pr.prNumber } }),
+    /merge conflict recovery cap exceeded.*operator action required/i,
+  );
+
+  assert.equal(metrics.merge_conflicts_detected, 2);
+  assert.equal(metrics.merge_conflict_recovery_attempts, 1);
+  assert.equal(metrics.merge_conflict_terminal_failures, 1);
+  assert.equal(metrics.resume_duplicate_prs_created, 0);
+  assert.equal(github.createdPrCount, 1);
+});
+
+test("software-dev non-conflict merge error remains retryable", async () => {
+  const metrics = emptyMetrics();
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-not-mergeable",
+    github: new NonConflictMergeErrorGitHub(),
+    worker: new RecordingWorker(),
+    host: new QueuedHostSessionBridge(),
+    metrics,
+  });
+
+  await driver.prepareStage(domainContext({}));
+  const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: "northstar-not-mergeable-issue-7", changedFiles: ["fixture.json"] });
+  await assert.rejects(
+    () => driver.releaseVerifiedItem({ ...domainContext({}), releaseMetadata: { prNumber: pr.prNumber } }),
+    (error) => error instanceof SoftwareDevRetryableError && error.code === "SOFTWARE_DEV_RETRYABLE_EFFECT_FAILURE",
+  );
+
+  assert.equal(metrics.software_dev_retryable_effect_failures, 1);
+  assert.equal(metrics.merge_conflicts_detected, 0);
+  assert.equal(metrics.merge_conflict_recovery_attempts, 0);
+});
+
+test("software-dev command plan uses argv arrays and avoids root checkout", () => {
+  const plan = createSoftwareDevCommandPlan({
+    projectRoot: "/repo",
+    worktreePath: "/repo/.northstar/runtime/worktrees/issue-7",
+    branch: "northstar/7",
+    baseBranch: "main",
+    commitMessage: "northstar issue 7",
+  });
+
+  assert.equal(plan.commands.every((command) => Array.isArray(command.argv)), true);
+  assert.equal(plan.commands.some((command) => command.argv.join(" ") === "git checkout main"), false);
+  assert.equal(plan.commands.some((command) => command.argv.join(" ") === "git switch main"), false);
+  assert.equal(plan.commands.some((command) => command.argv.some((part) => /&&|\|\||;/.test(part))), false);
+});
+
+function domainContext(roleOverride: Record<string, unknown>): DomainDriverContext {
+  const { issueBody, runtimeContext, ...roleDefinitionOverride } = roleOverride;
+  return {
+    issue: {
+      id: "github:7",
+      number: 7,
+      title: "Template issue",
+      body: typeof issueBody === "string" ? issueBody : "Body details",
+      sourceUrl: "https://github.test/issues/7",
+    },
+    workflow: {
+      id: "issue_to_pr_release",
+      domain: "software_development",
+    },
+    stage: {
+      name: "implementation",
+    },
+    role: {
+      name: "issue_worker",
+      definition: {
+        run_mode: "background_child",
+        agent: "build",
+        load_skills: ["tdd"],
+        timeout_seconds: 600,
+        ...roleDefinitionOverride,
+      },
+    },
+    runtimeContext: (runtimeContext as DomainDriverContext["runtimeContext"] | undefined) ?? {},
+  };
+}
+
+function emptyMetrics(overrides: Record<string, unknown> = {}) {
+  return {
+    software_dev_branch_reuse_cases: 0,
+    software_dev_retryable_effect_failures: 0,
+    software_dev_malformed_artifacts_rejected: 0,
+    software_dev_completed_reversals: 0,
+    software_dev_driver_live_completed: 0,
+    software_dev_driver_secret_leaks: 0,
+    software_dev_driver_shell_fallbacks: 0,
+    merge_conflicts_detected: 0,
+    merge_conflict_recovery_attempts: 0,
+    merge_conflict_recovered_prs_merged: 0,
+    merge_conflict_terminal_failures: 0,
+    resume_duplicate_prs_created: 0,
+    maxRecoveryAttempts: 2,
+    ...overrides,
+  };
+}
+
+function emptyMetricsWithoutConflictCounters() {
+  return {
+    software_dev_branch_reuse_cases: 0,
+    software_dev_retryable_effect_failures: 0,
+    software_dev_malformed_artifacts_rejected: 0,
+    software_dev_completed_reversals: 0,
+    software_dev_driver_live_completed: 0,
+    software_dev_driver_secret_leaks: 0,
+    software_dev_driver_shell_fallbacks: 0,
+    maxRecoveryAttempts: 2,
+  } as unknown as ReturnType<typeof emptyMetrics>;
+}
+
+class RecordingWorker {
+  implementationPrompt = "";
+  private readonly calls?: string[];
+
+  constructor(calls?: string[]) {
+    this.calls = calls;
+  }
+
+  async runImplementation(input: { prompt: string }) {
+    this.calls?.push("implementation-worker");
+    this.implementationPrompt = input.prompt;
+    return {
+      root_session_id: "root-implementation-1",
+      child_run_id: "child-implementation-1",
+      session_id: "session-implementation-1",
+      final_response: "implementation complete",
+      shell_fallbacks: 0 as const,
+    };
+  }
+
+  async runVerification() {
+    this.calls?.push("verification-worker");
+    return {
+      root_session_id: "root-verification-1",
+      child_run_id: "child-verification-1",
+      session_id: "session-verification-1",
+      final_response: "verification complete",
+      shell_fallbacks: 0 as const,
+    };
+  }
+}
+
+class BrowserAcceptanceWorker extends RecordingWorker {
+  private readonly includeBrowserEvidence: boolean;
+
+  constructor(includeBrowserEvidence: boolean) {
+    super();
+    this.includeBrowserEvidence = includeBrowserEvidence;
+  }
+
+  override async runVerification() {
+    const artifact = {
+      schema_version: "1.0",
+      artifact_kind: "evidence_packet",
+      issue_number: 7,
+      role: "pr_verifier",
+      status: "pass",
+      observed_at: "2026-05-29T04:00:00.000Z",
+      summary: "verified",
+      retryable: false,
+      pr_number: 17,
+      base_branch: "main",
+      gate_results: [{ name: "npm test", status: "pass" }],
+      verifier: { session_id: "verifier-1" },
+      ...(this.includeBrowserEvidence
+        ? { browser_evidence: { ran: true, tests_passed: 2, screenshots: ["evidence/browser.png"] } }
+        : {}),
+    };
+    return {
+      root_session_id: "root-verification-1",
+      child_run_id: "child-verification-1",
+      session_id: "session-verification-1",
+      final_response: JSON.stringify(artifact),
+      shell_fallbacks: 0 as const,
+    };
+  }
+}
+
+class RecordingGitHub {
+  readonly calls: string[] = [];
+  createdBranch = "";
+  createdPrCount = 0;
+  private readonly externalCalls?: string[];
+  private readonly options: { createBranchError?: Error; calls?: string[]; reusedPr?: boolean; mergedPr?: boolean };
+
+  constructor(options: { createBranchError?: Error; calls?: string[]; reusedPr?: boolean; mergedPr?: boolean } = {}) {
+    this.options = options;
+    this.externalCalls = options.calls;
+  }
+
+  async createFixtureBranch(input: { branch: string }) {
+    this.calls.push("createFixtureBranch");
+    if (this.options.createBranchError) throw this.options.createBranchError;
+    this.createdBranch = input.branch;
+    return { branch: input.branch, commit_sha: "created-branch-sha" };
+  }
+
+  async readBranchCommit() {
+    this.calls.push("readBranchCommit");
+    return { branch: "northstar-test-issue-7", commit_sha: "reused-branch-sha" };
+  }
+
+  async createPullRequest() {
+    this.calls.push("createPullRequest");
+    this.externalCalls?.push("createPullRequest");
+    this.createdPrCount += 1;
+    return { number: 17, html_url: "https://github.test/pull/17" };
+  }
+
+  async createOrReusePullRequest() {
+    this.calls.push("createOrReusePullRequest");
+    if (this.options.reusedPr) {
+      return { number: 10, html_url: "https://github.test/pull/10", reused: true };
+    }
+    this.externalCalls?.push("createPullRequest");
+    this.createdPrCount += 1;
+    return { number: 17, html_url: "https://github.test/pull/17", reused: false };
+  }
+
+  async mergePullRequest() {
+    this.calls.push("mergePullRequest");
+    return { merged: true, sha: "merge-sha-17" };
+  }
+
+  async closeIssue() {
+    this.calls.push("closeIssue");
+  }
+
+  async findMergedPullRequestForIssue() {
+    this.calls.push("findMergedPullRequestForIssue");
+    if (!this.options.mergedPr) return undefined;
+    return {
+      number: 10,
+      html_url: "https://github.test/pull/10",
+      merge_commit_sha: "merge-sha-10",
+      head_sha: "head-sha-10",
+    };
+  }
+}
+
+class MergeConflictThenSuccessGitHub extends RecordingGitHub {
+  private releaseAttempts = 0;
+
+  override async mergePullRequest() {
+    this.calls.push("mergePullRequest");
+    this.releaseAttempts += 1;
+    if (this.releaseAttempts === 1) {
+      throw Object.assign(new Error("Merge conflict"), { code: "PR_MERGE_CONFLICT" });
+    }
+    return { merged: true, sha: "merge-sha-after-recovery" };
+  }
+}
+
+class AlwaysConflictGitHub extends RecordingGitHub {
+  override async mergePullRequest() {
+    this.calls.push("mergePullRequest");
+    throw Object.assign(new Error("Merge conflict"), { code: "PR_MERGE_CONFLICT" });
+  }
+}
+
+class NonConflictMergeErrorGitHub extends RecordingGitHub {
+  override async mergePullRequest() {
+    this.calls.push("mergePullRequest");
+    throw Object.assign(new Error("Not mergeable yet"), { code: "PR_NOT_MERGEABLE_YET" });
+  }
+}

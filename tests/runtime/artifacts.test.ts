@@ -30,11 +30,84 @@ test("worker_result success requires branch metadata and compact changed files",
     base_branch: "main",
     commit_sha: "abc123",
     changed_files: ["src/runtime/artifacts.ts"],
+    commands_run: [{ command: "npm test", status: "passed" }],
+    test_summary: { passed: 18, failed: 0 },
     self_check_summary: "npm test passed",
   });
 
   assert.equal(artifact.artifact_kind, "worker_result");
   assert.equal(artifact.status, "success");
+});
+
+test("worker_result accepts structured command summaries and rejects secret-shaped values", () => {
+  const artifact = validateArtifactPayload({
+    ...common,
+    artifact_kind: "worker_result",
+    branch: "northstar/issue-35",
+    base_branch: "main",
+    commit_sha: "abc123",
+    changed_files: ["src/App.tsx"],
+    commands_run: [{ command: "npm test", status: "passed" }],
+    test_summary: { passed: 18, failed: 0 },
+    risks: [],
+    next_action: "ready_for_verification",
+    recovery_hint: null,
+    self_check_summary: "npm test passed",
+  });
+
+  assert.equal((artifact.payload.commands_run as Array<{ status: string }>)[0].status, "passed");
+
+  assert.throws(() => validateArtifactPayload({
+    ...common,
+    artifact_kind: "worker_result",
+    branch: "b",
+    base_branch: "main",
+    commit_sha: "c",
+    changed_files: ["src/App.tsx"],
+    commands_run: [{ command: "npm test", status: "passed", output: "github_pat_abc12345678901234567890" }],
+    test_summary: { passed: 1, failed: 0 },
+    risks: [],
+    next_action: "ready_for_verification",
+    recovery_hint: null,
+    self_check_summary: "ok",
+  }), /ARTIFACT_SECRET_VALUE/);
+});
+
+test("worker_result success rejects missing structured command summaries", () => {
+  assert.throws(() => validateArtifactPayload({
+    ...common,
+    artifact_kind: "worker_result",
+    branch: "northstar/issue-35",
+    base_branch: "main",
+    commit_sha: "abc123",
+    changed_files: ["src/App.tsx"],
+    self_check_summary: "npm test passed",
+  }), /ARTIFACT_MISSING_FIELD at commands_run/);
+
+  assert.throws(() => validateArtifactPayload({
+    ...common,
+    artifact_kind: "worker_result",
+    summary: "worker completed",
+    branch: "northstar/issue-35",
+    base_branch: "main",
+    commit_sha: "abc123",
+    changed_files: ["src/App.tsx"],
+    self_check_summary: "orchestrator worker artifact",
+  }), /ARTIFACT_MISSING_FIELD at commands_run/);
+});
+
+test("artifact validation rejects nested sk-style secret values", () => {
+  assert.throws(() => validateArtifactPayload({
+    ...common,
+    artifact_kind: "worker_result",
+    branch: "northstar/issue-35",
+    base_branch: "main",
+    commit_sha: "abc123",
+    changed_files: ["src/App.tsx"],
+    commands_run: [{ command: "npm test", status: "passed", output: "sk-abcdefghijklmnopqrstuvwxyz123456" }],
+    test_summary: { passed: 1, failed: 0 },
+    self_check_summary: "ok",
+  }), /ARTIFACT_SECRET_VALUE/);
 });
 
 test("evidence_packet pass requires PR gate metadata", () => {
@@ -50,6 +123,46 @@ test("evidence_packet pass requires PR gate metadata", () => {
   });
 
   assert.equal(artifact.artifact_kind, "evidence_packet");
+
+  assert.throws(() => validateArtifactPayload({
+    ...common,
+    artifact_kind: "evidence_packet",
+    role: "pr_verifier",
+    status: "pass",
+    summary: "verification passed",
+    pr_number: 42,
+    base_branch: "main",
+    gate_results: [{ name: "npm test", status: "pass" }],
+  }), /ARTIFACT_MISSING_FIELD at verifier/);
+});
+
+test("evidence_packet requires browser evidence when browser acceptance is required", () => {
+  assert.throws(() => validateArtifactPayload({
+    ...common,
+    artifact_kind: "evidence_packet",
+    role: "pr_verifier",
+    status: "pass",
+    pr_number: 42,
+    base_branch: "main",
+    gate_results: [{ name: "npm test", status: "pass" }],
+    verifier: { session_id: "verifier-1" },
+    browser_required: true,
+  }), /ARTIFACT_BROWSER_EVIDENCE_REQUIRED/);
+
+  const artifact = validateArtifactPayload({
+    ...common,
+    artifact_kind: "evidence_packet",
+    role: "pr_verifier",
+    status: "pass",
+    pr_number: 42,
+    base_branch: "main",
+    gate_results: [{ name: "npm test", status: "pass" }],
+    verifier: { session_id: "verifier-1" },
+    browser_required: true,
+    browser_evidence: { ran: true, tests_passed: 12, screenshots: ["evidence/mobile.png"] },
+  });
+
+  assert.equal((artifact.payload.browser_evidence as { tests_passed: number }).tests_passed, 12);
 });
 
 test("release_result success requires merge confirmation fields", () => {

@@ -1,0 +1,277 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { SqliteControlPlaneStore } from "../../src/runtime/store.ts";
+import { FakeHostAdapter } from "../../src/adapters/host/fake.ts";
+import { FakeDomainDriver, type DomainDriver, type PullRequestResult, type ReleaseResult, type StagePreparation } from "../../src/orchestrator/domain-driver.ts";
+import { createProductionOrchestrator } from "../../src/orchestrator/cycle.ts";
+import { formatManualCliSummary, assertManualCliMetrics } from "../../src/orchestrator/metrics.ts";
+
+test("manual orchestrator runs one issue from intake to completed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-cli-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 101,
+      title: "Manual CLI smoke",
+      body: "---\ndepends_on: []\npriority: 1\n---\nBody",
+      sourceUrl: "https://github.test/issues/101",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.startIssue({ issueId: "github:101" });
+    await orchestrator.reconcileIssue({ issueId: "github:101" });
+    await orchestrator.releaseIssue({ issueId: "github:101", autoRelease: false });
+    const inspect = orchestrator.inspectIssue({ issueId: "github:101" });
+    const metrics = orchestrator.metrics();
+
+    assert.equal(store.getIssue("github:101").lifecycle_state, "completed");
+    assert.equal(inspect.lifecycle_state, "completed");
+    assert.equal(inspect.fields_present >= 8, true);
+    assertManualCliMetrics(metrics.manual);
+    assert.match(formatManualCliSummary(metrics.manual), /manual_cli_completed_issues=1/);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("orchestrator sends rich verifier progress to PR observability", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-pr-progress-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const prProgressCalls: unknown[] = [];
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability: {
+        async trySyncIssueProgress() {
+          return { status: "success", mutates_lifecycle: false };
+        },
+        async syncPrProgress(input) {
+          prProgressCalls.push(input);
+        },
+      },
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 111,
+      title: "PR progress",
+      body: "Body",
+      sourceUrl: "https://github.test/issues/111",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.startIssue({ issueId: "github:111" });
+    await orchestrator.reconcileIssue({ issueId: "github:111" });
+
+    assert.equal(prProgressCalls.length, 1);
+    assert.match(JSON.stringify(prProgressCalls[0]), /verifierEvidence/);
+    assert.match(JSON.stringify(prProgressCalls[0]), /commandsPassed/);
+    assert.match(JSON.stringify(prProgressCalls[0]), /releaseReadiness/);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("orchestrator sends workflow-general context to domain driver", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-context-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const domain = new CapturingDomainDriver();
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain,
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 202,
+      title: "Workflow-general context",
+      body: "Issue body with acceptance details",
+      sourceUrl: "https://github.test/issues/202",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.startIssue({ issueId: "github:202" });
+
+    assert.equal(domain.prepareInput?.issue.id, "github:202");
+    assert.equal(domain.prepareInput?.issue.number, 202);
+    assert.equal(domain.prepareInput?.issue.title, "Workflow-general context");
+    assert.equal(domain.prepareInput?.issue.body, "Issue body with acceptance details");
+    assert.equal(domain.prepareInput?.issue.sourceUrl, "https://github.test/issues/202");
+    assert.equal(domain.prepareInput?.workflow.id, "issue_to_pr_release");
+    assert.equal(domain.prepareInput?.workflow.domain, "software_development");
+    assert.equal(domain.prepareInput?.stage.name, "implementation");
+    assert.equal(domain.prepareInput?.role.name, "issue_worker");
+    assert.equal(domain.prepareInput?.role.definition.agent, "build");
+    assert.deepEqual(domain.prepareInput?.runtimeContext.dependencies, []);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("watch cycle does not start dependency-blocked ready issues", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-deps-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 1,
+      title: "Foundation",
+      body: "Build the foundation",
+      sourceUrl: "https://github.test/issues/1",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.intakeIssue({
+      issueNumber: 2,
+      title: "Dependent",
+      body: "Depends-On: #1\n\nBuild after foundation",
+      sourceUrl: "https://github.test/issues/2",
+      labels: ["northstar:ready"],
+    });
+
+    const result = await orchestrator.runCycle({ autoRelease: false, maxStarts: 2 });
+
+    assert.equal(result.effectsStarted, 1);
+    assert.equal(store.getIssue("github:1").lifecycle_state, "running");
+    assert.equal(store.getIssue("github:2").lifecycle_state, "ready");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("watch cycle defers new starts after reconciling in-flight work", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-phase-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 1,
+      title: "First",
+      body: "Build first",
+      sourceUrl: "https://github.test/issues/1",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.intakeIssue({
+      issueNumber: 2,
+      title: "Second",
+      body: "Build second",
+      sourceUrl: "https://github.test/issues/2",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.startIssue({ issueId: "github:1" });
+
+    const result = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+
+    assert.equal(result.effectsStarted, 0);
+    assert.equal(store.getIssue("github:1").lifecycle_state, "verified");
+    assert.equal(store.getIssue("github:2").lifecycle_state, "ready");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("watch cycle retries release_pending issues", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-release-pending-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 1,
+      title: "Release retry",
+      body: "Build release retry",
+      sourceUrl: "https://github.test/issues/1",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.startIssue({ issueId: "github:1" });
+    await orchestrator.reconcileIssue({ issueId: "github:1" });
+    await orchestrator.releaseIssue({ issueId: "github:1", autoRelease: true });
+    const completed = store.getIssue("github:1");
+    store.appendHistoryBatchAndUpdateSnapshot("github:1", [], {
+      ...completed,
+      lifecycle_state: "release_pending",
+    });
+
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+
+    assert.equal(store.getIssue("github:1").lifecycle_state, "completed");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+class CapturingDomainDriver implements DomainDriver {
+  prepareInput?: Parameters<DomainDriver["prepareStage"]>[0];
+
+  async prepareStage(input: Parameters<DomainDriver["prepareStage"]>[0]): Promise<StagePreparation> {
+    this.prepareInput = input;
+    return {
+      worktreePath: `/tmp/northstar/${input.issue.id.replace(/[^a-z0-9-]/gi, "-")}`,
+      branch: `northstar/${input.issue.number}-${input.stage.name}`,
+    };
+  }
+
+  async finalizeWorkerArtifact(input: Parameters<DomainDriver["finalizeWorkerArtifact"]>[0]): Promise<PullRequestResult> {
+    return {
+      prNumber: 1,
+      prUrl: `https://github.test/${input.issue.id}/pull/1`,
+      branch: input.branch,
+      commitSha: "capture-commit-sha",
+    };
+  }
+
+  async releaseVerifiedItem(): Promise<ReleaseResult> {
+    return { confirmed: true, mergeSha: "capture-merge-sha" };
+  }
+}

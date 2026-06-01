@@ -1,5 +1,6 @@
 import type { HistoryEntry } from "../types/control-plane.ts";
 import type { WorkflowDefinition } from "../types/workflow.ts";
+import { redactSecrets } from "./redaction.ts";
 
 export type ArtifactKind = "worker_result" | "evidence_packet" | "release_result";
 export type ArtifactStatus = "success" | "pass" | "blocked" | "failed_retryable" | "failed_terminal";
@@ -10,6 +11,8 @@ export type ArtifactValidationErrorCode =
   | "ARTIFACT_FIELD_TYPE"
   | "ARTIFACT_FIELD_TOO_LARGE"
   | "ARTIFACT_RAW_LOG_REJECTED"
+  | "ARTIFACT_SECRET_VALUE"
+  | "ARTIFACT_BROWSER_EVIDENCE_REQUIRED"
   | "ARTIFACT_RETRYABLE_MISMATCH"
   | "ARTIFACT_MERGE_NOT_CONFIRMED";
 
@@ -48,6 +51,7 @@ export function validateArtifactPayload(value: unknown, workflow?: WorkflowDefin
       throw new ArtifactValidationError("ARTIFACT_RAW_LOG_REJECTED", key, `${key} is not allowed in artifact payloads`);
     }
   }
+  rejectSecretValues(record, "artifact");
 
   const artifact_kind = stringValue(record.artifact_kind, "artifact_kind") as ArtifactKind;
   const customSchema = workflow?.artifact_schemas?.[artifact_kind];
@@ -81,6 +85,8 @@ export function validateArtifactPayload(value: unknown, workflow?: WorkflowDefin
     requireString(record.base_branch, "base_branch");
     requireString(record.commit_sha, "commit_sha");
     requireStringArray(record.changed_files, "changed_files");
+    requireArray(record.commands_run, "commands_run");
+    objectValue(record.test_summary, "test_summary");
     requireString(record.self_check_summary, "self_check_summary");
   }
 
@@ -89,6 +95,22 @@ export function validateArtifactPayload(value: unknown, workflow?: WorkflowDefin
     requireString(record.base_branch, "base_branch");
     requireArray(record.gate_results, "gate_results");
     objectValue(record.verifier, "verifier");
+    if (record.browser_required !== undefined && typeof record.browser_required !== "boolean") {
+      throw new ArtifactValidationError("ARTIFACT_FIELD_TYPE", "browser_required", "browser_required must be a boolean");
+    }
+    if (record.browser_required === true) {
+      if (record.browser_evidence === undefined) {
+        throw new ArtifactValidationError("ARTIFACT_BROWSER_EVIDENCE_REQUIRED", "browser_evidence", "browser evidence is required");
+      }
+      const browserEvidence = objectValue(record.browser_evidence, "browser_evidence");
+      if (booleanValue(browserEvidence.ran, "browser_evidence.ran") !== true) {
+        throw new ArtifactValidationError("ARTIFACT_BROWSER_EVIDENCE_REQUIRED", "browser_evidence.ran", "browser evidence must have run");
+      }
+      const testsPassed = numberValue(browserEvidence.tests_passed, "browser_evidence.tests_passed");
+      if (testsPassed <= 0) {
+        throw new ArtifactValidationError("ARTIFACT_BROWSER_EVIDENCE_REQUIRED", "browser_evidence.tests_passed", "browser evidence must include passing tests");
+      }
+    }
   }
 
   if (artifact_kind === "release_result" && normalized.status === "success") {
@@ -126,7 +148,11 @@ export function artifactRejectionHistory(issueId: string, rejection: Record<stri
 
 function objectValue(value: unknown, path: string): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new ArtifactValidationError("ARTIFACT_FIELD_TYPE", path, `${path} must be an object`);
+    throw new ArtifactValidationError(
+      value === undefined ? "ARTIFACT_MISSING_FIELD" : "ARTIFACT_FIELD_TYPE",
+      path,
+      `${path} must be an object`,
+    );
   }
   return value as Record<string, unknown>;
 }
@@ -144,6 +170,24 @@ function stringValue(value: unknown, path: string): string {
 
 function requireString(value: unknown, path: string): void {
   stringValue(value, path);
+}
+
+function rejectSecretValues(value: unknown, path: string): void {
+  if (typeof value === "string") {
+    if (redactSecrets(value) !== value || /\bsk-[A-Za-z0-9_-]{20,}\b/.test(value)) {
+      throw new ArtifactValidationError("ARTIFACT_SECRET_VALUE", path, `${path} contains a secret-shaped value`);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => rejectSecretValues(item, `${path}[${index}]`));
+    return;
+  }
+  if (typeof value === "object" && value !== null) {
+    for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+      rejectSecretValues(nested, `${path}.${key}`);
+    }
+  }
 }
 
 function compactStringValue(value: unknown, path: string, maxLength: number): string {

@@ -27,11 +27,14 @@ export function compactHistoryPayload(payload: Record<string, unknown>, maxStrin
       throw new Error(`${key} is not allowed in history payloads`);
     }
   }
-  return redactSecrets(truncateStrings(payload, maxStringLength)) as Record<string, unknown>;
+  return truncateStrings(redactSecrets(payload), maxStringLength) as Record<string, unknown>;
 }
 
 function truncateStrings(value: unknown, maxStringLength: number): unknown {
   if (typeof value === "string") {
+    if (value === "[REDACTED]") {
+      return value;
+    }
     return value.length > maxStringLength ? `${value.slice(0, maxStringLength)}...[truncated]` : value;
   }
   if (Array.isArray(value)) {

@@ -1,0 +1,1021 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createWatchOrchestratorRunner, runWatchCycleWithProductionIntake } from "../../src/cli/watch-command.ts";
+import { createProductionOrchestrator, type ProductionObservability } from "../../src/orchestrator/cycle.ts";
+import { FakeDomainDriver } from "../../src/orchestrator/domain-driver.ts";
+import { SqliteControlPlaneStore } from "../../src/runtime/store.ts";
+import { newIssueSnapshot } from "../../src/runtime/state-machine.ts";
+import type { HostAdapter, StartBackgroundChildRequest, StartRootSessionRequest } from "../../src/types/host.ts";
+
+test("watch delegates business flow to orchestrator runner", async () => {
+  const calls: string[] = [];
+  const runner = createWatchOrchestratorRunner({
+    runCycle: async () => {
+      calls.push("orchestrator.runCycle");
+      return {
+        activeIssues: 2,
+        effectsStarted: 1,
+        summary: {
+          watch_cycles_completed: 1,
+          watch_intake_processed: 1,
+          watch_issues_started: 1,
+          watch_secret_leaks: 0,
+        },
+      };
+    },
+  });
+
+  const result = await runner();
+  assert.equal(result.activeIssues, 2);
+  assert.equal(result.effectsStarted, 1);
+  assert.deepEqual(calls, ["orchestrator.runCycle"]);
+});
+
+test("watch intakes ready github issues before running cycle", async () => {
+  const calls: string[] = [];
+  const result = await runWatchCycleWithProductionIntake({
+    listReadyIssues: async () => [
+      readyIssue({ number: 2, title: "Second" }),
+      readyIssue({ number: 1, title: "First" }),
+    ],
+    orchestrator: {
+      intakeIssue: async (input) => {
+        calls.push(`intake:${input.issueNumber}`);
+      },
+      runCycle: async () => ({ activeIssues: 2, effectsStarted: 1, historyRows: 3 }),
+    },
+    maxStarts: 1,
+    autoRelease: false,
+  });
+
+  assert.deepEqual(calls, ["intake:1", "intake:2"]);
+  assert.equal(result.activeIssues, 2);
+  assert.equal(result.historyRows, 3);
+});
+
+test("watch skips github ready issue discovery when intake is disabled", async () => {
+  let listed = 0;
+  const result = await runWatchCycleWithProductionIntake({
+    intakeEnabled: false,
+    listReadyIssues: async () => {
+      listed += 1;
+      return [readyIssue({ number: 1, title: "Skipped" })];
+    },
+    orchestrator: {
+      intakeIssue: async () => {
+        throw new Error("intake should not run when disabled");
+      },
+      runCycle: async () => ({ activeIssues: 1, effectsStarted: 0, historyRows: 2 }),
+    },
+    maxStarts: 1,
+    autoRelease: false,
+  });
+
+  assert.equal(listed, 0);
+  assert.equal(result.activeIssues, 1);
+  assert.equal(result.historyRows, 2);
+});
+
+test("production orchestrator syncs Project fields at each lifecycle transition", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-project-sync-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ issueNumber: number; lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 42,
+      title: "Project sync transitions",
+      body: "Make Project projection complete",
+      sourceUrl: "https://github.test/owner/repo/issues/42",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.startIssue({ issueId: "github:42" });
+    await orchestrator.reconcileIssue({ issueId: "github:42" });
+    await orchestrator.releaseIssue({ issueId: "github:42", autoRelease: true });
+
+    const byLifecycle = new Map(projectSyncs.map((sync) => [sync.lifecycleState, sync]));
+    assert.deepEqual([...byLifecycle.keys()], [
+      "ready",
+      "running",
+      "verifying",
+      "verified",
+      "release_pending",
+      "completed",
+    ]);
+    assert.equal(byLifecycle.get("ready")?.fields?.["Northstar Lifecycle"], "ready");
+    assert.equal(byLifecycle.get("running")?.fields?.Status, "In Progress");
+    assert.equal(byLifecycle.get("verifying")?.fields?.Status, "In Review");
+    assert.equal(byLifecycle.get("verified")?.fields?.Status, "Ready to Release");
+    assert.equal(byLifecycle.get("release_pending")?.fields?.Status, "Releasing");
+    assert.equal(byLifecycle.get("completed")?.fields?.Status, "Done");
+    assert.equal(byLifecycle.get("completed")?.fields?.["PR URL"], "https://github.test/github:42/pull/1");
+    assert.equal(byLifecycle.get("completed")?.fields?.["Merge SHA"], "merge-1");
+    assert.equal(orchestrator.metrics().manual.github_project_items_synced, 6);
+    assert.equal(orchestrator.metrics().manual.github_project_lifecycle_completed, 1);
+    assert.equal(orchestrator.metrics().manual.github_project_status_done, 1);
+    assert.equal(orchestrator.metrics().manual.github_project_pr_urls_synced, 4);
+    assert.equal(orchestrator.metrics().manual.github_project_merge_shas_synced, 1);
+    assert.equal(orchestrator.metrics().manual.github_project_status_mismatches, 0);
+    assert.equal(orchestrator.metrics().manual.github_projection_failures_retryable, 0);
+    assert.equal(orchestrator.metrics().manual.github_projection_failures_do_not_mutate_lifecycle, 0);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("production orchestrator emits progress before long worker work finishes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-progress-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const events: string[] = [];
+  let unblockPrepare!: () => void;
+  const prepareGate = new Promise<void>((resolve) => {
+    unblockPrepare = resolve;
+  });
+
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new BlockingPrepareDomainDriver(prepareGate),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      progress: async (event) => {
+        events.push(event.event);
+      },
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 41,
+      title: "Progress before long worker",
+      body: "worker takes a long time",
+      sourceUrl: "https://github.test/owner/repo/issues/41",
+      labels: ["northstar:ready"],
+    });
+
+    const start = orchestrator.startIssue({ issueId: "github:41" });
+    await waitForProgress(events, "worker_started");
+
+    assert.deepEqual(events.filter((event) => event === "issue_started" || event === "worker_started"), [
+      "issue_started",
+      "worker_started",
+    ]);
+
+    unblockPrepare();
+    await start;
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("production orchestrator blocks dispatch when sync worktree cannot prepare base", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-sync-worktree-block-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new ThrowingHost(),
+      domain: new SyncWorktreeFailureDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 47,
+      title: "Sync worktree blocked",
+      body: "sync worktree must gate dispatch",
+      sourceUrl: "https://github.test/owner/repo/issues/47",
+      labels: ["northstar:ready"],
+    });
+    const snapshot = await orchestrator.startIssue({ issueId: "github:47" });
+    const stored = store.getIssue("github:47");
+    const history = store.listHistory("github:47").map((entry) => entry.event_type);
+    const blockedProjection = projectSyncs.at(-1);
+
+    assert.equal(snapshot.lifecycle_state, "quarantined");
+    assert.equal(stored.lifecycle_state, "quarantined");
+    assert.equal(stored.current_session_id, undefined);
+    assert.equal(stored.runtime_context_json.owner_lease, undefined);
+    assert.equal(stored.runtime_context_json.stage_cursor, undefined);
+    assert.equal(stored.runtime_context_json.last_error, "sync worktree dirty");
+    assert.deepEqual(stored.runtime_context_json.blocked_by, ["sync_worktree"]);
+    assert.equal(blockedProjection?.lifecycleState, "quarantined");
+    assert.equal(blockedProjection?.fields?.Status, "Blocked");
+    assert.equal(blockedProjection?.fields?.["Last Error"], "sync worktree dirty");
+    assert.equal(blockedProjection?.fields?.["Blocked By"], "sync_worktree");
+    assert.equal(history.includes("dispatch_blocked_recoverable"), true);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("run cycle reconciles externally merged active issue with audit history and terminal projection", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-external-merge-active-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const progressEvents: string[] = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:55", {
+      lifecycle_state: "running",
+      current_session_id: "root-stale-55",
+      owner_lease: {
+        lease_id: "lease-implementation-github:55",
+        root_session_id: "root-stale-55",
+        role: "issue_worker",
+        generation: 1,
+        heartbeat_seq: 0,
+        last_heartbeat_at: "2026-05-31T00:00:00.000Z",
+        expires_at: "2026-05-31T00:10:00.000Z",
+      },
+      stage_cursor: "implementation",
+      child_runs: [{
+        child_run_id: "root-stale-55:implement",
+        lease_id: "lease-implementation-github:55",
+        root_session_id: "root-stale-55",
+        role: "issue_worker",
+        status: "running",
+        session_id: "root-stale-55",
+        started_at: "2026-05-31T00:00:00.000Z",
+        last_seen_at: "2026-05-31T00:00:00.000Z",
+      }],
+      runtime_context_json: {
+        issue_packet: {
+          issue_number: "55",
+          title: "Already merged active issue",
+          raw_text: "Worker finished externally and PR was merged",
+          source_url: "https://github.test/owner/repo/issues/55",
+        },
+        branch: "northstar/issue-55",
+      },
+    }));
+    const domain = new ExternallyCompletedDomainDriver();
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain,
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+      progress: async (event) => {
+        progressEvents.push(event.event);
+      },
+    });
+
+    const cycle = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+
+    const snapshot = store.getIssue("github:55");
+    const history = store.listHistory("github:55");
+    assert.equal(snapshot.lifecycle_state, "completed");
+    assert.equal(snapshot.current_session_id, undefined);
+    assert.equal(snapshot.runtime_context_json.owner_lease, undefined);
+    assert.equal(snapshot.runtime_context_json.stage_cursor, undefined);
+    assert.equal(snapshot.runtime_context_json.child_runs?.[0]?.status, "succeeded");
+    assert.equal((snapshot.runtime_context_json.pr as { prNumber?: number }).prNumber, 99);
+    assert.equal((snapshot.runtime_context_json.pr as { prUrl?: string }).prUrl, "https://github.test/owner/repo/pull/99");
+    assert.equal((snapshot.runtime_context_json.pr as { headCommit?: string }).headCommit, "external-head-99");
+    assert.equal((snapshot.runtime_context_json.pr as { mergeSha?: string }).mergeSha, "external-merge-99");
+    assert.equal((snapshot.runtime_context_json.release as { merge_sha?: string }).merge_sha, "external-merge-99");
+    assert.equal(history.some((entry) => entry.event_type === "external_merge_detected"), true);
+    assert.equal(domain.dispatches, 0);
+    assert.equal(cycle.effectsStarted, 0);
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "completed");
+    assert.equal(projectSyncs.at(-1)?.fields?.["Current Stage"], "completed");
+    assert.deepEqual(progressEvents.filter((event) => event === "external_merge_detected" || event === "completed"), [
+      "external_merge_detected",
+      "completed",
+    ]);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("production orchestrator passes configured Project id and does not count skipped syncs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-project-id-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectIds: unknown[] = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectIds.push((input as { projectId?: unknown }).projectId);
+      return { type: "projection_skipped", status: "skipped", projection_target: "github_project", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 43,
+      title: "Project id",
+      body: "Project id must flow to adapter",
+      sourceUrl: "https://github.test/owner/repo/issues/43",
+      labels: ["northstar:ready"],
+    });
+
+    assert.deepEqual(projectIds, ["PVT_project_1"]);
+    assert.equal(orchestrator.metrics().manual.github_project_items_synced, 0);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("production orchestrator persists retryable Project projection failures without mutating lifecycle", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-project-failure-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields() {
+      return {
+        type: "projection_result",
+        projection_target: "github_project",
+        status: "failed",
+        last_error: "project temporarily unavailable",
+        next_retry_at: "2026-05-31T00:01:00.000Z",
+        mutates_lifecycle: false,
+      };
+    },
+  };
+
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 44,
+      title: "Project failure",
+      body: "Project failure must be persisted",
+      sourceUrl: "https://github.test/owner/repo/issues/44",
+      labels: ["northstar:ready"],
+    });
+
+    const snapshot = store.getIssue("github:44");
+    const projectionFailures = store.listHistory("github:44").filter((entry) => entry.event_type === "projection_failed");
+    assert.equal(snapshot.lifecycle_state, "ready");
+    assert.equal(projectionFailures.length, 1);
+    assert.equal(projectionFailures[0]?.payload.projection_target, "github_project");
+    assert.equal(orchestrator.metrics().manual.github_projection_failures_retryable, 1);
+    assert.equal(orchestrator.metrics().manual.github_projection_failures_do_not_mutate_lifecycle, 1);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("production orchestrator can sync failed and quarantined Project lifecycle projections", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-terminal-project-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:45", {
+      lifecycle_state: "failed",
+      runtime_context_json: { issue_packet: { issue_number: "45" }, stage_cursor: "implementation", last_error: "terminal failure" },
+    }));
+    store.createIssue(newIssueSnapshot("github:46", {
+      lifecycle_state: "quarantined",
+      runtime_context_json: { issue_packet: { issue_number: "46" }, stage_cursor: "implementation", blocked_by: ["operator"] },
+    }));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    }) as ReturnType<typeof createProductionOrchestrator> & {
+      syncProjectIssue(input: { issueId: string }): Promise<void>;
+    };
+
+    await orchestrator.syncProjectIssue({ issueId: "github:45" });
+    await orchestrator.syncProjectIssue({ issueId: "github:46" });
+
+    assert.deepEqual(projectSyncs.map((sync) => sync.lifecycleState), ["failed", "quarantined"]);
+    assert.equal(projectSyncs[0]?.fields?.Status, "Failed");
+    assert.equal(projectSyncs[0]?.fields?.["Last Error"], "terminal failure");
+    assert.equal(projectSyncs[1]?.fields?.Status, "Blocked");
+    assert.equal(projectSyncs[1]?.fields?.["Blocked By"], "operator");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("production run cycle syncs terminal Project lifecycle projections once", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-terminal-cycle-project-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:47", {
+      lifecycle_state: "failed",
+      runtime_context_json: { issue_packet: { issue_number: "47" }, stage_cursor: "implementation", last_error: "terminal failure" },
+    }));
+    store.createIssue(newIssueSnapshot("github:48", {
+      lifecycle_state: "quarantined",
+      runtime_context_json: { issue_packet: { issue_number: "48" }, stage_cursor: "implementation", blocked_by: ["operator"] },
+    }));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+
+    assert.deepEqual(projectSyncs.map((sync) => sync.lifecycleState), ["failed", "quarantined"]);
+    assert.equal(projectSyncs[0]?.fields?.Status, "Failed");
+    assert.equal(projectSyncs[1]?.fields?.Status, "Blocked");
+    assert.equal(store.listHistory("github:47").filter((entry) => entry.event_type === "project_projection_synced").length, 1);
+    assert.equal(store.listHistory("github:48").filter((entry) => entry.event_type === "project_projection_synced").length, 1);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("production run cycle gates terminal Project projection retries until retry time", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-terminal-retry-project-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  let now = "2026-05-31T00:00:00.000Z";
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return {
+        type: "projection_result",
+        projection_target: "github_project",
+        status: "failed",
+        last_error: "project outage",
+        next_retry_at: "2026-05-31T00:05:00.000Z",
+        mutates_lifecycle: false,
+      };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:49", {
+      lifecycle_state: "failed",
+      runtime_context_json: { issue_packet: { issue_number: "49" }, stage_cursor: "implementation", last_error: "terminal failure" },
+    }));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => now,
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    now = "2026-05-31T00:05:01.000Z";
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+
+    assert.deepEqual(projectSyncs.map((sync) => sync.lifecycleState), ["failed", "failed"]);
+    assert.equal(store.getIssue("github:49").lifecycle_state, "failed");
+    assert.equal(store.listHistory("github:49").filter((entry) => entry.event_type === "projection_failed").length, 2);
+    assert.equal(store.listHistory("github:49").filter((entry) => entry.event_type === "project_projection_retry_scheduled").length, 1);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("production run cycle gates thrown terminal Project projection retries until retry time", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-terminal-throw-project-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  let now = "2026-05-31T00:00:00.000Z";
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      throw new Error("project transport down");
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:50", {
+      lifecycle_state: "quarantined",
+      runtime_context_json: { issue_packet: { issue_number: "50" }, stage_cursor: "implementation", blocked_by: ["operator"] },
+    }));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => now,
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    assert.deepEqual(projectSyncs.map((sync) => sync.lifecycleState), ["quarantined"]);
+    assert.equal(store.getIssue("github:50").lifecycle_state, "quarantined");
+    assert.equal(store.listHistory("github:50").filter((entry) => entry.event_type === "projection_failed").length, 1);
+    assert.equal(store.listHistory("github:50").filter((entry) => entry.event_type === "project_projection_retry_scheduled").length, 1);
+
+    now = "2026-05-31T00:01:01.000Z";
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+
+    assert.deepEqual(projectSyncs.map((sync) => sync.lifecycleState), ["quarantined", "quarantined"]);
+    assert.equal(store.getIssue("github:50").lifecycle_state, "quarantined");
+    assert.equal(store.listHistory("github:50").filter((entry) => entry.event_type === "projection_failed").length, 2);
+    assert.equal(store.listHistory("github:50").filter((entry) => entry.event_type === "project_projection_retry_scheduled").length, 2);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("production run cycle retries completed Project projection until evidence is synced", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-completed-retry-project-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  let now = "2026-05-31T00:00:00.000Z";
+  let attempts = 0;
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      attempts += 1;
+      if (attempts === 1) {
+        return {
+          type: "projection_result",
+          projection_target: "github_project",
+          status: "failed",
+          last_error: "project temporarily missing item",
+          next_retry_at: "2026-05-31T00:01:00.000Z",
+          mutates_lifecycle: false,
+        };
+      }
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:51", {
+      lifecycle_state: "completed",
+      runtime_context_json: {
+        issue_packet: { issue_number: "51" },
+        stage_cursor: "release",
+        pr: { prUrl: "https://github.test/owner/repo/pull/51" },
+        release: { merge_sha: "merge-51" },
+      },
+    }));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => now,
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    now = "2026-05-31T00:01:01.000Z";
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+
+    assert.deepEqual(projectSyncs.map((sync) => sync.lifecycleState), ["completed", "completed"]);
+    assert.equal(projectSyncs[1]?.fields?.Status, "Done");
+    assert.equal(projectSyncs[1]?.fields?.["PR URL"], "https://github.test/owner/repo/pull/51");
+    assert.equal(projectSyncs[1]?.fields?.["Merge SHA"], "merge-51");
+    assert.equal(store.getIssue("github:51").lifecycle_state, "completed");
+    assert.equal(store.listHistory("github:51").filter((entry) => entry.event_type === "project_projection_synced").length, 1);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("reconcile on completed issue repairs projection without re-running worker or PR creation", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-completed-repair-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:52", {
+      lifecycle_state: "completed",
+      runtime_context_json: {
+        issue_packet: { issue_number: "52" },
+        stage_cursor: "release",
+        pr: { prUrl: "https://github.test/owner/repo/pull/52", prNumber: 52 },
+        release: { merge_sha: "merge-52" },
+      },
+    }));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new ThrowingDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    }) as ReturnType<typeof createProductionOrchestrator> & {
+      reconcileIssue(input: { issueId: string }): Promise<{ next_action?: string }>;
+    };
+
+    const result = await orchestrator.reconcileIssue({ issueId: "github:52" });
+
+    assert.equal(result.next_action, "projection_repaired");
+    assert.deepEqual(projectSyncs.map((sync) => sync.lifecycleState), ["completed"]);
+    assert.equal(store.getIssue("github:52").lifecycle_state, "completed");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("retry-sync repairs completed issue progress labels and Project projection", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-retry-sync-completed-observability-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const progressSyncs: string[] = [];
+  const projectSyncs: string[] = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress(input) {
+      progressSyncs.push(input.lifecycleState);
+      return { status: "success", projection_target: "github_observability", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input.lifecycleState);
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:54", {
+      lifecycle_state: "completed",
+      runtime_context_json: {
+        issue_packet: { issue_number: "54" },
+        stage_cursor: "release",
+        pr: { prUrl: "https://github.test/owner/repo/pull/54", prNumber: 54 },
+        release: { merge_sha: "merge-54" },
+      },
+    }));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new ThrowingDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    }) as ReturnType<typeof createProductionOrchestrator> & {
+      retrySyncIssue(input: { issueId: string }): Promise<{ synced: string[]; skipped: string[]; failed: string[] }>;
+    };
+
+    const result = await orchestrator.retrySyncIssue({ issueId: "github:54" });
+
+    assert.deepEqual(progressSyncs, ["completed"]);
+    assert.deepEqual(projectSyncs, ["completed"]);
+    assert.deepEqual(result.synced.sort(), ["github_observability", "github_project"]);
+    assert.deepEqual(result.failed, []);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("run cycle reconciles externally merged issue to completed without dispatching duplicate PR", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-external-merge-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:53", {
+      lifecycle_state: "ready",
+      runtime_context_json: {
+        issue_packet: {
+          issue_number: "53",
+          title: "Already merged",
+          raw_text: "Already closed by a merged PR",
+          source_url: "https://github.test/owner/repo/issues/53",
+        },
+        stage_cursor: "implementation",
+      },
+    }));
+    const domain = new ExternallyCompletedDomainDriver();
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain,
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    const cycle = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+
+    const snapshot = store.getIssue("github:53");
+    assert.equal(snapshot.lifecycle_state, "completed");
+    assert.equal((snapshot.runtime_context_json.pr as { prNumber?: number }).prNumber, 99);
+    assert.equal((snapshot.runtime_context_json.release as { merge_sha?: string }).merge_sha, "external-merge-99");
+    assert.equal(domain.dispatches, 0);
+    assert.equal(cycle.effectsStarted, 0);
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "completed");
+    assert.equal(projectSyncs.at(-1)?.fields?.["PR URL"], "https://github.test/owner/repo/pull/99");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+class DeterministicHost implements HostAdapter {
+  private root = 0;
+  private child = 0;
+
+  startRootSession(_request: StartRootSessionRequest) {
+    this.root += 1;
+    return { root_session_id: `root-${this.root}` };
+  }
+
+  recordHeartbeat() {
+    return { status: "recorded" as const };
+  }
+
+  startBackgroundChild(request: StartBackgroundChildRequest) {
+    this.child += 1;
+    return {
+      child_run_id: `child-${this.child}`,
+      root_session_id: request.root_session_id,
+      session_id: `session-${this.child}`,
+      status: "running" as const,
+      agent: "test",
+      load_skills: [],
+    };
+  }
+
+  readRootStatus() {
+    return { status: "live" as const };
+  }
+
+  readChildStatus() {
+    return { status: "running" };
+  }
+
+  resumeHint(rootSessionId: string) {
+    return `resume ${rootSessionId}`;
+  }
+
+  capabilities() {
+    return ["test"];
+  }
+}
+
+class ThrowingDomainDriver extends FakeDomainDriver {
+  override async prepareStage(): Promise<never> {
+    throw new Error("domain driver should not be called");
+  }
+
+  override async finalizeWorkerArtifact(): Promise<never> {
+    throw new Error("domain driver should not be called");
+  }
+
+  override async releaseVerifiedItem(): Promise<never> {
+    throw new Error("domain driver should not be called");
+  }
+}
+
+class ExternallyCompletedDomainDriver extends ThrowingDomainDriver {
+  dispatches = 0;
+
+  async reconcileExternalCompletion() {
+    return {
+      completed: true,
+      prNumber: 99,
+      prUrl: "https://github.test/owner/repo/pull/99",
+      branch: "northstar/issue-53",
+      commitSha: "external-head-99",
+      mergeSha: "external-merge-99",
+    };
+  }
+}
+
+class BlockingPrepareDomainDriver extends FakeDomainDriver {
+  private readonly prepareGate: Promise<void>;
+
+  constructor(prepareGate: Promise<void>) {
+    super();
+    this.prepareGate = prepareGate;
+  }
+
+  override async prepareStage() {
+    await this.prepareGate;
+    return {
+      worktreePath: "/tmp/northstar/blocking-prepare",
+      branch: "northstar/blocking-prepare",
+    };
+  }
+}
+
+class SyncWorktreeFailureDomainDriver extends FakeDomainDriver {
+  override async prepareStage(): Promise<never> {
+    throw Object.assign(new Error("sync worktree dirty"), { code: "SYNC_WORKTREE_DIRTY" });
+  }
+}
+
+class ThrowingHost implements HostAdapter {
+  startRootSession(): never {
+    throw new Error("host dispatch should not start when sync worktree is blocked");
+  }
+
+  startBackgroundChild(): never {
+    throw new Error("host dispatch should not start when sync worktree is blocked");
+  }
+
+  recordHeartbeat() {
+    return { status: "recorded" as const };
+  }
+
+  readRootStatus() {
+    return { status: "missing" as const };
+  }
+
+  readChildStatus() {
+    return { status: "missing" };
+  }
+
+  resumeHint(rootSessionId: string) {
+    return `resume ${rootSessionId}`;
+  }
+
+  capabilities() {
+    return ["test"];
+  }
+}
+
+function readyIssue(input: { number: number; title: string }) {
+  return {
+    issueId: `github:${input.number}`,
+    number: input.number,
+    title: input.title,
+    body: `Body ${input.number}`,
+    sourceUrl: `https://github.test/issues/${input.number}`,
+    labels: ["northstar:ready"],
+    dependencies: [],
+    dependencyDiscovery: {
+      markerDependencies: [],
+      nativeLinkedIssueDependencies: [],
+      nativeLinkedIssueDependenciesDiscovered: 0,
+      duplicatesRemoved: 0,
+      nativeLinkedIssueApiFailureRetryable: 0,
+      nativeLinkedIssueApiFailureDoesNotFailLifecycle: 1 as const,
+    },
+  };
+}
+
+async function waitForProgress(events: string[], event: string): Promise<void> {
+  for (let index = 0; index < 10; index++) {
+    if (events.includes(event)) return;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
