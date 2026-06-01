@@ -8,6 +8,7 @@ import {
   productionHostNames,
 } from "../../src/adapters/host/capabilities.ts";
 import { OpenCodeSdkSoftwareDevWorker } from "../../src/adapters/host/opencode-worker.ts";
+import { PiSdkSoftwareDevWorker } from "../../src/adapters/host/pi-worker.ts";
 import { piLoader, piSdkPackageName } from "../../src/adapters/host/sdk-loaders.ts";
 
 test("host capability helpers normalize model references and reports", () => {
@@ -397,3 +398,153 @@ test("opencode sdk worker passes role agent and reports unsupported skills", asy
     unsupported: ["model", "load_skills"],
   });
 });
+
+test("pi sdk worker starts session, prompts, extracts final assistant text, and reports capabilities", async () => {
+  const sessionManagers: Array<{ cwd: string }> = [];
+  const createOptions: Record<string, unknown>[] = [];
+  const worker = new PiSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => fakePiSdk({
+      sessionManagers,
+      createOptions,
+      finalText: "pi completed",
+      model: { id: "gpt-5", provider: "openai" },
+    }),
+  });
+
+  const result = await worker.runImplementation({
+    issue_number: 1,
+    issue_url: "https://github.test/issues/1",
+    repo: "owner/repo",
+    branch: "northstar/1",
+    worktree_path: "/repo/.northstar/runtime/worktrees/issue-1",
+    fixture_path: "fixture.json",
+    fixture_content: "{}",
+    prompt: "implement",
+    role_name: "issue_worker",
+    role: {
+      run_mode: "background_child",
+      agent: "build",
+      model: "openai/gpt-5",
+      load_skills: ["tdd"],
+      timeout_seconds: 5,
+    },
+    timeout_ms: 5_000,
+  });
+
+  assert.deepEqual(sessionManagers, [{ cwd: "/repo/.northstar/runtime/worktrees/issue-1" }]);
+  assert.equal(createOptions[0].cwd, "/repo/.northstar/runtime/worktrees/issue-1");
+  assert.equal((createOptions[0].model as { id: string }).id, "gpt-5");
+  assert.equal(result.root_session_id, "pi-session-1");
+  assert.equal(result.child_run_id, "pi-session-1:implement");
+  assert.equal(result.session_id, "pi-session-1");
+  assert.equal(result.final_response, "pi completed");
+  assert.deepEqual(result.capability_report, {
+    host: "pi",
+    applied: ["model"],
+    defaulted: ["agent"],
+    unsupported: ["load_skills"],
+  });
+});
+
+test("pi sdk worker defaults unqualified model and rejects missing final text", async () => {
+  const worker = new PiSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => fakePiSdk({
+      sessionManagers: [],
+      createOptions: [],
+      finalText: "",
+    }),
+  });
+
+  await assert.rejects(() => worker.runVerification({
+    pr_number: 1,
+    pr_url: "https://github.test/pull/1",
+    expected_fixture_path: "fixture.json",
+    prompt: "verify",
+    role_name: "pr_verifier",
+    role: {
+      run_mode: "background_child",
+      agent: "review",
+      model: "gpt-5",
+      load_skills: [],
+      timeout_seconds: 5,
+    },
+    timeout_ms: 5_000,
+  }), /PI_EMPTY_FINAL_RESPONSE/);
+});
+
+test("pi sdk worker rejects invalid sdk shape", async () => {
+  const worker = new PiSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => ({}),
+  });
+
+  await assert.rejects(() => worker.runImplementation({
+    issue_number: 1,
+    issue_url: "https://github.test/issues/1",
+    repo: "owner/repo",
+    branch: "northstar/1",
+    fixture_path: "fixture.json",
+    fixture_content: "{}",
+    prompt: "implement",
+  }), /HOST_SDK_CONFIG_INVALID/);
+});
+
+function fakePiSdk(input: {
+  sessionManagers: Array<{ cwd: string }>;
+  createOptions: Record<string, unknown>[];
+  finalText: string;
+  model?: { id: string; provider: string };
+}) {
+  return {
+    SessionManager: {
+      create(cwd: string) {
+        input.sessionManagers.push({ cwd });
+        return { cwd };
+      },
+    },
+    ModelRegistry: {
+      create() {
+        return {
+          find(provider: string, modelId: string) {
+            if (!input.model) return undefined;
+            return input.model.provider === provider && input.model.id === modelId ? input.model : undefined;
+          },
+        };
+      },
+    },
+    getAgentDir() {
+      return "/home/test/.pi/agent";
+    },
+    async createAgentSession(options: Record<string, unknown>) {
+      input.createOptions.push(options);
+      let listener: ((event: unknown) => void) | undefined;
+      return {
+        session: {
+          sessionId: "pi-session-1",
+          sessionFile: "/home/test/.pi/agent/sessions/repo/session.jsonl",
+          subscribe(next: (event: unknown) => void) {
+            listener = next;
+            return () => {
+              listener = undefined;
+            };
+          },
+          async prompt() {
+            listener?.({
+              type: "agent_end",
+              willRetry: false,
+              messages: [{
+                role: "assistant",
+                content: input.finalText
+                  ? [{ type: "text", text: input.finalText }]
+                  : [],
+              }],
+            });
+          },
+          dispose() {},
+        },
+      };
+    },
+  };
+}
