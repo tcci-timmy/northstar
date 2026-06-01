@@ -8,11 +8,11 @@ import { SqliteControlPlaneStore } from "../runtime/store.ts";
 import type { IssueSnapshot, RuntimeContext } from "../types/control-plane.ts";
 import type { HostAdapter } from "../types/host.ts";
 import { loadWorkflow, type RoleDefinition, type WorkflowDefinition } from "../types/workflow.ts";
-import type { DomainDriverContext, ExternalCompletionResult } from "./domain-driver.ts";
+import type { DomainDriverContext } from "./domain-driver.ts";
 import type { DomainDriver } from "./domain-driver.ts";
 import { parseIssueDependencyMetadata } from "./dependencies.ts";
 import { dispatchStageRoot } from "./host-dispatch.ts";
-import { claimAndStartRelease, claimAndStartStage, submitConfirmedRelease, submitVerifierArtifact, submitWorkerArtifact } from "./issue-flow.ts";
+import { claimAndStartRelease, claimAndStartStage, submitConfirmedRelease, submitExternalMerge, submitVerifierArtifact, submitWorkerArtifact } from "./issue-flow.ts";
 import { inspectIssueSnapshot } from "./inspect.ts";
 import { emptyManualCliMetrics } from "./metrics.ts";
 import { resolveProductionWorkflowPath } from "./workflow-path.ts";
@@ -28,6 +28,7 @@ export function createProductionOrchestrator(options: {
   roleOverrides: Record<string, Record<string, unknown>>;
   observability?: ProductionObservability;
   projectId?: string;
+  progress?: ProductionProgressReporter;
 }) {
   const workflow = loadWorkflow(options.workflowPath);
   const manual = emptyManualCliMetrics();
@@ -53,7 +54,9 @@ export function createProductionOrchestrator(options: {
       snapshot.runtime_context_json.dependencies = metadata.dependsOn;
       snapshot.runtime_context_json.priority = metadata.priority;
       options.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, [], snapshot);
-      await syncProjectProjection(options.observability, manual, options.store, snapshot, workflow, options.projectId);
+      await syncProjectProjection(options.observability, manual, options.store, snapshot, workflow, options.projectId, {
+        progress: options.progress,
+      });
       manual.manual_cli_issues_intaken += 1;
       manual.manual_cli_ready_snapshots += snapshot.lifecycle_state === "ready" ? 1 : 0;
       manual.manual_cli_dependency_edges_parsed += metadata.dependsOn.length;
@@ -68,6 +71,7 @@ export function createProductionOrchestrator(options: {
         domain: options.domain,
         workflow,
         now: options.now(),
+        progress: options.progress,
       });
       if (externallyCompleted) {
         await syncIssueProgress(options.observability, externallyCompleted.snapshot, options.now(), "External merged PR detected");
@@ -75,12 +79,29 @@ export function createProductionOrchestrator(options: {
           persistSyncedMarker: true,
           persistRetryMarker: true,
           now: options.now(),
+          progress: options.progress,
         });
         return externallyCompleted.snapshot;
       }
       const issueNumber = Number((snapshot.runtime_context_json.issue_packet as { issue_number?: string } | undefined)?.issue_number ?? "0");
       const stageName = firstStageName(workflow);
       const roleName = roleNameForStage(workflow, stageName);
+      await emitProgress(options.progress, {
+        event: "issue_started",
+        issue_id: snapshot.issue_id,
+        issue_number: issueNumber,
+        lifecycle_state: snapshot.lifecycle_state,
+        stage: stageName,
+        role: roleName,
+      });
+      await emitProgress(options.progress, {
+        event: "worker_started",
+        issue_id: snapshot.issue_id,
+        issue_number: issueNumber,
+        lifecycle_state: snapshot.lifecycle_state,
+        stage: stageName,
+        role: roleName,
+      });
       const prepared = await options.domain.prepareStage(domainContext({
         snapshot,
         workflow,
@@ -114,7 +135,9 @@ export function createProductionOrchestrator(options: {
       };
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
       await syncIssueProgress(options.observability, result.snapshot, options.now(), "Implementation started");
-      await syncProjectProjection(options.observability, manual, options.store, result.snapshot, workflow, options.projectId);
+      await syncProjectProjection(options.observability, manual, options.store, result.snapshot, workflow, options.projectId, {
+        progress: options.progress,
+      });
       manual.manual_cli_owner_leases_claimed += 1;
       manual.manual_cli_root_sessions_started += 1;
       manual.manual_cli_child_runs_started += 1;
@@ -130,6 +153,7 @@ export function createProductionOrchestrator(options: {
           persistSyncedMarker: true,
           persistRetryMarker: true,
           now: options.now(),
+          progress: options.progress,
         });
         return { next_action: status === "success" || status === "skipped" ? "projection_repaired" : "none", issue: snapshot };
       }
@@ -139,6 +163,7 @@ export function createProductionOrchestrator(options: {
         domain: options.domain,
         workflow,
         now: options.now(),
+        progress: options.progress,
       });
       if (externallyCompleted) {
         await syncIssueProgress(options.observability, externallyCompleted.snapshot, options.now(), "External merged PR detected");
@@ -146,6 +171,7 @@ export function createProductionOrchestrator(options: {
           persistSyncedMarker: true,
           persistRetryMarker: true,
           now: options.now(),
+          progress: options.progress,
         });
         return { next_action: "external_completion_reconciled", issue: externallyCompleted.snapshot };
       }
@@ -208,7 +234,9 @@ export function createProductionOrchestrator(options: {
       });
       snapshot = result.snapshot;
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, snapshot);
-      await syncProjectProjection(options.observability, manual, options.store, snapshot, workflow, options.projectId);
+      await syncProjectProjection(options.observability, manual, options.store, snapshot, workflow, options.projectId, {
+        progress: options.progress,
+      });
       manual.manual_cli_owner_leases_claimed += 1;
       manual.manual_cli_root_sessions_started += 1;
       manual.manual_cli_child_runs_started += 1;
@@ -232,7 +260,9 @@ export function createProductionOrchestrator(options: {
         commandsPassed: ["worker artifact recorded", "verifier artifact accepted"],
         releaseReadiness: "Ready for release after verifier approval",
       });
-      await syncProjectProjection(options.observability, manual, options.store, result.snapshot, workflow, options.projectId);
+      await syncProjectProjection(options.observability, manual, options.store, result.snapshot, workflow, options.projectId, {
+        progress: options.progress,
+      });
       manual.manual_cli_verified_issues += result.snapshot.lifecycle_state === "verified" ? 1 : 0;
       return result.snapshot;
     },
@@ -255,7 +285,9 @@ export function createProductionOrchestrator(options: {
         });
         snapshot = result.snapshot;
         options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, snapshot);
-        await syncProjectProjection(options.observability, manual, options.store, snapshot, workflow, options.projectId);
+        await syncProjectProjection(options.observability, manual, options.store, snapshot, workflow, options.projectId, {
+          progress: options.progress,
+        });
         manual.manual_cli_owner_leases_claimed += 1;
         manual.manual_cli_root_sessions_started += 1;
         manual.manual_cli_releases_started += 1;
@@ -273,7 +305,16 @@ export function createProductionOrchestrator(options: {
       result = submitConfirmedRelease({ snapshot, workflow, mergeSha: release.mergeSha, now: options.now() });
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
       await syncIssueProgress(options.observability, result.snapshot, options.now(), `Release completed with merge ${release.mergeSha}`);
-      await syncProjectProjection(options.observability, manual, options.store, result.snapshot, workflow, options.projectId);
+      await emitProgress(options.progress, {
+        event: "completed",
+        issue_id: result.snapshot.issue_id,
+        issue_number: issueNumberFromSnapshot(result.snapshot),
+        lifecycle_state: result.snapshot.lifecycle_state,
+        message: `Release completed with merge ${release.mergeSha}`,
+      });
+      await syncProjectProjection(options.observability, manual, options.store, result.snapshot, workflow, options.projectId, {
+        progress: options.progress,
+      });
       manual.manual_cli_prs_merged += release.confirmed ? 1 : 0;
       manual.manual_cli_completed_issues += result.snapshot.lifecycle_state === "completed" ? 1 : 0;
       manual.manual_cli_confirmed_release_facts += release.confirmed ? 1 : 0;
@@ -294,7 +335,7 @@ export function createProductionOrchestrator(options: {
         options.store.getIssue(input.issueId),
         workflow,
         options.projectId,
-        { persistSyncedMarker: true, persistRetryMarker: true, now: options.now() },
+        { persistSyncedMarker: true, persistRetryMarker: true, now: options.now(), progress: options.progress },
       );
     },
 
@@ -315,7 +356,7 @@ export function createProductionOrchestrator(options: {
         snapshot,
         workflow,
         options.projectId,
-        { persistSyncedMarker: true, persistRetryMarker: true, now: options.now() },
+        { persistSyncedMarker: true, persistRetryMarker: true, now: options.now(), progress: options.progress },
       );
       const statuses = {
         github_observability: issueProgressStatus,
@@ -339,6 +380,7 @@ export function createProductionOrchestrator(options: {
             persistSyncedMarker: true,
             persistRetryMarker: true,
             now: options.now(),
+            progress: options.progress,
           });
         }
       }
@@ -352,6 +394,7 @@ export function createProductionOrchestrator(options: {
           domain: options.domain,
           workflow,
           now: options.now(),
+          progress: options.progress,
         });
         if (externallyCompleted) {
           await syncIssueProgress(options.observability, externallyCompleted.snapshot, options.now(), "External merged PR detected");
@@ -359,6 +402,7 @@ export function createProductionOrchestrator(options: {
             persistSyncedMarker: true,
             persistRetryMarker: true,
             now: options.now(),
+            progress: options.progress,
           });
           progressed = true;
           continue;
@@ -429,6 +473,20 @@ export interface ProductionObservability {
   syncProjectFields?(input: { issueNumber: number; lifecycleState: string; projectId?: string; fields?: Record<string, unknown> }): Promise<unknown>;
 }
 
+export interface ProductionProgressEvent {
+  event: string;
+  issue_id?: string;
+  issue_number?: number;
+  lifecycle_state?: string;
+  stage?: string;
+  role?: string;
+  projection_target?: string;
+  status?: string;
+  message?: string;
+}
+
+export type ProductionProgressReporter = (event: ProductionProgressEvent) => void | Promise<void>;
+
 export function createProductionOrchestratorFromConfig(input: {
   config: RuntimeConfig;
   store?: SqliteControlPlaneStore;
@@ -437,6 +495,7 @@ export function createProductionOrchestratorFromConfig(input: {
   workflowPath?: string;
   now?: () => string;
   observability?: ProductionObservability;
+  progress?: ProductionProgressReporter;
 }) {
   const dbPath = join(input.config.project.root, input.config.runtime.dbPath);
   return createProductionOrchestrator({
@@ -452,6 +511,7 @@ export function createProductionOrchestratorFromConfig(input: {
     roleOverrides: input.config.workflowOverrides?.roles ?? {},
     observability: input.observability,
     projectId: input.config.github.project?.projectId,
+    progress: input.progress,
   });
 }
 
@@ -544,6 +604,7 @@ async function reconcileExternalCompletionIfAvailable(input: {
   domain: DomainDriver;
   workflow: WorkflowDefinition;
   now: string;
+  progress?: ProductionProgressReporter;
 }): Promise<{ snapshot: IssueSnapshot } | undefined> {
   if (input.snapshot.lifecycle_state === "completed" || !input.domain.reconcileExternalCompletion) {
     return undefined;
@@ -560,17 +621,31 @@ async function reconcileExternalCompletionIfAvailable(input: {
     return undefined;
   }
 
-  const result = submitConfirmedRelease({
+  const result = submitExternalMerge({
     snapshot: input.snapshot,
     workflow: input.workflow,
+    prNumber: completion.prNumber,
+    prUrl: completion.prUrl,
+    branch: completion.branch,
+    headCommit: completion.commitSha,
     mergeSha: completion.mergeSha,
     now: input.now,
   });
-  result.snapshot.runtime_context_json.pr = {
-    ...(result.snapshot.runtime_context_json.pr ?? {}),
-    ...prMetadataFromExternalCompletion(completion),
-  };
   input.store.appendHistoryBatchAndUpdateSnapshot(input.snapshot.issue_id, result.history, result.snapshot);
+  await emitProgress(input.progress, {
+    event: "external_merge_detected",
+    issue_id: result.snapshot.issue_id,
+    issue_number: issueNumberFromSnapshot(result.snapshot),
+    lifecycle_state: result.snapshot.lifecycle_state,
+    message: "External merged PR detected",
+  });
+  await emitProgress(input.progress, {
+    event: "completed",
+    issue_id: result.snapshot.issue_id,
+    issue_number: issueNumberFromSnapshot(result.snapshot),
+    lifecycle_state: result.snapshot.lifecycle_state,
+    message: "Issue completed by external merged PR recovery",
+  });
   return { snapshot: result.snapshot };
 }
 
@@ -581,10 +656,20 @@ async function syncProjectProjection(
   snapshot: IssueSnapshot,
   workflow: WorkflowDefinition,
   projectId: string | undefined,
-  options: { persistSyncedMarker?: boolean; persistRetryMarker?: boolean; now?: string } = {},
+  options: { persistSyncedMarker?: boolean; persistRetryMarker?: boolean; now?: string; progress?: ProductionProgressReporter } = {},
 ): Promise<"success" | "failed" | "skipped" | "unknown"> {
   const issueNumber = issueNumberFromSnapshot(snapshot);
-  if (!observability?.syncProjectFields || !Number.isInteger(issueNumber) || issueNumber <= 0) return "skipped";
+  if (!observability?.syncProjectFields || !Number.isInteger(issueNumber) || issueNumber <= 0) {
+    await emitProgress(options.progress, {
+      event: "project_synced",
+      issue_id: snapshot.issue_id,
+      issue_number: Number.isInteger(issueNumber) ? issueNumber : undefined,
+      lifecycle_state: snapshot.lifecycle_state,
+      projection_target: "github_project",
+      status: "skipped",
+    });
+    return "skipped";
+  }
   const fields = projectFieldsForSnapshot(snapshot, workflow);
   try {
     const result = await observability.syncProjectFields({
@@ -599,6 +684,14 @@ async function syncProjectProjection(
     if (options.persistSyncedMarker && (status === "success" || status === "skipped")) {
       persistProjectProjectionMarker(store, snapshot, fields, status);
     }
+    await emitProgress(options.progress, {
+      event: status === "failed" ? "project_sync_failed" : "project_synced",
+      issue_id: snapshot.issue_id,
+      issue_number: issueNumber,
+      lifecycle_state: snapshot.lifecycle_state,
+      projection_target: "github_project",
+      status,
+    });
     return status;
   } catch (error) {
     metrics.github_projection_failures_retryable += 1;
@@ -615,17 +708,16 @@ async function syncProjectProjection(
     if (options.persistRetryMarker) {
       persistProjectProjectionRetryMarker(store, snapshot, event);
     }
+    await emitProgress(options.progress, {
+      event: "project_sync_failed",
+      issue_id: snapshot.issue_id,
+      issue_number: issueNumber,
+      lifecycle_state: snapshot.lifecycle_state,
+      projection_target: "github_project",
+      status: "failed",
+    });
     return "failed";
   }
-}
-
-function prMetadataFromExternalCompletion(completion: ExternalCompletionResult): Record<string, unknown> {
-  return {
-    ...(completion.prNumber === undefined ? {} : { prNumber: completion.prNumber }),
-    ...(completion.prUrl === undefined ? {} : { prUrl: completion.prUrl }),
-    ...(completion.branch === undefined ? {} : { branch: completion.branch }),
-    ...(completion.commitSha === undefined ? {} : { commitSha: completion.commitSha }),
-  };
 }
 
 async function ignoreProjectionFailure(action: () => Promise<unknown>): Promise<void> {
@@ -636,6 +728,11 @@ async function ignoreProjectionFailure(action: () => Promise<unknown>): Promise<
   }
 }
 
+async function emitProgress(progress: ProductionProgressReporter | undefined, event: ProductionProgressEvent): Promise<void> {
+  if (!progress) return;
+  await progress(event);
+}
+
 function projectFieldsForSnapshot(snapshot: IssueSnapshot, workflow: WorkflowDefinition): Record<string, unknown> {
   const lifecycle = snapshot.lifecycle_state;
   const { status } = projectStatusForLifecycle(lifecycle);
@@ -644,7 +741,7 @@ function projectFieldsForSnapshot(snapshot: IssueSnapshot, workflow: WorkflowDef
     Status: status,
     "PR URL": prUrlForSnapshot(snapshot),
     "Merge SHA": mergeShaForSnapshot(snapshot),
-    "Current Stage": currentStageName(snapshot, workflow),
+    "Current Stage": projectCurrentStageForSnapshot(snapshot, workflow),
     "Last Error": lastErrorForSnapshot(snapshot),
     "Retry Count": retryCountForSnapshot(snapshot),
     "Blocked By": blockedByForSnapshot(snapshot),
@@ -836,6 +933,13 @@ function firstStageName(workflow: WorkflowDefinition): string {
 
 function currentStageName(snapshot: { runtime_context_json: { stage_cursor?: string } }, workflow: WorkflowDefinition): string {
   return snapshot.runtime_context_json.stage_cursor ?? firstStageName(workflow);
+}
+
+function projectCurrentStageForSnapshot(snapshot: IssueSnapshot, workflow: WorkflowDefinition): string {
+  if (snapshot.lifecycle_state === "completed" || snapshot.lifecycle_state === "failed" || snapshot.lifecycle_state === "quarantined") {
+    return snapshot.lifecycle_state;
+  }
+  return currentStageName(snapshot, workflow);
 }
 
 function roleNameForStage(workflow: WorkflowDefinition, stageName: string): string {

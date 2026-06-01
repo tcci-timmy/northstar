@@ -2,7 +2,7 @@ import type { RuntimeConfig } from "../config/schema.ts";
 import { SqliteControlPlaneStore } from "../runtime/store.ts";
 import type { HostAdapter } from "../types/host.ts";
 import { loadWorkflow } from "../types/workflow.ts";
-import { createProductionOrchestrator, type ProductionObservability } from "./cycle.ts";
+import { createProductionOrchestrator, type ProductionObservability, type ProductionProgressReporter } from "./cycle.ts";
 import type { DomainDriverRegistry } from "./domain-registry.ts";
 import { createProductionDependencies, resolveProductionStorePath, type ProductionDependencyMetrics } from "./production-dependencies.ts";
 import { resolveProductionWorkflowPath } from "./workflow-path.ts";
@@ -21,6 +21,7 @@ export function createProductionOrchestratorFromFactory(input: {
   now?: () => string;
   usage?: "cli" | "watch";
   observability?: ProductionObservability;
+  progress?: ProductionProgressReporter;
 }) {
   const workflowPath = resolveProductionWorkflowPath({
     config: input.config,
@@ -53,6 +54,7 @@ export function createProductionOrchestratorFromFactory(input: {
       roleOverrides: input.config.workflowOverrides?.roles ?? {},
       observability: input.observability,
       projectId: input.config.github.project?.projectId,
+      progress: input.progress,
     }),
     metrics,
     registry: input.registry,
@@ -65,6 +67,7 @@ export async function createProductionOrchestratorFromDefaultFactory(input: {
   workflowPath?: string;
   now?: () => string;
   usage?: "cli" | "watch";
+  progress?: ProductionProgressReporter;
 }) {
   const dependencies = await createProductionDependencies({
     config: input.config,

@@ -67,3 +67,39 @@ test("inspect issue reflects production project fields pr shape release metadata
   assert.doesNotMatch(JSON.stringify(model), /github_pat_SECRET/);
   assert.match(JSON.stringify(model.retryable_effects), /\[REDACTED\]/);
 });
+
+test("inspect summary does not expose active lease or running child for completed issue", () => {
+  const model = inspectIssueSnapshot({
+    issue_id: "github:100",
+    lifecycle_state: "completed",
+    current_session_id: "stale-root",
+    runtime_context_json: {
+      owner_lease: {
+        lease_id: "lease-implementation-github:100",
+        root_session_id: "stale-root",
+        role: "issue_worker",
+        generation: 1,
+        heartbeat_seq: 0,
+        last_heartbeat_at: "2026-05-31T01:00:00.000Z",
+        expires_at: "2026-05-31T01:10:00.000Z",
+      },
+      stage_cursor: "implementation",
+      child_runs: [{
+        child_run_id: "stale-root:implement",
+        lease_id: "lease-implementation-github:100",
+        root_session_id: "stale-root",
+        role: "issue_worker",
+        status: "running",
+        session_id: "stale-root",
+        started_at: "2026-05-31T01:00:00.000Z",
+        last_seen_at: "2026-05-31T01:00:00.000Z",
+      }],
+      pr: { prNumber: 100, prUrl: "https://github.com/owner/repo/pull/100" },
+      release: { merge_sha: "merge-sha-100" },
+    },
+  }, []);
+
+  assert.equal(model.owner_lease, null);
+  assert.equal(model.current_stage, "completed");
+  assert.equal(model.child_runs.some((run) => (run as { status?: string }).status === "running"), false);
+});

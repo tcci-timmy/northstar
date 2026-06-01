@@ -12,6 +12,7 @@ import type { WorkflowDefinition } from "../types/workflow.ts";
 import { ArtifactValidationError, artifactRejectionHistory, validateArtifactPayload } from "./artifacts.ts";
 
 export const activeLifecycleStates = ["claimed", "running", "verifying", "release_pending"];
+export const terminalLifecycleStates = ["completed", "failed", "quarantined"];
 
 export type RuntimeEvent =
   | { type: "claim_owner_lease"; lease: OwnerLease }
@@ -33,7 +34,16 @@ export type RuntimeEvent =
       payload?: Record<string, unknown>;
     }
   | { type: "projection_result"; projection_target: string; status: "failed"; attempt?: number; last_error: string; next_retry_at: string; payload?: Record<string, unknown> }
-  | { type: "release_result"; status: "success"; pr_merged: boolean; at: string }
+  | { type: "release_result"; status: "success"; pr_merged: boolean; at: string; merge_sha?: string }
+  | {
+      type: "external_merge_detected";
+      at: string;
+      pr_number?: number;
+      pr_url?: string;
+      branch?: string;
+      head_commit?: string;
+      merge_sha: string;
+    }
   | { type: "effect_result"; effect_type: string; status: "failed"; last_error: string; next_retry_at: string }
   | { type: "resume_quarantined"; lease?: OwnerLease; host_liveness?: "live" | "missing" | "unknown" }
   | { type: "gate_result"; status: "pass" | "fail_retryable" | "fail_terminal"; at: string }
@@ -132,6 +142,44 @@ export function isLifecycleState(value: unknown): value is LifecycleState {
   return typeof value === "string" && lifecycleStates.includes(value);
 }
 
+export function isTerminalLifecycleState(value: unknown): value is "completed" | "failed" | "quarantined" {
+  return typeof value === "string" && terminalLifecycleStates.includes(value);
+}
+
+export function normalizeTerminalRuntime(snapshot: IssueSnapshot): boolean {
+  if (!isTerminalLifecycleState(snapshot.lifecycle_state)) {
+    return false;
+  }
+
+  let changed = false;
+  if (snapshot.current_session_id !== undefined) {
+    delete snapshot.current_session_id;
+    changed = true;
+  }
+  if (snapshot.runtime_context_json.owner_lease !== undefined) {
+    delete snapshot.runtime_context_json.owner_lease;
+    changed = true;
+  }
+  if (snapshot.runtime_context_json.stage_cursor !== undefined) {
+    delete snapshot.runtime_context_json.stage_cursor;
+    changed = true;
+  }
+  if (snapshot.runtime_context_json.current_stage !== undefined) {
+    delete snapshot.runtime_context_json.current_stage;
+    changed = true;
+  }
+
+  const terminalChildStatus = childStatusForTerminal(snapshot.lifecycle_state);
+  for (const childRun of snapshot.runtime_context_json.child_runs ?? []) {
+    if (childRun.status === "running" || childRun.status === "queued") {
+      childRun.status = terminalChildStatus;
+      changed = true;
+    }
+  }
+
+  return changed;
+}
+
 function applyRuntimeEvent(
   result: StateMachineResult,
   workflow: WorkflowDefinition,
@@ -159,6 +207,9 @@ function applyRuntimeEvent(
     case "release_result":
       recordReleaseResult(result, event);
       return;
+    case "external_merge_detected":
+      recordExternalMergeDetected(result, event);
+      return;
     case "effect_result":
       recordEffectResult(result, event);
       return;
@@ -173,6 +224,7 @@ function applyRuntimeEvent(
       return;
     case "operator_quarantine":
       result.snapshot.lifecycle_state = "quarantined";
+      normalizeTerminalRuntime(result.snapshot);
       appendHistory(result, "operator_quarantine", { reason: event.reason });
       return;
   }
@@ -347,12 +399,50 @@ function recordReleaseResult(
     result.snapshot.runtime_context_json.release = {
       ...(result.snapshot.runtime_context_json.release ?? {}),
       pr_merged: true,
+      ...(event.merge_sha ? { merge_sha: event.merge_sha } : {}),
     };
-    appendHistory(result, "release_completed", { pr_merged: true });
+    normalizeTerminalRuntime(result.snapshot);
+    appendHistory(result, "release_completed", {
+      pr_merged: true,
+      ...(event.merge_sha ? { merge_sha: event.merge_sha } : {}),
+    });
     return;
   }
 
   addMessage(result, "release_merge_not_confirmed", "Release result did not include confirmed PR merge.");
+}
+
+function recordExternalMergeDetected(
+  result: StateMachineResult,
+  event: Extract<RuntimeEvent, { type: "external_merge_detected" }>,
+): void {
+  result.snapshot.lifecycle_state = "completed";
+  result.snapshot.runtime_context_json.pr = {
+    ...(result.snapshot.runtime_context_json.pr ?? {}),
+    ...(event.pr_number === undefined ? {} : { prNumber: event.pr_number }),
+    ...(event.pr_url === undefined ? {} : { prUrl: event.pr_url }),
+    ...(event.branch === undefined ? {} : { branch: event.branch }),
+    ...(event.head_commit === undefined ? {} : { commitSha: event.head_commit, headCommit: event.head_commit }),
+    mergeSha: event.merge_sha,
+  };
+  result.snapshot.runtime_context_json.release = {
+    ...(result.snapshot.runtime_context_json.release ?? {}),
+    pr_merged: true,
+    merge_sha: event.merge_sha,
+  };
+  normalizeTerminalRuntime(result.snapshot);
+  appendHistory(result, "external_merge_detected", {
+    ...(event.pr_number === undefined ? {} : { pr_number: event.pr_number }),
+    ...(event.pr_url === undefined ? {} : { pr_url: event.pr_url }),
+    ...(event.branch === undefined ? {} : { branch: event.branch }),
+    ...(event.head_commit === undefined ? {} : { head_commit: event.head_commit }),
+    merge_sha: event.merge_sha,
+  });
+  appendHistory(result, "release_completed", {
+    pr_merged: true,
+    merge_sha: event.merge_sha,
+    source: "external_merge",
+  });
 }
 
 function recordEffectResult(
@@ -480,12 +570,20 @@ function applyTransitionTarget(snapshot: IssueSnapshot, workflow: WorkflowDefini
   if (workflow.stages[target]) {
     snapshot.runtime_context_json.stage_cursor = target;
     snapshot.lifecycle_state = workflow.stages[target].lifecycle_state as LifecycleState;
+    normalizeTerminalRuntime(snapshot);
     return;
   }
 
   if (isLifecycleState(target)) {
     snapshot.lifecycle_state = target;
+    normalizeTerminalRuntime(snapshot);
   }
+}
+
+function childStatusForTerminal(state: "completed" | "failed" | "quarantined") {
+  if (state === "completed") return "succeeded";
+  if (state === "quarantined") return "blocked";
+  return "failed";
 }
 
 function childStatusFromArtifact(status: string) {

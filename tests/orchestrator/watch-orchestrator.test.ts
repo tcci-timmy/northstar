@@ -147,6 +147,147 @@ test("production orchestrator syncs Project fields at each lifecycle transition"
   }
 });
 
+test("production orchestrator emits progress before long worker work finishes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-progress-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const events: string[] = [];
+  let unblockPrepare!: () => void;
+  const prepareGate = new Promise<void>((resolve) => {
+    unblockPrepare = resolve;
+  });
+
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new BlockingPrepareDomainDriver(prepareGate),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      progress: async (event) => {
+        events.push(event.event);
+      },
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 41,
+      title: "Progress before long worker",
+      body: "worker takes a long time",
+      sourceUrl: "https://github.test/owner/repo/issues/41",
+      labels: ["northstar:ready"],
+    });
+
+    const start = orchestrator.startIssue({ issueId: "github:41" });
+    await waitForProgress(events, "worker_started");
+
+    assert.deepEqual(events.filter((event) => event === "issue_started" || event === "worker_started"), [
+      "issue_started",
+      "worker_started",
+    ]);
+
+    unblockPrepare();
+    await start;
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("run cycle reconciles externally merged active issue with audit history and terminal projection", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-external-merge-active-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const progressEvents: string[] = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:55", {
+      lifecycle_state: "running",
+      current_session_id: "root-stale-55",
+      owner_lease: {
+        lease_id: "lease-implementation-github:55",
+        root_session_id: "root-stale-55",
+        role: "issue_worker",
+        generation: 1,
+        heartbeat_seq: 0,
+        last_heartbeat_at: "2026-05-31T00:00:00.000Z",
+        expires_at: "2026-05-31T00:10:00.000Z",
+      },
+      stage_cursor: "implementation",
+      child_runs: [{
+        child_run_id: "root-stale-55:implement",
+        lease_id: "lease-implementation-github:55",
+        root_session_id: "root-stale-55",
+        role: "issue_worker",
+        status: "running",
+        session_id: "root-stale-55",
+        started_at: "2026-05-31T00:00:00.000Z",
+        last_seen_at: "2026-05-31T00:00:00.000Z",
+      }],
+      runtime_context_json: {
+        issue_packet: {
+          issue_number: "55",
+          title: "Already merged active issue",
+          raw_text: "Worker finished externally and PR was merged",
+          source_url: "https://github.test/owner/repo/issues/55",
+        },
+        branch: "northstar/issue-55",
+      },
+    }));
+    const domain = new ExternallyCompletedDomainDriver();
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain,
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+      progress: async (event) => {
+        progressEvents.push(event.event);
+      },
+    });
+
+    const cycle = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+
+    const snapshot = store.getIssue("github:55");
+    const history = store.listHistory("github:55");
+    assert.equal(snapshot.lifecycle_state, "completed");
+    assert.equal(snapshot.current_session_id, undefined);
+    assert.equal(snapshot.runtime_context_json.owner_lease, undefined);
+    assert.equal(snapshot.runtime_context_json.stage_cursor, undefined);
+    assert.equal(snapshot.runtime_context_json.child_runs?.[0]?.status, "succeeded");
+    assert.equal((snapshot.runtime_context_json.pr as { prNumber?: number }).prNumber, 99);
+    assert.equal((snapshot.runtime_context_json.pr as { prUrl?: string }).prUrl, "https://github.test/owner/repo/pull/99");
+    assert.equal((snapshot.runtime_context_json.pr as { headCommit?: string }).headCommit, "external-head-99");
+    assert.equal((snapshot.runtime_context_json.pr as { mergeSha?: string }).mergeSha, "external-merge-99");
+    assert.equal((snapshot.runtime_context_json.release as { merge_sha?: string }).merge_sha, "external-merge-99");
+    assert.equal(history.some((entry) => entry.event_type === "external_merge_detected"), true);
+    assert.equal(domain.dispatches, 0);
+    assert.equal(cycle.effectsStarted, 0);
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "completed");
+    assert.equal(projectSyncs.at(-1)?.fields?.["Current Stage"], "completed");
+    assert.deepEqual(progressEvents.filter((event) => event === "external_merge_detected" || event === "completed"), [
+      "external_merge_detected",
+      "completed",
+    ]);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("production orchestrator passes configured Project id and does not count skipped syncs", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-watch-project-id-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
@@ -743,6 +884,23 @@ class ExternallyCompletedDomainDriver extends ThrowingDomainDriver {
   }
 }
 
+class BlockingPrepareDomainDriver extends FakeDomainDriver {
+  private readonly prepareGate: Promise<void>;
+
+  constructor(prepareGate: Promise<void>) {
+    super();
+    this.prepareGate = prepareGate;
+  }
+
+  override async prepareStage() {
+    await this.prepareGate;
+    return {
+      worktreePath: "/tmp/northstar/blocking-prepare",
+      branch: "northstar/blocking-prepare",
+    };
+  }
+}
+
 function readyIssue(input: { number: number; title: string }) {
   return {
     issueId: `github:${input.number}`,
@@ -761,4 +919,11 @@ function readyIssue(input: { number: number; title: string }) {
       nativeLinkedIssueApiFailureDoesNotFailLifecycle: 1 as const,
     },
   };
+}
+
+async function waitForProgress(events: string[], event: string): Promise<void> {
+  for (let index = 0; index < 10; index++) {
+    if (events.includes(event)) return;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
 }

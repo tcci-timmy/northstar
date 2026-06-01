@@ -1,5 +1,5 @@
 import type { HistoryEntry, IssueSnapshot } from "../types/control-plane.ts";
-import { activeLifecycleStates, inspectInvariantViolations } from "./state-machine.ts";
+import { activeLifecycleStates, inspectInvariantViolations, normalizeTerminalRuntime } from "./state-machine.ts";
 
 export function repairSnapshot(snapshot: IssueSnapshot, now: string): { snapshot: IssueSnapshot; history: HistoryEntry[] } {
   const next = structuredClone(snapshot) as IssueSnapshot;
@@ -20,11 +20,7 @@ export function repairSnapshot(snapshot: IssueSnapshot, now: string): { snapshot
     history.push(adminAction("quarantine_active_issue_without_valid_lease", { violations }));
   }
 
-  if ((next.lifecycle_state === "completed" || next.lifecycle_state === "failed") && (
-    next.current_session_id !== undefined || next.runtime_context_json.stage_cursor !== undefined
-  )) {
-    delete next.current_session_id;
-    delete next.runtime_context_json.stage_cursor;
+  if (normalizeTerminalRuntime(next)) {
     history.push(adminAction("clear_terminal_stale_session_projection"));
   }
 

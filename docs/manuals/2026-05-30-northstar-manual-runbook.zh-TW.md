@@ -177,6 +177,8 @@ git:
   sync_worktree_dir: .northstar/runtime/sync-worktrees/main
 ```
 
+本機 repo readiness 的產品語意：Northstar 不會在 consumer root 執行 `git checkout main` 或 `git switch main`。consumer root 是 operator 的工作目錄，可能在 auto-release 後顯示 `main...origin/main [behind N]`；這不是 lifecycle failure。需要機器可讀的最新 `main` 時，應使用 `.northstar/runtime/sync-worktrees/main` 作為安全同步 worktree，避免和 issue worktrees 或 operator shell 搶同一個 checkout。
+
 建議加上 credentials 設定，讓 CLI/watch 可從環境或 `gh auth token` 取得 GitHub token：
 
 ```yaml

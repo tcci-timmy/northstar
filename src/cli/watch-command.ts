@@ -80,6 +80,9 @@ export async function runWatchCommand(args: string[], io: { log(line: string): v
         const production = await createProductionOrchestratorFromDefaultFactory({
           config,
           usage: "watch",
+          progress: async (event) => {
+            io.log(compactWatchLogLine(event));
+          },
         });
         return await runWatchCycleWithProductionIntake({
           listReadyIssues: async () => await production.dependencies.issueIntake.listReadyIssues(),

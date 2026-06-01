@@ -25,12 +25,15 @@ export interface OrchestratorInspectModel {
 
 export function inspectIssueSnapshot(snapshot: IssueSnapshot, history: HistoryEntry[]): OrchestratorInspectModel {
   const runtime = snapshot.runtime_context_json;
-  const childRuns = snapshot.runtime_context_json.child_runs ?? [];
+  const terminal = isTerminal(snapshot.lifecycle_state);
+  const childRuns = terminal
+    ? terminalChildRuns(snapshot.runtime_context_json.child_runs ?? [], snapshot.lifecycle_state)
+    : snapshot.runtime_context_json.child_runs ?? [];
   const retryableEffects = redactSecrets(history.filter((row) => row.event_type === "effect_failed_retryable"));
   const project = objectValue(runtime.project);
   const pr = objectValue(runtime.pr);
   const release = objectValue(runtime.release);
-  const ownerLease = objectValue(runtime.owner_lease);
+  const ownerLease = terminal ? null : objectValue(runtime.owner_lease);
   const cleanup = objectValue(runtime.cleanup);
   const projectStatus = projectStatusForLifecycle(snapshot.lifecycle_state);
   const model = {
@@ -39,13 +42,13 @@ export function inspectIssueSnapshot(snapshot: IssueSnapshot, history: HistoryEn
     project_lifecycle: stringValue(project?.lifecycle ?? snapshot.lifecycle_state),
     project_status: stringValue(project?.status ?? projectStatus.status),
     dependencies: runtime.dependencies ?? [],
-    owner_lease: runtime.owner_lease ?? null,
+    owner_lease: terminal ? null : runtime.owner_lease ?? null,
     root_sessions: childRuns.map((run) => run.root_session_id).filter((value, index, values) => values.indexOf(value) === index),
     child_runs: childRuns,
     pr: runtime.pr ?? null,
     pr_url: stringValue(pr?.url ?? pr?.pr_url ?? pr?.html_url ?? pr?.prUrl),
     merge_sha: stringValue(pr?.merge_sha ?? pr?.mergeSha ?? release?.merge_sha ?? release?.mergeSha),
-    current_stage: stringValue(runtime.current_stage ?? runtime.stage_cursor),
+    current_stage: terminal ? snapshot.lifecycle_state : stringValue(runtime.current_stage ?? runtime.stage_cursor),
     last_heartbeat: stringValue(ownerLease?.last_heartbeat_at ?? ownerLease?.lastHeartbeatAt),
     cleanup_backlog: numberValue(cleanup?.backlog),
     retryable_effects: retryableEffects,
@@ -54,6 +57,19 @@ export function inspectIssueSnapshot(snapshot: IssueSnapshot, history: HistoryEn
     fields_present: 0,
   };
   return { ...model, fields_present: countPresentFields(model) };
+}
+
+function isTerminal(state: string): boolean {
+  return state === "completed" || state === "failed" || state === "quarantined";
+}
+
+function terminalChildRuns(childRuns: NonNullable<IssueSnapshot["runtime_context_json"]["child_runs"]>, state: string) {
+  const terminalStatus = state === "completed" ? "succeeded" : state === "quarantined" ? "blocked" : "failed";
+  return childRuns.map((run) =>
+    run.status === "running" || run.status === "queued"
+      ? { ...run, status: terminalStatus }
+      : run
+  );
 }
 
 function nextAction(state: string): string {

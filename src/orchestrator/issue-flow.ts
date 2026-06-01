@@ -131,12 +131,28 @@ export function submitConfirmedRelease(input: {
   mergeSha: string;
   now: string;
 }): StateMachineResult {
-  const result = applyRuntimeEvents(input.snapshot, input.workflow, [
-    { type: "release_result", status: "success", pr_merged: true, at: input.now },
+  return applyRuntimeEvents(input.snapshot, input.workflow, [
+    { type: "release_result", status: "success", pr_merged: true, merge_sha: input.mergeSha, at: input.now },
   ]);
-  result.snapshot.runtime_context_json.release = {
-    ...(result.snapshot.runtime_context_json.release ?? {}),
+}
+
+export function submitExternalMerge(input: {
+  snapshot: IssueSnapshot;
+  workflow: WorkflowDefinition;
+  prNumber?: number;
+  prUrl?: string;
+  branch?: string;
+  headCommit?: string;
+  mergeSha: string;
+  now: string;
+}): StateMachineResult {
+  return applyRuntimeEvents(input.snapshot, input.workflow, [{
+    type: "external_merge_detected",
+    at: input.now,
+    pr_number: input.prNumber,
+    pr_url: input.prUrl,
+    branch: input.branch,
+    head_commit: input.headCommit,
     merge_sha: input.mergeSha,
-  };
-  return result;
+  }]);
 }
