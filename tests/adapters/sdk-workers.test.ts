@@ -196,12 +196,16 @@ test("opencode sdk worker uses issue worktree as implementation working director
   assert.equal(promptDirectory, "/consumer-root/.northstar/runtime/worktrees/issue-1");
 });
 
-test("opencode sdk worker supports legacy SDK client shape and defaults missing optional fields", async () => {
+test("opencode sdk worker supports legacy SDK client shape and applies role agent", async () => {
+  let startSessionOptions: Record<string, unknown> = {};
   const worker = new OpenCodeSdkSoftwareDevWorker({
     workingDirectory: "/repo",
     loader: async () => ({
       createClient: () => ({
-        startSession: async () => ({ id: "legacy-root" }),
+        startSession: async (options: Record<string, unknown>) => {
+          startSessionOptions = options;
+          return { id: "legacy-root" };
+        },
         startChild: async () => ({ id: "legacy-child" }),
       }),
     }),
@@ -215,12 +219,28 @@ test("opencode sdk worker supports legacy SDK client shape and defaults missing 
     fixture_path: "fixture.json",
     fixture_content: "{}",
     prompt: "implement",
+    role_name: "issue_worker",
+    role: {
+      run_mode: "background_child",
+      agent: "review",
+      model: "openai/gpt-5",
+      load_skills: ["browser-qa"],
+      timeout_seconds: 5,
+    },
+    timeout_ms: 5_000,
   });
 
+  assert.equal(startSessionOptions.agent, "review");
   assert.equal(result.root_session_id, "legacy-root");
   assert.equal(result.child_run_id, "legacy-child");
   assert.equal(result.session_id, "legacy-child");
   assert.equal(result.final_response, "");
+  assert.deepEqual(result.capability_report, {
+    host: "opencode",
+    applied: ["agent"],
+    defaulted: [],
+    unsupported: ["model", "load_skills"],
+  });
 });
 
 test("opencode sdk worker rejects missing session APIs", async () => {

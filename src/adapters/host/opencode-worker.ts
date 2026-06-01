@@ -110,8 +110,8 @@ function adaptLegacyOpenCodeClient(raw: LegacyOpenCodeClient): OpenCodeClientAda
     throw new Error("HOST_SDK_CONFIG_INVALID: OpenCode SDK missing session APIs");
   }
   return {
-    async startRoot(prompt: string) {
-      const result = await raw.startSession?.({ prompt });
+    async startRoot(prompt: string, _workingDirectory: string, agent: string) {
+      const result = await raw.startSession?.({ prompt, agent });
       if (!result?.id) throw new Error("HOST_SDK_CONFIG_INVALID: OpenCode SDK root session response missing id");
       return { id: result.id };
     },
