@@ -1,7 +1,7 @@
 import { redactSecrets } from "../../src/runtime/redaction.ts";
 
 export interface GitHubSandboxClientOptions {
-  repo: "paulpai0412/northstar-live-sandbox";
+  repo: string;
   token: string;
   fetch?: typeof fetch;
 }
@@ -36,6 +36,14 @@ export class GitHubSandboxClient {
     return await this.request(`/issues`, "POST", input);
   }
 
+  async readIssue(number: number): Promise<SandboxIssue & { state?: string }> {
+    return await this.request(`/issues/${number}`, "GET");
+  }
+
+  async addLabels(number: number, labels: string[]): Promise<void> {
+    await this.request(`/issues/${number}/labels`, "POST", { labels });
+  }
+
   async createFixtureBranch(input: {
     branch: string;
     base: string;
@@ -65,6 +73,11 @@ export class GitHubSandboxClient {
     return { branch: input.branch, commit_sha: commit.sha };
   }
 
+  async readBranchCommit(input: { branch: string }): Promise<{ branch: string; commit_sha: string }> {
+    const ref = await this.request<{ object: { sha: string } }>(`/git/ref/heads/${encodeURIComponent(input.branch)}`, "GET");
+    return { branch: input.branch, commit_sha: ref.object.sha };
+  }
+
   private async readBaseRef(base: string): Promise<{ object: { sha: string } }> {
     try {
       return await this.request<{ object: { sha: string } }>(`/git/ref/heads/${encodeURIComponent(base)}`, "GET");
@@ -87,6 +100,13 @@ export class GitHubSandboxClient {
 
   async createPullRequest(input: { title: string; head: string; base: string; body: string }): Promise<SandboxPullRequest> {
     return await this.request(`/pulls`, "POST", input);
+  }
+
+  async listPullRequests(input: { head: string; base: string; state?: "open" | "closed" | "all" }): Promise<SandboxPullRequest[]> {
+    return await this.request(
+      `/pulls?state=${input.state ?? "all"}&head=${encodeURIComponent(this.repo.split("/")[0] + ":" + input.head)}&base=${encodeURIComponent(input.base)}`,
+      "GET",
+    );
   }
 
   async listPullRequestFiles(number: number): Promise<Array<{ filename: string }>> {

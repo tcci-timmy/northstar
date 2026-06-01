@@ -70,6 +70,51 @@ export class FullLiveRuntimeDriver {
     }]);
   }
 
+  recordRetryableChildFailure(issueId: string, summary: string): IssueSnapshot {
+    return this.apply(issueId, [{
+      type: "child_artifact",
+      child_run_id: `child-impl-${issueId}`,
+      status: "failed_retryable",
+      artifact_history_id: this.store.listHistory(issueId).length + 1,
+      at: now,
+      summary,
+      retryable: true,
+    }]);
+  }
+
+  recordInvalidWorkerArtifact(issueId: string): IssueSnapshot {
+    return this.apply(issueId, [{
+      type: "child_artifact",
+      child_run_id: `child-impl-${issueId}`,
+      status: "succeeded",
+      artifact_history_id: this.store.listHistory(issueId).length + 1,
+      at: now,
+      artifact_kind: "worker_result",
+      schema_version: "1.0",
+      role: "issue_worker",
+      summary: "OpenCode malformed worker artifact",
+      retryable: false,
+      payload: {
+        branch: "northstar-opencode-malformed",
+        base_branch: "main",
+        commit_sha: "malformed123",
+        self_check_summary: "missing changed_files",
+      },
+    }]);
+  }
+
+  recordUnknownChildArtifact(issueId: string, childRunId: string): IssueSnapshot {
+    return this.apply(issueId, [{
+      type: "child_artifact",
+      child_run_id: childRunId,
+      status: "failed_retryable",
+      artifact_history_id: this.store.listHistory(issueId).length + 1,
+      at: now,
+      summary: "OpenCode artifact arrived for an unknown child run",
+      retryable: true,
+    }]);
+  }
+
   startVerification(issueId: string): IssueSnapshot {
     return this.apply(issueId, [
       { type: "claim_owner_lease", lease: createOwnerLease({ lease_id: `lease-verify-${issueId}`, root_session_id: `root-verify-${issueId}`, role: "pr_verifier", now, ttl_seconds: 600 }) },
@@ -90,6 +135,31 @@ export class FullLiveRuntimeDriver {
       summary: "full live verifier success",
       retryable: false,
       payload: { pr_number: input.pr_number, base_branch: "main", gate_results: input.gate_results, verifier: { agent: "codex" } },
+    }]);
+  }
+
+  recordVerificationRetryableFailure(issueId: string): IssueSnapshot {
+    return this.apply(issueId, [{ type: "gate_result", status: "fail_retryable", at: now }]);
+  }
+
+  recordVerificationTerminalFailure(issueId: string): IssueSnapshot {
+    return this.apply(issueId, [{ type: "gate_result", status: "fail_terminal", at: now }]);
+  }
+
+  quarantineInvalidLease(issueId: string): IssueSnapshot {
+    return this.apply(issueId, [{ type: "operator_quarantine", reason: "OpenCode owner lease invalid or missing" }]);
+  }
+
+  resumeWithNewLease(issueId: string): IssueSnapshot {
+    return this.apply(issueId, [{
+      type: "resume_quarantined",
+      lease: createOwnerLease({
+        lease_id: `lease-recovered-${issueId}`,
+        root_session_id: `root-recovered-${issueId}`,
+        role: "issue_worker",
+        now,
+        ttl_seconds: 600,
+      }),
     }]);
   }
 
