@@ -192,8 +192,9 @@ function startPromptForFinalAssistantText(session: PiSessionAdapter, prompt: str
 }
 
 function extractFinalAssistantText(event: unknown): string | undefined {
-  const value = event as { type?: unknown; messages?: unknown };
+  const value = event as { type?: unknown; messages?: unknown; willRetry?: unknown };
   if (value.type !== "agent_end" || !Array.isArray(value.messages)) return undefined;
+  if (value.willRetry === true) return undefined;
   const assistantMessages = value.messages
     .filter((message): message is { role?: unknown; content?: unknown } => {
       return (message as { role?: unknown }).role === "assistant";

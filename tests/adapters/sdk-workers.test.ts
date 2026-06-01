@@ -511,6 +511,67 @@ test("pi sdk worker rejects missing final assistant text", async () => {
   }), /PI_EMPTY_FINAL_RESPONSE/);
 });
 
+test("pi sdk worker ignores retrying agent_end events before final assistant text", async () => {
+  const worker = new PiSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => ({
+      SessionManager: {
+        create() {
+          return {};
+        },
+      },
+      async createAgentSession() {
+        return {
+          session: {
+            sessionId: "pi-session-retry",
+            subscribe(next: (event: unknown) => void) {
+              this.listener = next;
+              return () => {
+                this.listener = undefined;
+              };
+            },
+            async prompt() {
+              this.listener?.({
+                type: "agent_end",
+                willRetry: true,
+                messages: [],
+              });
+              this.listener?.({
+                type: "agent_end",
+                willRetry: false,
+                messages: [{
+                  role: "assistant",
+                  content: [{ type: "text", text: "final after retry" }],
+                }],
+              });
+            },
+            dispose() {},
+            listener: undefined as ((event: unknown) => void) | undefined,
+          },
+        };
+      },
+    }),
+  });
+
+  const result = await worker.runVerification({
+    pr_number: 1,
+    pr_url: "https://github.test/pull/1",
+    expected_fixture_path: "fixture.json",
+    prompt: "verify",
+    role_name: "pr_verifier",
+    role: {
+      run_mode: "background_child",
+      agent: "review",
+      model: "gpt-5",
+      load_skills: [],
+      timeout_seconds: 5,
+    },
+    timeout_ms: 5_000,
+  });
+
+  assert.equal(result.final_response, "final after retry");
+});
+
 test("pi sdk worker cleans up subscription and session on timeout", async () => {
   let unsubscribeCalls = 0;
   let disposeCalls = 0;
