@@ -1,7 +1,9 @@
 import { commandSpec, type CommandSpec } from "../adapters/platform/process.ts";
+import type { HostCapabilityReport } from "../adapters/host/capabilities.ts";
 import { ArtifactValidationError, validateArtifactPayload } from "../runtime/artifacts.ts";
 import { redactSecrets } from "../runtime/redaction.ts";
 import type { HostAdapter, HostChildRunResult, StartBackgroundChildRequest, StartRootSessionRequest } from "../types/host.ts";
+import type { RoleDefinition } from "../types/workflow.ts";
 import type {
   DomainDriver,
   DomainDriverContext,
@@ -36,7 +38,13 @@ export interface SoftwareDevWorker {
   dispose?(): Promise<void>;
 }
 
-export interface SoftwareDevWorkerInput {
+export interface SoftwareDevWorkerRoleContext {
+  role_name?: string;
+  role?: RoleDefinition;
+  timeout_ms?: number;
+}
+
+export interface SoftwareDevWorkerInput extends SoftwareDevWorkerRoleContext {
   issue_number: number;
   issue_url: string;
   repo: string;
@@ -47,7 +55,7 @@ export interface SoftwareDevWorkerInput {
   prompt: string;
 }
 
-export interface SoftwareDevVerificationInput {
+export interface SoftwareDevVerificationInput extends SoftwareDevWorkerRoleContext {
   pr_number: number;
   pr_url: string;
   expected_fixture_path: string;
@@ -60,6 +68,7 @@ export interface SoftwareDevWorkerResult {
   session_id?: string;
   final_response: string;
   shell_fallbacks: 0;
+  capability_report?: HostCapabilityReport;
 }
 
 export interface SoftwareDevGitHubGateway {
@@ -126,10 +135,25 @@ export class SoftwareDevOperatorActionError extends Error {
 }
 
 export class QueuedHostSessionBridge implements HostAdapter {
-  private readonly queue: Array<{ rootSessionId: string; childRunId: string; sessionId: string }> = [];
-  private pending: { rootSessionId: string; childRunId: string; sessionId: string } | undefined;
+  private readonly queue: Array<{
+    rootSessionId: string;
+    childRunId: string;
+    sessionId: string;
+    capabilityReport?: HostCapabilityReport;
+  }> = [];
+  private pending: {
+    rootSessionId: string;
+    childRunId: string;
+    sessionId: string;
+    capabilityReport?: HostCapabilityReport;
+  } | undefined;
 
-  enqueue(run: { rootSessionId: string; childRunId: string; sessionId: string }): void {
+  enqueue(run: {
+    rootSessionId: string;
+    childRunId: string;
+    sessionId: string;
+    capabilityReport?: HostCapabilityReport;
+  }): void {
     this.queue.push(run);
   }
 
@@ -150,6 +174,7 @@ export class QueuedHostSessionBridge implements HostAdapter {
       status: "running",
       agent: request.role.agent,
       load_skills: request.role.load_skills,
+      capability_report: run.capabilityReport,
     };
   }
 
@@ -233,6 +258,9 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       expectedArtifactFields: ["branch", "commit_sha", "changed_files"],
     });
     const implementation = await this.worker.runImplementation({
+      role_name: input.role.name,
+      role: input.role.definition,
+      timeout_ms: input.role.definition.timeout_seconds * 1000,
       issue_number: input.issue.number,
       issue_url: input.issue.sourceUrl,
       repo: this.repo,
@@ -248,6 +276,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       rootSessionId: implementation.root_session_id,
       childRunId: implementation.child_run_id,
       sessionId: implementation.session_id ?? implementation.child_run_id,
+      capabilityReport: implementation.capability_report,
     });
     return { worktreePath: this.worktreePath, branch: this.branch };
   }
@@ -272,6 +301,9 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       expectedArtifactFields: ["pr_number", "evidence", "status"],
     });
     const verification = await this.worker.runVerification({
+      role_name: input.role.name,
+      role: input.role.definition,
+      timeout_ms: input.role.definition.timeout_seconds * 1000,
       pr_number: pr.number,
       pr_url: pr.html_url,
       expected_fixture_path: this.fixturePath,
@@ -284,6 +316,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       rootSessionId: verification.root_session_id,
       childRunId: verification.child_run_id,
       sessionId: verification.session_id ?? verification.child_run_id,
+      capabilityReport: verification.capability_report,
     });
 
     return {
@@ -443,6 +476,9 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       "- Do not create a second PR.",
     ].join("\n");
     const implementation = await this.worker.runImplementation({
+      role_name: input.role.name,
+      role: input.role.definition,
+      timeout_ms: input.role.definition.timeout_seconds * 1000,
       issue_number: input.issue.number,
       issue_url: input.issue.sourceUrl,
       repo: this.repo,
@@ -458,6 +494,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       rootSessionId: implementation.root_session_id,
       childRunId: implementation.child_run_id,
       sessionId: implementation.session_id ?? implementation.child_run_id,
+      capabilityReport: implementation.capability_report,
     });
 
     const committed = this.worktree
@@ -471,6 +508,9 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       expectedArtifactFields: ["pr_number", "evidence", "status", "merge_conflict_recovery"],
     });
     const verification = await this.worker.runVerification({
+      role_name: input.role.name,
+      role: input.role.definition,
+      timeout_ms: input.role.definition.timeout_seconds * 1000,
       pr_number: prNumber,
       pr_url: prUrl,
       expected_fixture_path: this.fixturePath,
@@ -483,6 +523,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       rootSessionId: verification.root_session_id,
       childRunId: verification.child_run_id,
       sessionId: verification.session_id ?? verification.child_run_id,
+      capabilityReport: verification.capability_report,
     });
   }
 

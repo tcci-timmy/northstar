@@ -281,6 +281,32 @@ test("child run binding explicitly records root session, lease, and stage role",
   });
 });
 
+test("start stage records optional host capability report on child run", () => {
+  const result = applyRuntimeEvents(
+    newIssueSnapshot("42", { lifecycle_state: "claimed", owner_lease: lease }),
+    workflow,
+    [{
+      type: "start_stage",
+      child_run_id: "child-capability-1",
+      session_id: "session-capability-1",
+      at: now,
+      capability_report: {
+        host: "pi",
+        applied: ["model"],
+        defaulted: ["agent"],
+        unsupported: ["load_skills", "mcp_servers"],
+      },
+    }],
+  );
+
+  assert.deepEqual(result.snapshot.runtime_context_json.child_runs?.[0]?.capability_report, {
+    host: "pi",
+    applied: ["model"],
+    defaulted: ["agent"],
+    unsupported: ["load_skills", "mcp_servers"],
+  });
+});
+
 test("child artifact submission records artifact history id on the child run", () => {
   const result = applyRuntimeEvents(
     newIssueSnapshot("artifact-binding-1", {
