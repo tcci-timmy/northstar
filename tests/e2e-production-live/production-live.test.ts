@@ -45,10 +45,11 @@ test("production live E2E clear-skips without live flag", (t) => {
   }
 
   assert.ok(process.env.GITHUB_TOKEN, "GITHUB_TOKEN is required");
-  assert.equal(resolveProductionLiveRepo(process.env), defaultSandboxRepo);
+  assert.equal(resolveProductionLiveRepo(process.env), process.env.NORTHSTAR_LIVE_GITHUB_REPO ?? defaultSandboxRepo);
 });
 
 test("production live harness resolves the configured GitHub repo", () => {
+  assert.equal(resolveProductionLiveRepo({}), defaultSandboxRepo);
   assert.equal(resolveProductionLiveRepo({ NORTHSTAR_LIVE_GITHUB_REPO: "owner/custom-consumer" }), "owner/custom-consumer");
 });
 
