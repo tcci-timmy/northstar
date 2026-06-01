@@ -1,0 +1,56 @@
+workflow:
+  id: issue_to_pr_release
+  version: "1.0"
+  domain: software_development
+  roles:
+    issue_worker:
+      run_mode: background_child
+      agent: build
+      model: gpt-5
+      load_skills:
+        - tdd
+      prompt_template: "Implement {{issue_title}} from {{issue_body}} in {{worktree_path}} on {{branch}} and return {{expected_artifact_fields}}."
+      artifact: worker_result
+      timeout_seconds: 7200
+      retry_policy:
+        max_attempts: 2
+        backoff_seconds:
+          - 30
+          - 120
+    pr_verifier:
+      run_mode: background_child
+      agent: review
+      model: gpt-5
+      load_skills:
+        - review-work
+      artifact: evidence_packet
+      timeout_seconds: 7200
+    release_worker:
+      run_mode: background_child
+      agent: release
+      model: gpt-5
+      load_skills:
+        - git-master
+      artifact: release_result
+      timeout_seconds: 3600
+  stages:
+    implementation:
+      lifecycle_state: running
+      role: issue_worker
+      on_success: verification
+      on_blocked: quarantined
+      on_failed_retryable: implementation
+      on_failed_terminal: failed
+    verification:
+      lifecycle_state: verifying
+      role: pr_verifier
+      on_pass: verified
+      on_success: verified
+      on_fail_retryable: implementation
+      on_fail_terminal: failed
+    release:
+      lifecycle_state: release_pending
+      role: release_worker
+      on_success: completed
+      on_blocked_transient: verified
+      on_failed_terminal: failed

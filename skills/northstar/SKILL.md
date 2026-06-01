@@ -1,0 +1,269 @@
+---
+name: northstar
+description: Operate Northstar from a consumer repository: bootstrap config, run doctor checks, watch ready issues, operate one issue, observe progress, recover stuck issues, and sync this skill globally.
+---
+
+# Northstar Global Skill
+
+Use this skill when the user asks to set up, operate, observe, or recover Northstar in a consumer repository.
+
+## Phase Command Model
+
+Northstar uses **phase workflow first**. Prefer these phase commands over low-level CLI names:
+
+| Command | Purpose |
+| --- | --- |
+| `/northstar-plan` | Interactive planning entrypoint for grill, spec, implementation plan, and issue generation. |
+| `/northstar-setup` | Initialize or validate consumer repo config, credentials, Project viewer, and runtime prerequisites. |
+| `/northstar-execute` | Guided auto execution of ready issues through watch or a single-issue flow. |
+| `/northstar-observe` | Inspect runtime, GitHub issue/PR, Project viewer, and progress evidence. |
+| `/northstar-recover` | Diagnose and repair runtime, GitHub, and Project inconsistencies using aggressive recovery with guards. |
+| `/northstar-report` | Produce a project completion report with issue, PR, merge, verification, and recovery evidence. |
+
+Common aliases:
+
+- `/northstar-init` maps to `/northstar-setup`.
+- `/northstar-watch` maps to `/northstar-execute`.
+- `/northstar-status` maps to `/northstar-observe`.
+- `/northstar-recovery` maps to `/northstar-recover`.
+
+Planning aliases:
+
+- `/northstar-grill` maps to `/northstar-plan` grill mode.
+- `/northstar-to-spec` maps to `/northstar-plan` spec mode.
+- `/northstar-to-plan` maps to `/northstar-plan` implementation-plan mode.
+- `/northstar-to-issues` maps to `/northstar-plan` issue-table mode.
+
+`/northstar-execute` must use Guided auto by default: show the issue queue, dependency order, workflow, role, host adapter, release mode, and expected effects before starting watch.
+
+## Core Rules
+
+- Treat the current directory as the consumer repository unless the user gives another path.
+- Do not write `.northstar.yaml` until the user confirms the generated draft.
+- Do not create or modify GitHub Projects, fields, or views until the user confirms.
+- Do not write secrets to config, docs, logs, SQLite history, worker prompts, Project fields, issue comments, or PR comments.
+- Use Northstar CLI through an explicit `--config` path.
+- Prefer the local Northstar repository discovered by `NORTHSTAR_ROOT` or doctor checks.
+- Use package or `npx northstar` mode only when configured or when local mode is unavailable and the user confirms.
+- Use safety-gated recovery. Low-risk inspect/reconcile actions may run automatically; medium/high-risk actions require confirmation.
+- When the user asks to guide a project from zero to completion, use the Interactive Ask-Question Workflow.
+
+## Natural Language Intents
+
+- "Set up this repo for Northstar."
+- "Setup this repo for Northstar."
+- "Check whether Northstar can run here."
+- "Start watching ready issues."
+- "Run issue #123."
+- "Inspect issue #123."
+- "Release issue #123."
+- "Plan issues from this spec and implementation plan."
+- "Show Northstar progress."
+- "Show Northstar status."
+- "Recover issue #123."
+- "Recover stuck issues."
+- "Open the Northstar Project viewer."
+- "Sync the Northstar skill globally."
+- "Guide me through a new Northstar project."
+- "Use questions to run Northstar from init to completion."
+
+## Workflows
+
+### Interactive Ask-Question Workflow
+
+Use this when the user wants an interactive Northstar automation flow for a consumer repo. Ask one short multiple-choice question at a time and wait for the user's answer before continuing. Do not perform file, GitHub, Project, issue, PR, or release mutations until the step explicitly reaches a confirmation gate.
+
+After each answer:
+
+1. Record the selected option in the working summary.
+2. Run only read-only discovery needed for the next question.
+3. State the next action and ask the next question.
+
+#### Step 1: Project Entry
+
+Ask:
+
+`What should Northstar do with this project?`
+
+- A. Initialize a new consumer repo
+- B. Check an existing repo
+- C. Take over existing GitHub issues
+
+Read-only actions after the answer: run doctor/preflight, detect git root, GitHub remote, default branch, and existing `.northstar.yaml`.
+
+#### Step 2: Project Type
+
+Ask:
+
+`What kind of project should this workflow produce or maintain?`
+
+- A. Web app
+- B. Library or backend
+- C. Documentation or automation
+- D. Other software-development project
+
+Use `software_development` / `issue_to_pr_release` unless the user explicitly asks for a deferred domain. If they choose a deferred domain such as content creation or office automation, explain that the domain slot is recognized but the production driver is not implemented yet.
+
+#### Step 3: GitHub Repository
+
+Ask:
+
+`How should Northstar connect to GitHub?`
+
+- A. Use the existing GitHub remote
+- B. Create a new GitHub repo
+- C. Local-only draft setup for now
+
+GitHub Mutation Gate: before creating a repo or labels, show the exact repo owner/name, default branch, and command plan. Wait for explicit confirmation.
+
+#### Step 4: Project Viewer
+
+Ask:
+
+`How should progress be shown in GitHub Projects?`
+
+- A. Create or update GitHub Project viewer
+- B. Use an existing Project
+- C. Disable Project viewer for now
+
+If enabled, plan fields and views before mutation. Required fields are `Status`, `Northstar Lifecycle`, `Current Stage`, `Northstar PR`, `Northstar Merge SHA`, `Last Error`, `Retry Count`, and `Blocked By`. Required views are `Northstar Board`, `Active Runs`, `Blocked Recovery`, and `Release Evidence`.
+
+If the GitHub Project field API works but the Project view API is unavailable or incomplete, use Chrome automation to operate the GitHub UI after the user confirms the Project mutation plan. Do not tell the user to create the views manually. Use the logged-in browser session, keep secrets out of screenshots/logs, and verify the visible Project UI after each view is created or updated.
+
+#### Step 5: Issue Source
+
+Ask:
+
+`How should Northstar create or select work items?`
+
+- A. Generate issues from a spec and implementation plan
+- B. Use existing GitHub issues with `northstar:ready`
+- C. Manually draft the first batch of issues
+
+For generated issues, dry-run first. Show issue titles, dependency markers, acceptance criteria, quantitative metrics, and secret-scan results. GitHub Mutation Gate: only create issues after explicit confirmation.
+
+#### Step 6: Scheduling
+
+Ask:
+
+`How should issues be scheduled?`
+
+- A. Single issue first
+- B. Sequential dependency flow
+- C. Parallel flow
+- D. Mixed dependency graph
+
+For parallel or mixed scheduling, confirm `runtime.development_capacity` and dependency ordering. Never dispatch dependency-blocked issues.
+
+#### Step 7: Execution Mode
+
+Ask:
+
+`How should Northstar execute the work?`
+
+- A. Manual one-issue run
+- B. Watch daemon auto-runs northstar:ready
+- C. Dry-run only
+
+Configuration Gate: write `.northstar.yaml` only after the user confirms the draft. Execution Gate: before starting `watch`, `start`, `reconcile`, or `release`, show the exact `northstar` command argv and expected effects.
+
+#### Step 8: Monitoring
+
+Ask:
+
+`How should I report progress while Northstar runs?`
+
+- A. Concise status updates only
+- B. Detailed issue/PR/Project table
+- C. Browser-verified Project viewer monitoring
+
+Progress reports must include active issues, lifecycle, GitHub Project `Status`, `Northstar Lifecycle`, current stage, PR URL, merge SHA, blockers, retryable failures, and next action. Use browser verification when the user wants viewer confirmation.
+
+#### Step 9: Recovery Policy
+
+Ask:
+
+`How should Northstar handle abnormal execution?`
+
+- A. Auto-run low-risk reconcile and ask for risky actions
+- B. Ask before every recovery action
+- C. Stop immediately and report diagnostics
+
+Classify failures as stale lock, expired lease, SDK failure, git push or PR failure, merge conflict, Project projection mismatch, browser/UAT failure, quarantined, or failed. Recovery Gate: medium/high-risk actions require explicit confirmation.
+
+#### Step 10: Completion Report
+
+Ask:
+
+`What completion report do you need?`
+
+- A. Short summary
+- B. Full audit report
+- C. Training-manual style report
+
+Final reports must include repo URL, Project URL when enabled, issue URLs, PR URLs, merge SHAs, dependency order, browser/UAT evidence when applicable, recovery actions, unresolved blockers, and recommended next steps.
+
+### Bootstrap
+
+1. Run doctor checks.
+2. Detect git root, GitHub remote, default branch, and existing `.northstar.yaml`.
+3. Render a config draft with `runtime.auto_release: true`, `runtime.host_adapter: codex`, and `github.project.enabled: false`.
+4. Plan labels and Project fields/views.
+5. Show the draft summary, label plan, Project plan, and doctor command argv arrays.
+6. Ask before writing `.northstar.yaml`.
+7. Ask separately before creating or mutating Project fields/views.
+
+### Operate
+
+Map issue operations to Northstar CLI command plans:
+
+- `intake`
+- `start`
+- `reconcile`
+- `release`
+- `inspect`
+- `watch`
+- `run` maps to `watch`
+- `status` maps to `inspect --summary`
+- `recover` maps to `repair-runtime`
+
+### Plan Issues
+
+1. Read the design spec and implementation plan named by the user.
+2. Generate issue drafts with the Spec-To-Issues intake helper in `dry-run` mode by default.
+3. Review generated titles, source spec/plan paths, dependency markers, acceptance criteria, quantitative metrics, required tests, and secret-scan results.
+4. Ask for explicit confirmation before `apply`; only proceed when `confirmed === true`.
+5. Stop before mutation if the dependency graph has a cycle or generated issue content contains secret-shaped values.
+
+### Recover
+
+1. Inspect runtime and GitHub state.
+2. Diagnose stuck state.
+3. Produce recovery options for stale locks, merge conflicts, failed or quarantined issues, stale branches or PRs, and Project projection failures.
+4. Ask before medium or high-risk actions.
+
+### Status
+
+1. Read runtime status, GitHub issue/PR status, and Project status.
+2. Summarize active issues, quarantined issues, stale locks, ready issues, open PRs, Project mismatches, blocked items, and release evidence.
+3. Keep the report read-only.
+
+### Project Viewer
+
+Project viewer setup uses `Northstar Lifecycle`, `Status`, `PR URL`, `Merge SHA`, `Current Stage`, `Last Error`, `Retry Count`, and `Blocked By`.
+
+Required views:
+
+- `Northstar Board` grouped by `Status`.
+- `Active Runs` filtered to active `Status` values.
+- `Blocked Recovery` filtered to blocked and failed items.
+- `Release Evidence` showing `PR URL` and `Merge SHA`.
+- `Completed` filtered to done items.
+
+When Project view APIs are unavailable, the skill must use Chrome automation to create and verify the views in the GitHub UI. Browser Verification Gate: before considering Project setup complete, inspect the browser-visible Project viewer and confirm these exact views:
+
+- Northstar Board: board layout grouped by Status.
+- Active Runs: table layout filtered to Status In Progress, In Review, Ready to Release, or Releasing.
+- Blocked Recovery: table layout filtered to Status Blocked or Failed.
+- Release Evidence: table layout showing Merge SHA and PR URL.
+- Completed: table layout filtered to Status Done.
