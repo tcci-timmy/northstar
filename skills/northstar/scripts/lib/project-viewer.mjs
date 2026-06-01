@@ -2,12 +2,12 @@ export const northstarProjectFields = [
   {
     name: "Northstar Lifecycle",
     type: "single_select",
-    options: ["ready", "running", "verifying", "verified", "release_pending", "completed", "failed", "quarantined"],
+    options: ["ready", "running", "verifying", "verified", "release_pending", "completed", "cancelled", "failed", "quarantined"],
   },
   {
     name: "Status",
     type: "single_select",
-    options: ["Todo", "In Progress", "In Review", "Ready to Release", "Releasing", "Done", "Failed", "Blocked"],
+    options: ["Todo", "In Progress", "In Review", "Ready to Release", "Releasing", "Done", "Cancelled", "Failed", "Blocked"],
   },
   {
     name: "PR URL",

@@ -12,7 +12,7 @@ import type { WorkflowDefinition } from "../types/workflow.ts";
 import { ArtifactValidationError, artifactRejectionHistory, validateArtifactPayload } from "./artifacts.ts";
 
 export const activeLifecycleStates = ["claimed", "running", "verifying", "release_pending"];
-export const terminalLifecycleStates = ["completed", "failed", "quarantined"];
+export const terminalLifecycleStates = ["completed", "cancelled", "failed", "quarantined"];
 
 export type RuntimeEvent =
   | { type: "claim_owner_lease"; lease: OwnerLease }
@@ -43,6 +43,14 @@ export type RuntimeEvent =
       branch?: string;
       head_commit?: string;
       merge_sha: string;
+    }
+  | {
+      type: "external_issue_closed_detected";
+      at: string;
+      issue_number?: number;
+      state_reason?: string;
+      closed_at?: string;
+      labels?: string[];
     }
   | { type: "effect_result"; effect_type: string; status: "failed"; last_error: string; next_retry_at: string }
   | { type: "resume_quarantined"; lease?: OwnerLease; host_liveness?: "live" | "missing" | "unknown" }
@@ -142,7 +150,7 @@ export function isLifecycleState(value: unknown): value is LifecycleState {
   return typeof value === "string" && lifecycleStates.includes(value);
 }
 
-export function isTerminalLifecycleState(value: unknown): value is "completed" | "failed" | "quarantined" {
+export function isTerminalLifecycleState(value: unknown): value is "completed" | "cancelled" | "failed" | "quarantined" {
   return typeof value === "string" && terminalLifecycleStates.includes(value);
 }
 
@@ -209,6 +217,9 @@ function applyRuntimeEvent(
       return;
     case "external_merge_detected":
       recordExternalMergeDetected(result, event);
+      return;
+    case "external_issue_closed_detected":
+      recordExternalIssueClosedDetected(result, event);
       return;
     case "effect_result":
       recordEffectResult(result, event);
@@ -445,6 +456,30 @@ function recordExternalMergeDetected(
   });
 }
 
+function recordExternalIssueClosedDetected(
+  result: StateMachineResult,
+  event: Extract<RuntimeEvent, { type: "external_issue_closed_detected" }>,
+): void {
+  result.snapshot.lifecycle_state = "cancelled";
+  result.snapshot.runtime_context_json.github_issue_state = {
+    state: "closed",
+    ...(event.issue_number === undefined ? {} : { issue_number: event.issue_number }),
+    ...(event.state_reason === undefined ? {} : { state_reason: event.state_reason }),
+    ...(event.closed_at === undefined ? {} : { closed_at: event.closed_at }),
+    ...(event.labels === undefined ? {} : { labels: event.labels }),
+  };
+  normalizeTerminalRuntime(result.snapshot);
+  appendHistory(result, "external_issue_closed_detected", {
+    state: "closed",
+    target_lifecycle: "cancelled",
+    ...(event.issue_number === undefined ? {} : { issue_number: event.issue_number }),
+    ...(event.state_reason === undefined ? {} : { state_reason: event.state_reason }),
+    ...(event.closed_at === undefined ? {} : { closed_at: event.closed_at }),
+    ...(event.labels === undefined ? {} : { labels: event.labels }),
+    at: event.at,
+  });
+}
+
 function recordEffectResult(
   result: StateMachineResult,
   event: Extract<RuntimeEvent, { type: "effect_result" }>,
@@ -580,9 +615,9 @@ function applyTransitionTarget(snapshot: IssueSnapshot, workflow: WorkflowDefini
   }
 }
 
-function childStatusForTerminal(state: "completed" | "failed" | "quarantined") {
+function childStatusForTerminal(state: "completed" | "cancelled" | "failed" | "quarantined") {
   if (state === "completed") return "succeeded";
-  if (state === "quarantined") return "blocked";
+  if (state === "quarantined" || state === "cancelled") return "blocked";
   return "failed";
 }
 

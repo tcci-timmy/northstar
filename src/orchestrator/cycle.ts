@@ -30,6 +30,7 @@ export function createProductionOrchestrator(options: {
   projectId?: string;
   progress?: ProductionProgressReporter;
   externalCompletionEnabled?: boolean;
+  issueSource?: ProductionIssueSource;
 }) {
   const workflow = loadWorkflow(options.workflowPath);
   const manual = emptyManualCliMetrics();
@@ -66,6 +67,24 @@ export function createProductionOrchestrator(options: {
 
     async startIssue(input: { issueId: string }) {
       const snapshot = options.store.getIssue(input.issueId);
+      const externallyClosed = await reconcileExternalIssueClosedIfAvailable({
+        snapshot,
+        store: options.store,
+        workflow,
+        issueSource: options.issueSource,
+        now: options.now(),
+        progress: options.progress,
+      });
+      if (externallyClosed) {
+        await syncIssueProgress(options.observability, externallyClosed.snapshot, options.now(), "External GitHub issue is closed");
+        await syncProjectProjection(options.observability, manual, options.store, externallyClosed.snapshot, workflow, options.projectId, {
+          persistSyncedMarker: true,
+          persistRetryMarker: true,
+          now: options.now(),
+          progress: options.progress,
+        });
+        return externallyClosed.snapshot;
+      }
       const externallyCompleted = options.externalCompletionEnabled === false
         ? undefined
         : await reconcileExternalCompletionIfAvailable({
@@ -392,7 +411,21 @@ export function createProductionOrchestrator(options: {
     },
 
     async runCycle(input: { autoRelease: boolean; maxStarts: number }) {
-      const allIssues = options.store.listAllIssuesForTests();
+      let allIssues = options.store.listAllIssuesForTests();
+      const closedReadyReconciled = await reconcileClosedReadyIssuesBeforeScheduling({
+        snapshots: allIssues,
+        store: options.store,
+        workflow,
+        issueSource: options.issueSource,
+        observability: options.observability,
+        metrics: manual,
+        projectId: options.projectId,
+        now: options.now(),
+        progress: options.progress,
+      });
+      if (closedReadyReconciled) {
+        allIssues = options.store.listAllIssuesForTests();
+      }
       const active = allIssues.filter((snapshot) =>
         ["ready", "running", "verifying", "verified", "release_pending"].includes(snapshot.lifecycle_state)
       );
@@ -495,6 +528,16 @@ export interface ProductionObservability {
     releaseReadiness?: string;
   }): Promise<void>;
   syncProjectFields?(input: { issueNumber: number; lifecycleState: string; projectId?: string; fields?: Record<string, unknown> }): Promise<unknown>;
+}
+
+export interface ProductionIssueSource {
+  readIssueState(issueNumber: number): Promise<{
+    number: number;
+    state: "open" | "closed" | string;
+    stateReason?: string | null;
+    closedAt?: string | null;
+    labels?: string[];
+  }>;
 }
 
 export interface ProductionProgressEvent {
@@ -669,6 +712,77 @@ async function reconcileExternalCompletionIfAvailable(input: {
     issue_number: issueNumberFromSnapshot(result.snapshot),
     lifecycle_state: result.snapshot.lifecycle_state,
     message: "Issue completed by external merged PR recovery",
+  });
+  return { snapshot: result.snapshot };
+}
+
+async function reconcileClosedReadyIssuesBeforeScheduling(input: {
+  snapshots: IssueSnapshot[];
+  store: SqliteControlPlaneStore;
+  workflow: WorkflowDefinition;
+  issueSource?: ProductionIssueSource;
+  observability?: ProductionObservability;
+  metrics: ReturnType<typeof emptyManualCliMetrics>;
+  projectId?: string;
+  now: string;
+  progress?: ProductionProgressReporter;
+}): Promise<boolean> {
+  let reconciled = false;
+  for (const snapshot of input.snapshots) {
+    if (snapshot.lifecycle_state !== "ready") continue;
+    const closed = await reconcileExternalIssueClosedIfAvailable({
+      snapshot,
+      store: input.store,
+      workflow: input.workflow,
+      issueSource: input.issueSource,
+      now: input.now,
+      progress: input.progress,
+    });
+    if (!closed) continue;
+    reconciled = true;
+    await syncIssueProgress(input.observability, closed.snapshot, input.now, "External GitHub issue is closed");
+    await syncProjectProjection(input.observability, input.metrics, input.store, closed.snapshot, input.workflow, input.projectId, {
+      persistSyncedMarker: true,
+      persistRetryMarker: true,
+      now: input.now,
+      progress: input.progress,
+    });
+  }
+  return reconciled;
+}
+
+async function reconcileExternalIssueClosedIfAvailable(input: {
+  snapshot: IssueSnapshot;
+  store: SqliteControlPlaneStore;
+  workflow: WorkflowDefinition;
+  issueSource?: ProductionIssueSource;
+  now: string;
+  progress?: ProductionProgressReporter;
+}): Promise<{ snapshot: IssueSnapshot } | undefined> {
+  if (!input.issueSource || input.snapshot.lifecycle_state === "completed" || input.snapshot.lifecycle_state === "cancelled") {
+    return undefined;
+  }
+  const issueNumber = issueNumberFromSnapshot(input.snapshot);
+  if (!Number.isInteger(issueNumber) || issueNumber <= 0) return undefined;
+
+  const sourceState = await input.issueSource.readIssueState(issueNumber);
+  if (String(sourceState.state).toLowerCase() !== "closed") return undefined;
+
+  const result = applyRuntimeEvents(input.snapshot, input.workflow, [{
+    type: "external_issue_closed_detected",
+    issue_number: issueNumber,
+    ...(sourceState.stateReason === undefined || sourceState.stateReason === null ? {} : { state_reason: sourceState.stateReason }),
+    ...(sourceState.closedAt === undefined || sourceState.closedAt === null ? {} : { closed_at: sourceState.closedAt }),
+    ...(sourceState.labels === undefined ? {} : { labels: sourceState.labels }),
+    at: input.now,
+  }]);
+  input.store.appendHistoryBatchAndUpdateSnapshot(input.snapshot.issue_id, result.history, result.snapshot);
+  await emitProgress(input.progress, {
+    event: "external_issue_closed_detected",
+    issue_id: result.snapshot.issue_id,
+    issue_number: issueNumber,
+    lifecycle_state: result.snapshot.lifecycle_state,
+    message: `GitHub issue #${issueNumber} is closed`,
   });
   return { snapshot: result.snapshot };
 }
@@ -904,7 +1018,7 @@ function persistProjectProjectionRetryMarker(
 }
 
 function terminalProjectProjectionNeeded(store: SqliteControlPlaneStore, snapshot: IssueSnapshot, now: string): boolean {
-  if (!["completed", "failed", "quarantined"].includes(snapshot.lifecycle_state)) return false;
+  if (!["completed", "cancelled", "failed", "quarantined"].includes(snapshot.lifecycle_state)) return false;
   const history = store.listHistory(snapshot.issue_id);
   if (history.some((entry) =>
     entry.event_type === "project_projection_synced" &&
@@ -1017,7 +1131,7 @@ function currentStageName(snapshot: { runtime_context_json: { stage_cursor?: str
 }
 
 function projectCurrentStageForSnapshot(snapshot: IssueSnapshot, workflow: WorkflowDefinition): string {
-  if (snapshot.lifecycle_state === "completed" || snapshot.lifecycle_state === "failed" || snapshot.lifecycle_state === "quarantined") {
+  if (snapshot.lifecycle_state === "completed" || snapshot.lifecycle_state === "cancelled" || snapshot.lifecycle_state === "failed" || snapshot.lifecycle_state === "quarantined") {
     return snapshot.lifecycle_state;
   }
   return currentStageName(snapshot, workflow);

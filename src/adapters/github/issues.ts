@@ -7,6 +7,9 @@ export interface GitHubReadyIssue {
   body: string;
   sourceUrl: string;
   labels: string[];
+  state?: "open" | "closed" | string;
+  stateReason?: string | null;
+  closedAt?: string | null;
   dependencies: number[];
   dependencyDiscovery: DependencyDiscovery;
 }
@@ -26,6 +29,9 @@ interface GitHubApiIssue {
   title: string;
   body?: string | null;
   html_url: string;
+  state?: string;
+  state_reason?: string | null;
+  closed_at?: string | null;
   labels: Array<{ name: string }>;
   pull_request?: unknown;
 }
@@ -61,6 +67,23 @@ export class GitHubIssueIntakeAdapter {
     return await this.enrichIssueDependencies(this.normalize(await this.request<GitHubApiIssue>(`/issues/${number}`)));
   }
 
+  async readIssueState(number: number): Promise<{
+    number: number;
+    state: "open" | "closed" | string;
+    stateReason?: string | null;
+    closedAt?: string | null;
+    labels: string[];
+  }> {
+    const issue = await this.request<GitHubApiIssue>(`/issues/${number}`);
+    return {
+      number: issue.number,
+      state: issue.state ?? "open",
+      ...(issue.state_reason === undefined ? {} : { stateReason: issue.state_reason }),
+      ...(issue.closed_at === undefined ? {} : { closedAt: issue.closed_at }),
+      labels: issue.labels.map((label) => label.name),
+    };
+  }
+
   private normalize(item: GitHubApiIssue): GitHubReadyIssue {
     const body = item.body ?? "";
     const markerDependencies = parseIssueDependencies(body);
@@ -71,6 +94,9 @@ export class GitHubIssueIntakeAdapter {
       body,
       sourceUrl: item.html_url,
       labels: item.labels.map((label) => label.name),
+      ...(item.state === undefined ? {} : { state: item.state }),
+      ...(item.state_reason === undefined ? {} : { stateReason: item.state_reason }),
+      ...(item.closed_at === undefined ? {} : { closedAt: item.closed_at }),
       dependencies: markerDependencies,
       dependencyDiscovery: {
         markerDependencies,

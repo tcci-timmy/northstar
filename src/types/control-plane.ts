@@ -6,6 +6,7 @@ export const lifecycleStates = [
   "verified",
   "release_pending",
   "completed",
+  "cancelled",
   "failed",
   "quarantined",
 ];
@@ -18,6 +19,7 @@ export type LifecycleState =
   | "verified"
   | "release_pending"
   | "completed"
+  | "cancelled"
   | "failed"
   | "quarantined";
 

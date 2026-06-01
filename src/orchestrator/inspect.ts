@@ -60,11 +60,11 @@ export function inspectIssueSnapshot(snapshot: IssueSnapshot, history: HistoryEn
 }
 
 function isTerminal(state: string): boolean {
-  return state === "completed" || state === "failed" || state === "quarantined";
+  return state === "completed" || state === "cancelled" || state === "failed" || state === "quarantined";
 }
 
 function terminalChildRuns(childRuns: NonNullable<IssueSnapshot["runtime_context_json"]["child_runs"]>, state: string) {
-  const terminalStatus = state === "completed" ? "succeeded" : state === "quarantined" ? "blocked" : "failed";
+  const terminalStatus = state === "completed" ? "succeeded" : state === "quarantined" || state === "cancelled" ? "blocked" : "failed";
   return childRuns.map((run) =>
     run.status === "running" || run.status === "queued"
       ? { ...run, status: terminalStatus }
@@ -76,7 +76,7 @@ function nextAction(state: string): string {
   if (state === "ready") return "start";
   if (state === "running" || state === "verifying") return "reconcile";
   if (state === "verified") return "release";
-  if (state === "completed") return "none";
+  if (state === "completed" || state === "cancelled") return "none";
   return "inspect_history";
 }
 

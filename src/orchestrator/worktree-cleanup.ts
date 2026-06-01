@@ -225,7 +225,7 @@ export function isManagedWorktreePath(root: string, path: string, pathImpl: Path
 }
 
 function isCleanupLifecycle(value: IssueSnapshot["lifecycle_state"]): boolean {
-  return value === "completed" || value === "failed" || value === "quarantined";
+  return value === "completed" || value === "cancelled" || value === "failed" || value === "quarantined";
 }
 
 function archiveTimestamp(now: string): string {

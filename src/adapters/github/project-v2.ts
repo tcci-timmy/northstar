@@ -9,6 +9,7 @@ export const lifecycleStatusByState: Record<LifecycleState, string> = {
   verified: "Ready to Release",
   release_pending: "Releasing",
   completed: "Done",
+  cancelled: "Cancelled",
   failed: "Failed",
   quarantined: "Blocked",
 };

@@ -344,6 +344,48 @@ test("active lifecycle states are stable", () => {
   assert.deepEqual(activeLifecycleStates, ["claimed", "running", "verifying", "release_pending"]);
 });
 
+test("external closed GitHub issue becomes cancelled terminal runtime", () => {
+  const result = applyRuntimeEvents(
+    newIssueSnapshot("github:13", {
+      lifecycle_state: "ready",
+      stage_cursor: "implementation",
+      current_session_id: "stale-session",
+      child_runs: [{
+        child_run_id: "child-1",
+        lease_id: "lease-1",
+        root_session_id: "root-1",
+        role: "issue_worker",
+        status: "running",
+        session_id: "session-1",
+        started_at: now,
+        last_seen_at: now,
+      }],
+    }),
+    workflow,
+    [{
+      type: "external_issue_closed_detected",
+      issue_number: 13,
+      state_reason: "not_planned",
+      closed_at: "2026-06-01T11:48:12Z",
+      labels: ["northstar:ready"],
+      at: now,
+    }],
+  );
+
+  assert.equal(result.snapshot.lifecycle_state, "cancelled");
+  assert.equal(result.snapshot.current_session_id, undefined);
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, undefined);
+  assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.status, "blocked");
+  assert.deepEqual(result.snapshot.runtime_context_json.github_issue_state, {
+    state: "closed",
+    issue_number: 13,
+    state_reason: "not_planned",
+    closed_at: "2026-06-01T11:48:12Z",
+    labels: ["northstar:ready"],
+  });
+  assert.equal(result.history.at(-1)?.event_type, "external_issue_closed_detected");
+});
+
 test("active issue without lease reports invariant violation", () => {
   const violations = inspectInvariantViolations(newIssueSnapshot("26", { lifecycle_state: "running" }), now);
 

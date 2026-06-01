@@ -147,6 +147,106 @@ test("production orchestrator syncs Project fields at each lifecycle transition"
   }
 });
 
+test("production watch reconciles externally closed ready issues before scheduling new work", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-closed-ready-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ issueNumber: number; lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-01T12:30:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      issueSource: new FakeIssueSourceState({
+        13: { state: "closed", stateReason: "not_planned", closedAt: "2026-06-01T11:48:12Z" },
+        14: { state: "closed", stateReason: "not_planned", closedAt: "2026-06-01T11:48:17Z" },
+        16: { state: "open" },
+      }),
+    });
+
+    for (const issue of [
+      { issueNumber: 13, title: "Closed feature 1" },
+      { issueNumber: 14, title: "Closed feature 2" },
+      { issueNumber: 16, title: "Open replacement" },
+    ]) {
+      await orchestrator.intakeIssue({
+        ...issue,
+        body: "Body",
+        sourceUrl: `https://github.test/owner/repo/issues/${issue.issueNumber}`,
+        labels: ["northstar:ready"],
+      });
+    }
+
+    const cycle = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    const history13 = store.listHistory("github:13").map((entry) => entry.event_type);
+    const history14 = store.listHistory("github:14").map((entry) => entry.event_type);
+
+    assert.equal(cycle.effectsStarted, 1);
+    assert.equal(store.getIssue("github:13").lifecycle_state, "cancelled");
+    assert.equal(store.getIssue("github:14").lifecycle_state, "cancelled");
+    assert.equal(store.getIssue("github:16").lifecycle_state, "running");
+    assert.equal(history13.includes("external_issue_closed_detected"), true);
+    assert.equal(history14.includes("external_issue_closed_detected"), true);
+    assert.equal(projectSyncs.find((sync) => sync.issueNumber === 13 && sync.lifecycleState === "cancelled")?.fields?.Status, "Cancelled");
+    assert.equal(projectSyncs.find((sync) => sync.issueNumber === 14 && sync.lifecycleState === "cancelled")?.fields?.["Current Stage"], "cancelled");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("production startIssue refuses to dispatch a GitHub issue closed after intake", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-start-closed-ready-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new ThrowingHost(),
+      domain: new ThrowingDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-01T12:31:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      issueSource: new FakeIssueSourceState({
+        13: { state: "closed", stateReason: "not_planned", closedAt: "2026-06-01T11:48:12Z" },
+      }),
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 13,
+      title: "Closed after intake",
+      body: "Body",
+      sourceUrl: "https://github.test/owner/repo/issues/13",
+      labels: ["northstar:ready"],
+    });
+
+    const snapshot = await orchestrator.startIssue({ issueId: "github:13" });
+    const history = store.listHistory("github:13").map((entry) => entry.event_type);
+
+    assert.equal(snapshot.lifecycle_state, "cancelled");
+    assert.equal(store.getIssue("github:13").current_session_id, undefined);
+    assert.equal(history.includes("external_issue_closed_detected"), true);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("production orchestrator emits progress before long worker work finishes", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-watch-progress-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
@@ -936,6 +1036,30 @@ class ExternallyCompletedDomainDriver extends ThrowingDomainDriver {
       branch: "northstar/issue-53",
       commitSha: "external-head-99",
       mergeSha: "external-merge-99",
+    };
+  }
+}
+
+class FakeIssueSourceState {
+  private readonly states: Record<number, {
+    state: "open" | "closed";
+    stateReason?: string;
+    closedAt?: string;
+  }>;
+
+  constructor(states: Record<number, {
+    state: "open" | "closed";
+    stateReason?: string;
+    closedAt?: string;
+  }>) {
+    this.states = states;
+  }
+
+  async readIssueState(issueNumber: number) {
+    return {
+      number: issueNumber,
+      labels: ["northstar:ready"],
+      ...(this.states[issueNumber] ?? { state: "open" as const }),
     };
   }
 }

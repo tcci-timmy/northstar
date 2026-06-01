@@ -31,12 +31,12 @@ test("northstar project viewer includes exact monitoring fields from product har
   assert.deepEqual(fieldsByName.get("Northstar Lifecycle"), {
     name: "Northstar Lifecycle",
     type: "single_select",
-    options: ["ready", "running", "verifying", "verified", "release_pending", "completed", "failed", "quarantined"],
+    options: ["ready", "running", "verifying", "verified", "release_pending", "completed", "cancelled", "failed", "quarantined"],
   });
   assert.deepEqual(fieldsByName.get("Status"), {
     name: "Status",
     type: "single_select",
-    options: ["Todo", "In Progress", "In Review", "Ready to Release", "Releasing", "Done", "Failed", "Blocked"],
+    options: ["Todo", "In Progress", "In Review", "Ready to Release", "Releasing", "Done", "Cancelled", "Failed", "Blocked"],
   });
 
   for (const [name, type] of [
