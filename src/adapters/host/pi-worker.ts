@@ -50,11 +50,18 @@ export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
       ...(modelResolution.model ? { model: modelResolution.model } : {}),
     });
     const session = adaptPiSession(result);
-    const finalResponse = await withTimeout(
-      promptForFinalAssistantText(session, input.prompt),
-      timeoutMs,
-      `PI_CREDENTIAL_MISSING: Pi ${role} worker timed out or could not authenticate`,
-    );
+    const promptRun = startPromptForFinalAssistantText(session, input.prompt);
+    let finalResponse: string;
+    try {
+      finalResponse = await withTimeout(
+        promptRun.promise,
+        timeoutMs,
+        `PI_CREDENTIAL_MISSING: Pi ${role} worker timed out or could not authenticate`,
+        promptRun.cleanup,
+      );
+    } finally {
+      promptRun.cleanup();
+    }
     if (!finalResponse) {
       throw new Error("PI_EMPTY_FINAL_RESPONSE: Pi worker did not produce final assistant text");
     }
@@ -136,7 +143,13 @@ function resolvePiModel(
     return { defaulted: ["model"], applied: [], unsupported: [] };
   }
 
+  if (sdk.ModelRegistry && typeof sdk.ModelRegistry.create !== "function") {
+    throw new Error("HOST_SDK_CONFIG_INVALID: Pi SDK ModelRegistry missing create");
+  }
   const registry = sdk.ModelRegistry?.create();
+  if (registry && typeof registry.find !== "function") {
+    throw new Error("HOST_SDK_CONFIG_INVALID: Pi SDK ModelRegistry missing find");
+  }
   const model = registry?.find(reference.provider, reference.modelId);
   if (model) {
     return { model, applied: ["model"], defaulted: [], unsupported: [] };
@@ -144,20 +157,37 @@ function resolvePiModel(
   return { applied: [], defaulted: [], unsupported: ["model"] };
 }
 
-async function promptForFinalAssistantText(session: PiSessionAdapter, prompt: string): Promise<string> {
+function startPromptForFinalAssistantText(session: PiSessionAdapter, prompt: string): {
+  promise: Promise<string>;
+  cleanup: () => void;
+} {
   let unsubscribe: (() => void) | undefined;
-  try {
-    const finalText = new Promise<string>((resolve) => {
-      unsubscribe = session.subscribe((event) => {
-        const text = extractFinalAssistantText(event);
-        if (text !== undefined) resolve(text);
-      });
-    });
-    await session.prompt(prompt);
-    return await finalText;
-  } finally {
+  let cleanedUp = false;
+  const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
     unsubscribe?.();
     session.dispose();
+  };
+  try {
+    let resolveFinalText: (text: string) => void = () => {};
+    const finalText = new Promise<string>((resolve) => {
+      resolveFinalText = resolve;
+    });
+    unsubscribe = session.subscribe((event) => {
+      const text = extractFinalAssistantText(event);
+      if (text !== undefined) resolveFinalText(text);
+    });
+    const promptSent = Promise.resolve().then(() => session.prompt(prompt));
+    return {
+      promise: Promise.all([promptSent, finalText]).then(([, text]) => text),
+      cleanup,
+    };
+  } catch (error) {
+    return {
+      promise: Promise.reject(error),
+      cleanup,
+    };
   }
 }
 
@@ -184,13 +214,25 @@ function extractMessageContentText(content: unknown): string {
     .join("\n");
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  message: string,
+  onTimeout?: () => void,
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+        timer = setTimeout(() => {
+          try {
+            onTimeout?.();
+          } catch {
+            // Cleanup must not mask the timeout error that controls retry behavior.
+          }
+          reject(new Error(message));
+        }, timeoutMs);
       }),
     ]);
   } finally {

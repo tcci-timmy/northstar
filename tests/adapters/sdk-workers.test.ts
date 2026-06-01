@@ -511,6 +511,191 @@ test("pi sdk worker rejects missing final assistant text", async () => {
   }), /PI_EMPTY_FINAL_RESPONSE/);
 });
 
+test("pi sdk worker cleans up subscription and session on timeout", async () => {
+  let unsubscribeCalls = 0;
+  let disposeCalls = 0;
+  const worker = new PiSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => ({
+      SessionManager: {
+        create() {
+          return {};
+        },
+      },
+      async createAgentSession() {
+        return {
+          session: {
+            sessionId: "pi-session-timeout",
+            subscribe() {
+              return () => {
+                unsubscribeCalls += 1;
+              };
+            },
+            async prompt() {},
+            dispose() {
+              disposeCalls += 1;
+            },
+          },
+        };
+      },
+    }),
+  });
+
+  await assert.rejects(() => worker.runVerification({
+    pr_number: 1,
+    pr_url: "https://github.test/pull/1",
+    expected_fixture_path: "fixture.json",
+    prompt: "verify",
+    role_name: "pr_verifier",
+    role: {
+      run_mode: "background_child",
+      agent: "review",
+      model: "gpt-5",
+      load_skills: [],
+      timeout_seconds: 5,
+    },
+    timeout_ms: 1,
+  }), /PI_CREDENTIAL_MISSING/);
+  assert.equal(unsubscribeCalls, 1);
+  assert.equal(disposeCalls, 1);
+});
+
+test("pi sdk worker preserves timeout error when timeout cleanup throws", async () => {
+  const worker = new PiSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => ({
+      SessionManager: {
+        create() {
+          return {};
+        },
+      },
+      async createAgentSession() {
+        return {
+          session: {
+            sessionId: "pi-session-timeout",
+            subscribe() {
+              return () => {};
+            },
+            async prompt() {},
+            dispose() {
+              throw new Error("cleanup failed");
+            },
+          },
+        };
+      },
+    }),
+  });
+
+  await assert.rejects(() => worker.runVerification({
+    pr_number: 1,
+    pr_url: "https://github.test/pull/1",
+    expected_fixture_path: "fixture.json",
+    prompt: "verify",
+    role_name: "pr_verifier",
+    role: {
+      run_mode: "background_child",
+      agent: "review",
+      model: "gpt-5",
+      load_skills: [],
+      timeout_seconds: 5,
+    },
+    timeout_ms: 1,
+  }), /PI_CREDENTIAL_MISSING/);
+});
+
+test("pi sdk worker does not prompt when subscribe throws", async () => {
+  let promptCalls = 0;
+  const worker = new PiSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => ({
+      SessionManager: {
+        create() {
+          return {};
+        },
+      },
+      async createAgentSession() {
+        return {
+          session: {
+            sessionId: "pi-session-subscribe-failure",
+            subscribe() {
+              throw new Error("subscribe failed");
+            },
+            async prompt() {
+              promptCalls += 1;
+            },
+            dispose() {},
+          },
+        };
+      },
+    }),
+  });
+
+  await assert.rejects(() => worker.runVerification({
+    pr_number: 1,
+    pr_url: "https://github.test/pull/1",
+    expected_fixture_path: "fixture.json",
+    prompt: "verify",
+    role_name: "pr_verifier",
+    role: {
+      run_mode: "background_child",
+      agent: "review",
+      model: "gpt-5",
+      load_skills: [],
+      timeout_seconds: 5,
+    },
+    timeout_ms: 5_000,
+  }), /subscribe failed/);
+  assert.equal(promptCalls, 0);
+});
+
+test("pi sdk worker rejects malformed model registry for qualified model", async () => {
+  const worker = new PiSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => ({
+      SessionManager: {
+        create() {
+          return {};
+        },
+      },
+      ModelRegistry: {
+        create() {
+          return {};
+        },
+      },
+      async createAgentSession() {
+        return {
+          session: {
+            sessionId: "pi-session-1",
+            subscribe() {
+              return () => {};
+            },
+            async prompt() {},
+            dispose() {},
+          },
+        };
+      },
+    }),
+  });
+
+  await assert.rejects(() => worker.runImplementation({
+    issue_number: 1,
+    issue_url: "https://github.test/issues/1",
+    repo: "owner/repo",
+    branch: "northstar/1",
+    fixture_path: "fixture.json",
+    fixture_content: "{}",
+    prompt: "implement",
+    role_name: "issue_worker",
+    role: {
+      run_mode: "background_child",
+      agent: "build",
+      model: "openai/gpt-5",
+      load_skills: [],
+      timeout_seconds: 5,
+    },
+  }), /HOST_SDK_CONFIG_INVALID/);
+});
+
 test("pi sdk worker rejects invalid sdk shape", async () => {
   const worker = new PiSdkSoftwareDevWorker({
     workingDirectory: "/repo",
