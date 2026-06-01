@@ -281,7 +281,7 @@ export class GitHubProjectV2Client {
     if (existing?.id) {
       return existing.id;
     }
-    if (isRepairableSingleSelectField(field.name)) {
+    if (isRepairableSingleSelectOption(field.name, optionName)) {
       const repaired = await this.repairMissingSingleSelectOption(field, optionName);
       if (repaired?.id) {
         return repaired.id;
@@ -434,8 +434,14 @@ function fieldForUpdate(fieldsByName: Map<string, ProjectField>, fieldName: stri
   return undefined;
 }
 
-function isRepairableSingleSelectField(fieldName: string): boolean {
-  return fieldName === "Northstar Lifecycle";
+function isRepairableSingleSelectOption(fieldName: string, optionName: string): boolean {
+  if (fieldName === "Northstar Lifecycle") {
+    return lifecycleStates().has(optionName);
+  }
+  if (fieldName === "Status") {
+    return lifecycleStatuses().has(optionName);
+  }
+  return false;
 }
 
 function fieldAliases(fieldName: string): string[] {
@@ -485,8 +491,7 @@ function normalizeOptionName(value: string): string {
 }
 
 function projectOptionColor(fieldName: string, optionName: string): string {
-  if (fieldName !== "Northstar Lifecycle") return "GRAY";
-  const colors: Record<string, string> = {
+  const lifecycleColors: Record<string, string> = {
     ready: "GRAY",
     claimed: "YELLOW",
     running: "YELLOW",
@@ -498,13 +503,34 @@ function projectOptionColor(fieldName: string, optionName: string): string {
     failed: "RED",
     quarantined: "RED",
   };
-  return colors[optionName] ?? "GRAY";
+  const statusColors: Record<string, string> = {
+    Todo: "GRAY",
+    "In Progress": "YELLOW",
+    "In Review": "PURPLE",
+    "Ready to Release": "GREEN",
+    Releasing: "ORANGE",
+    Done: "GREEN",
+    Cancelled: "GRAY",
+    Failed: "RED",
+    Blocked: "RED",
+  };
+  if (fieldName === "Northstar Lifecycle") return lifecycleColors[optionName] ?? "GRAY";
+  if (fieldName === "Status") return statusColors[optionName] ?? "GRAY";
+  return "GRAY";
 }
 
 function projectOptionDescription(fieldName: string, optionName: string): string {
-  return fieldName === "Northstar Lifecycle"
-    ? `Northstar runtime lifecycle: ${optionName}`
-    : "";
+  if (fieldName === "Northstar Lifecycle") return `Northstar runtime lifecycle: ${optionName}`;
+  if (fieldName === "Status") return `Northstar projected status: ${optionName}`;
+  return "";
+}
+
+function lifecycleStates(): Set<string> {
+  return new Set(Object.keys(lifecycleStatusByState));
+}
+
+function lifecycleStatuses(): Set<string> {
+  return new Set(Object.values(lifecycleStatusByState));
 }
 
 function scalarProjectValue(field: ProjectField, rawValue: unknown): { text: string } | { number: number } {
