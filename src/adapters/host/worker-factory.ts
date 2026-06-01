@@ -7,7 +7,7 @@ export class HostWorkerFactory {
     roleOverrides: Record<string, Record<string, unknown>>;
     codexWorker: () => SoftwareDevWorker;
     opencodeWorker: () => SoftwareDevWorker;
-    piWorker: () => SoftwareDevWorker;
+    piWorker?: () => SoftwareDevWorker;
   };
 
   constructor(input: {
@@ -15,7 +15,7 @@ export class HostWorkerFactory {
     roleOverrides: Record<string, Record<string, unknown>>;
     codexWorker: () => SoftwareDevWorker;
     opencodeWorker: () => SoftwareDevWorker;
-    piWorker: () => SoftwareDevWorker;
+    piWorker?: () => SoftwareDevWorker;
   }) {
     this.input = input;
   }
@@ -31,7 +31,10 @@ export class HostWorkerFactory {
 
   workerForRole(roleName: string): SoftwareDevWorker {
     const host = this.resolveHostForRole(roleName);
-    if (host === "pi") return this.input.piWorker();
+    if (host === "pi") {
+      if (this.input.piWorker) return this.input.piWorker();
+      throw new Error("HOST_ADAPTER_NOT_CONFIGURED: pi worker is not configured");
+    }
     if (host === "opencode") return this.input.opencodeWorker();
     return this.input.codexWorker();
   }

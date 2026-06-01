@@ -226,6 +226,7 @@ test("normalizes optional production config defaults", () => {
   assert.equal(config.credentials?.github.allowGhTokenFallback, false);
   assert.equal(config.credentials?.hostSdk.codex.mode, "sdk_default");
   assert.equal(config.credentials?.hostSdk.opencode.mode, "sdk_default");
+  assert.equal(config.credentials?.hostSdk.pi.mode, "sdk_default");
 });
 
 test("normalizes github project fields and workflow overrides", () => {
