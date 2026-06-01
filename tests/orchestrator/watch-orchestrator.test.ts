@@ -410,6 +410,7 @@ test("run cycle reconciles externally merged active issue with audit history and
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
   const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
   const progressEvents: string[] = [];
+  const archivedWorktrees: Array<{ worktreePath: string; archivePath: string }> = [];
   const observability: ProductionObservability = {
     async trySyncIssueProgress() {
       return { status: "success", mutates_lifecycle: false };
@@ -453,6 +454,7 @@ test("run cycle reconciles externally merged active issue with audit history and
         },
         branch: "northstar/issue-55",
       },
+      worktree_path: "/repo/.northstar/runtime/worktrees/issue-55",
     }));
     const domain = new ExternallyCompletedDomainDriver();
     const orchestrator = createProductionOrchestrator({
@@ -468,6 +470,15 @@ test("run cycle reconciles externally merged active issue with audit history and
       progress: async (event) => {
         progressEvents.push(event.event);
       },
+      cleanupPolicy: { completedWorktrees: "archive", keepLast: 0, failedOrQuarantined: "keep" },
+      cleanup: {
+        archiveManagedWorktree: async (input) => {
+          archivedWorktrees.push(input);
+        },
+        deleteManagedWorktree: async () => assert.fail("archive policy should not delete worktree"),
+      },
+      projectRoot: "/repo",
+      worktreesDir: ".northstar/runtime/worktrees",
     });
 
     const cycle = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
@@ -492,6 +503,11 @@ test("run cycle reconciles externally merged active issue with audit history and
     });
     assert.equal(history.some((entry) => entry.event_type === "external_merge_detected"), true);
     assert.equal(history.some((entry) => entry.event_type === "sync_worktree_refreshed"), true);
+    assert.equal(history.some((entry) => entry.event_type === "completed_worktree_cleanup_succeeded"), true);
+    assert.deepEqual(archivedWorktrees, [{
+      worktreePath: "/repo/.northstar/runtime/worktrees/issue-55",
+      archivePath: "/repo/.northstar/runtime/archive/worktrees/issue-55-2026-05-31T00-00-00-000Z",
+    }]);
     assert.equal(domain.syncRefreshes, 1);
     assert.equal(domain.dispatches, 0);
     assert.equal(cycle.effectsStarted, 0);

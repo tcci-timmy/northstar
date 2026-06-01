@@ -23,6 +23,10 @@ export function createProductionOrchestratorFromFactory(input: {
   observability?: ProductionObservability;
   issueSource?: ProductionIssueSource;
   progress?: ProductionProgressReporter;
+  cleanup?: {
+    archiveManagedWorktree(input: { worktreePath: string; archivePath: string }): Promise<unknown>;
+    deleteManagedWorktree(input: { worktreePath: string }): Promise<unknown>;
+  };
 }) {
   const workflowPath = resolveProductionWorkflowPath({
     config: input.config,
@@ -58,6 +62,10 @@ export function createProductionOrchestratorFromFactory(input: {
       externalCompletionEnabled: input.config.github.sync.enabled,
       issueSource: input.issueSource,
       progress: input.progress,
+      cleanupPolicy: input.config.cleanup,
+      cleanup: input.cleanup,
+      projectRoot: input.config.project.root,
+      worktreesDir: input.config.git.worktreesDir,
     }),
     metrics,
     registry: input.registry,
@@ -82,6 +90,7 @@ export async function createProductionOrchestratorFromDefaultFactory(input: {
     registry: dependencies.registry,
     observability: input.config.github.sync.enabled ? dependencies.observability : undefined,
     issueSource: dependencies.issueIntake,
+    cleanup: dependencies.worktree,
   });
   return {
     ...built,

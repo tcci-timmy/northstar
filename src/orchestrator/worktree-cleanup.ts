@@ -151,11 +151,12 @@ export async function runCompletedWorktreeCleanup(input: {
 }): Promise<{ snapshot: IssueSnapshot; history: HistoryEntry }> {
   const snapshot = cloneSnapshot(input.snapshot);
   if (!isCleanupLifecycle(snapshot.lifecycle_state)) {
-    return { snapshot, history: skipPlan(input.now, "lifecycle_not_completed").history };
+    const skipped = skipPlan(input.now, "lifecycle_not_completed").history;
+    return { snapshot: recordCleanupResult(snapshot, skipped), history: skipped };
   }
 
   if (input.plan.action !== "archive" && input.plan.action !== "delete") {
-    return { snapshot, history: input.plan.history };
+    return { snapshot: recordCleanupResult(snapshot, input.plan.history), history: input.plan.history };
   }
 
   input.metrics && (input.metrics.completed_worktree_cleanup_attempts += 1);
@@ -169,20 +170,16 @@ export async function runCompletedWorktreeCleanup(input: {
       await input.cleanup.deleteManagedWorktree({ worktreePath: input.plan.worktreePath });
     }
     input.metrics && (input.metrics.completed_worktrees_archived_or_deleted += 1);
-    return {
-      snapshot,
-      history: history(input.now, "completed_worktree_cleanup_succeeded", {
+    const succeeded = history(input.now, "completed_worktree_cleanup_succeeded", {
         action: input.plan.action,
         worktree_path: input.plan.worktreePath,
         archive_path: input.plan.action === "archive" ? input.plan.archivePath : undefined,
-      }),
-    };
+      });
+    return { snapshot: recordCleanupResult(snapshot, succeeded), history: succeeded };
   } catch (error) {
     input.metrics && (input.metrics.cleanup_failures_retryable += 1);
-    return {
-      snapshot,
-      history: failedRetryablePlan(input.now, input.plan.worktreePath, errorMessage(error)).history,
-    };
+    const failed = failedRetryablePlan(input.now, input.plan.worktreePath, errorMessage(error)).history;
+    return { snapshot: recordCleanupResult(snapshot, failed), history: failed };
   }
 }
 
@@ -234,6 +231,21 @@ function archiveTimestamp(now: string): string {
 
 function cloneSnapshot(snapshot: IssueSnapshot): IssueSnapshot {
   return JSON.parse(JSON.stringify(snapshot)) as IssueSnapshot;
+}
+
+function recordCleanupResult(snapshot: IssueSnapshot, entry: HistoryEntry): IssueSnapshot {
+  const statusByEvent: Record<string, string> = {
+    completed_worktree_cleanup_succeeded: "succeeded",
+    completed_worktree_cleanup_failed_retryable: "failed_retryable",
+    completed_worktree_cleanup_kept: "kept",
+    completed_worktree_cleanup_skipped: "skipped",
+  };
+  snapshot.runtime_context_json.cleanup = {
+    status: statusByEvent[entry.event_type] ?? entry.event_type,
+    ...entry.payload,
+    at: entry.created_at,
+  };
+  return snapshot;
 }
 
 function errorMessage(error: unknown): string {

@@ -17,6 +17,12 @@ import { inspectIssueSnapshot } from "./inspect.ts";
 import { emptyManualCliMetrics } from "./metrics.ts";
 import { resolveProductionWorkflowPath } from "./workflow-path.ts";
 import { scheduleReadyIssues } from "./scheduler.ts";
+import {
+  planCompletedWorktreeCleanup,
+  runCompletedWorktreeCleanup,
+  type CompletedWorktreeCleanupPolicy,
+  type ManagedWorktreeCleanup,
+} from "./worktree-cleanup.ts";
 
 export function createProductionOrchestrator(options: {
   store: SqliteControlPlaneStore;
@@ -31,6 +37,10 @@ export function createProductionOrchestrator(options: {
   progress?: ProductionProgressReporter;
   externalCompletionEnabled?: boolean;
   issueSource?: ProductionIssueSource;
+  cleanupPolicy?: CompletedWorktreeCleanupPolicy;
+  cleanup?: ManagedWorktreeCleanup;
+  projectRoot?: string;
+  worktreesDir?: string;
 }) {
   const workflow = loadWorkflow(options.workflowPath);
   const manual = emptyManualCliMetrics();
@@ -94,6 +104,10 @@ export function createProductionOrchestrator(options: {
             workflow,
             now: options.now(),
             progress: options.progress,
+            cleanupPolicy: options.cleanupPolicy,
+            cleanup: options.cleanup,
+            projectRoot: options.projectRoot,
+            worktreesDir: options.worktreesDir,
           });
       if (externallyCompleted) {
         await syncIssueProgress(options.observability, externallyCompleted.snapshot, options.now(), "External merged PR detected");
@@ -188,6 +202,15 @@ export function createProductionOrchestrator(options: {
     async reconcileIssue(input: { issueId: string }) {
       let snapshot = options.store.getIssue(input.issueId);
       if (snapshot.lifecycle_state === "completed") {
+        snapshot = await cleanupTerminalWorktreeIfConfigured({
+          snapshot,
+          store: options.store,
+          now: options.now(),
+          cleanupPolicy: options.cleanupPolicy,
+          cleanup: options.cleanup,
+          projectRoot: options.projectRoot,
+          worktreesDir: options.worktreesDir,
+        });
         const status = await syncProjectProjection(options.observability, manual, options.store, snapshot, workflow, options.projectId, {
           persistSyncedMarker: true,
           persistRetryMarker: true,
@@ -205,6 +228,10 @@ export function createProductionOrchestrator(options: {
             workflow,
             now: options.now(),
             progress: options.progress,
+            cleanupPolicy: options.cleanupPolicy,
+            cleanup: options.cleanup,
+            projectRoot: options.projectRoot,
+            worktreesDir: options.worktreesDir,
           });
       if (externallyCompleted) {
         await syncIssueProgress(options.observability, externallyCompleted.snapshot, options.now(), "External merged PR detected");
@@ -351,6 +378,15 @@ export function createProductionOrchestrator(options: {
         now: options.now(),
       });
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
+      result.snapshot = await cleanupTerminalWorktreeIfConfigured({
+        snapshot: result.snapshot,
+        store: options.store,
+        now: options.now(),
+        cleanupPolicy: options.cleanupPolicy,
+        cleanup: options.cleanup,
+        projectRoot: options.projectRoot,
+        worktreesDir: options.worktreesDir,
+      });
       await syncIssueProgress(options.observability, result.snapshot, options.now(), `Release completed with merge ${release.mergeSha}`);
       await emitProgress(options.progress, {
         event: "completed",
@@ -458,6 +494,10 @@ export function createProductionOrchestrator(options: {
               workflow,
               now: options.now(),
               progress: options.progress,
+              cleanupPolicy: options.cleanupPolicy,
+              cleanup: options.cleanup,
+              projectRoot: options.projectRoot,
+              worktreesDir: options.worktreesDir,
             });
         if (externallyCompleted) {
           await syncIssueProgress(options.observability, externallyCompleted.snapshot, options.now(), "External merged PR detected");
@@ -585,6 +625,9 @@ export function createProductionOrchestratorFromConfig(input: {
     observability: input.observability,
     projectId: input.config.github.project?.projectId,
     progress: input.progress,
+    cleanupPolicy: input.config.cleanup,
+    projectRoot: input.config.project.root,
+    worktreesDir: input.config.git.worktreesDir,
   });
 }
 
@@ -715,6 +758,15 @@ async function reconcileExternalCompletionIfAvailable(input: {
     now: input.now,
   });
   input.store.appendHistoryBatchAndUpdateSnapshot(input.snapshot.issue_id, result.history, result.snapshot);
+  result.snapshot = await cleanupTerminalWorktreeIfConfigured({
+    snapshot: result.snapshot,
+    store: input.store,
+    now: input.now,
+    cleanupPolicy: input.cleanupPolicy,
+    cleanup: input.cleanup,
+    projectRoot: input.projectRoot,
+    worktreesDir: input.worktreesDir,
+  });
   await emitProgress(input.progress, {
     event: "external_merge_detected",
     issue_id: result.snapshot.issue_id,
@@ -730,6 +782,38 @@ async function reconcileExternalCompletionIfAvailable(input: {
     message: "Issue completed by external merged PR recovery",
   });
   return { snapshot: result.snapshot };
+}
+
+async function cleanupTerminalWorktreeIfConfigured(input: {
+  snapshot: IssueSnapshot;
+  store: SqliteControlPlaneStore;
+  now: string;
+  cleanupPolicy?: CompletedWorktreeCleanupPolicy;
+  cleanup?: ManagedWorktreeCleanup;
+  projectRoot?: string;
+  worktreesDir?: string;
+}): Promise<IssueSnapshot> {
+  if (!input.cleanupPolicy || !input.cleanup || !input.projectRoot || !input.worktreesDir) {
+    return input.snapshot;
+  }
+  const existingStatus = (input.snapshot.runtime_context_json.cleanup as { status?: unknown } | undefined)?.status;
+  if (existingStatus === "succeeded" || existingStatus === "kept") {
+    return input.snapshot;
+  }
+  const result = await runCompletedWorktreeCleanup({
+    now: input.now,
+    snapshot: input.snapshot,
+    plan: planCompletedWorktreeCleanup({
+      now: input.now,
+      projectRoot: input.projectRoot,
+      worktreesDir: input.worktreesDir,
+      snapshot: input.snapshot,
+      policy: input.cleanupPolicy,
+    }),
+    cleanup: input.cleanup,
+  });
+  input.store.appendHistoryBatchAndUpdateSnapshot(input.snapshot.issue_id, [result.history], result.snapshot);
+  return result.snapshot;
 }
 
 async function refreshCompletedBaseAfterExternalMerge(
