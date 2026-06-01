@@ -244,7 +244,7 @@ test("codex sdk worker reports unsupported optional role capabilities and uses r
   let timeoutStarted = false;
   const worker = new CodexSdkSoftwareDevWorker({
     workingDirectory: "/repo",
-    implementationTimeoutMs: 1,
+    implementationTimeoutMs: 100,
     loader: async () => ({
       Codex: class {
         startThread() {
