@@ -81,7 +81,7 @@ export class GitHubProjectV2Client {
   }
 
   async syncIssueFields(input: GitHubProjectV2SyncInput): Promise<GitHubProjectV2Metrics> {
-    const itemId = await this.discoverIssueProjectItemId(input.issueNumber);
+    const itemId = await this.ensureIssueProjectItemId(input.issueNumber);
     const fields = await this.discoverFields();
     const normalized = normalizeInput(input);
     const updates: Array<{ fieldName: string; value: unknown; kind: "single_select" | "scalar" }> = [];
@@ -100,7 +100,7 @@ export class GitHubProjectV2Client {
     pushProvided(updates, "Blocked By", normalized.blockedBy);
 
     for (const update of updates) {
-      const field = fields.fieldsByName.get(update.fieldName);
+      const field = fieldForUpdate(fields.fieldsByName, update.fieldName);
       if (!field) {
         throw new Error(`GitHub Project sync missing required Project field "${update.fieldName}"`);
       }
@@ -118,10 +118,11 @@ export class GitHubProjectV2Client {
     };
   }
 
-  private async discoverIssueProjectItemId(issueNumber: number): Promise<string> {
+  private async ensureIssueProjectItemId(issueNumber: number): Promise<string> {
     const data = await this.graphql<{
       repository?: {
         issue?: {
+          id?: string;
           projectItems?: {
             nodes?: Array<{ id?: string; project?: { id?: string } | null } | null>;
           };
@@ -131,6 +132,7 @@ export class GitHubProjectV2Client {
       query IssueProjectItem($owner: String!, $name: String!, $issueNumber: Int!) {
         repository(owner: $owner, name: $name) {
           issue(number: $issueNumber) {
+            id
             projectItems(first: 100) {
               nodes {
                 id
@@ -149,10 +151,38 @@ export class GitHubProjectV2Client {
       throw new Error(`GitHub Project sync could not find issue #${issueNumber} in ${this.owner}/${this.name}`);
     }
     const item = issue.projectItems?.nodes?.find((node) => node?.project?.id === this.projectId);
-    if (!item?.id) {
-      throw new Error(`GitHub Project sync could not find Project item for issue #${issueNumber} in configured project`);
+    if (item?.id) {
+      return item.id;
     }
-    return item.id;
+    if (!issue.id) {
+      throw new Error(`GitHub Project sync could not discover issue node id for issue #${issueNumber}`);
+    }
+    return await this.addIssueToProject(issue.id);
+  }
+
+  private async addIssueToProject(contentId: string): Promise<string> {
+    const data = await this.graphql<{
+      addProjectV2ItemById?: {
+        item?: { id?: string } | null;
+      } | null;
+    }>(`
+      mutation AddIssueToProject($projectId: ID!, $contentId: ID!) {
+        addProjectV2ItemById(input: {
+          projectId: $projectId
+          contentId: $contentId
+        }) {
+          item {
+            id
+          }
+        }
+      }
+    `, { projectId: this.projectId, contentId });
+
+    const itemId = data.addProjectV2ItemById?.item?.id;
+    if (!itemId) {
+      throw new Error("GitHub Project sync could not add issue to configured Project");
+    }
+    return itemId;
   }
 
   private async discoverFields(): Promise<FieldDiscovery> {
@@ -316,11 +346,67 @@ function pushProvided(
 }
 
 function optionIdFor(field: ProjectField, optionName: string): string {
-  const option = field.options?.find((item) => item.name === optionName);
+  const option = optionFor(field, optionName);
   if (!option?.id) {
     throw new Error(`GitHub Project sync missing option "${optionName}" for Project field "${field.name}"`);
   }
   return option.id;
+}
+
+function fieldForUpdate(fieldsByName: Map<string, ProjectField>, fieldName: string): ProjectField | undefined {
+  for (const candidate of fieldAliases(fieldName)) {
+    const field = fieldsByName.get(candidate);
+    if (field) {
+      return field;
+    }
+  }
+  return undefined;
+}
+
+function fieldAliases(fieldName: string): string[] {
+  const aliases: Record<string, string[]> = {
+    "PR URL": ["PR URL", "Northstar PR"],
+    "Merge SHA": ["Merge SHA", "Northstar Merge SHA"],
+    "Blocked By": ["Blocked By", "Northstar Blocked By"],
+  };
+  return aliases[fieldName] ?? [fieldName];
+}
+
+function optionFor(field: ProjectField, optionName: string): { id: string; name: string } | undefined {
+  const options = field.options ?? [];
+  const exact = options.find((item) => item.name === optionName);
+  if (exact) {
+    return exact;
+  }
+  const normalizedOptionName = normalizeOptionName(optionName);
+  const normalized = options.find((item) => normalizeOptionName(item.name) === normalizedOptionName);
+  if (normalized) {
+    return normalized;
+  }
+  for (const candidate of optionAliases(optionName)) {
+    const option = options.find((item) => normalizeOptionName(item.name) === normalizeOptionName(candidate));
+    if (option) {
+      return option;
+    }
+  }
+  return undefined;
+}
+
+function optionAliases(optionName: string): string[] {
+  const aliases: Record<string, string[]> = {
+    Todo: ["Ready", "Backlog"],
+    "In Progress": ["In progress"],
+    "In Review": ["In review"],
+    "Ready to Release": ["In review"],
+    Releasing: ["In review"],
+    Failed: ["Backlog"],
+    Blocked: ["Backlog"],
+  };
+  return aliases[optionName] ?? [];
+}
+
+function normalizeOptionName(value: string): string {
+  return value.trim().replace(/\s+/g, " ").toLocaleLowerCase("en-US");
 }
 
 function scalarProjectValue(field: ProjectField, rawValue: unknown): { text: string } | { number: number } {

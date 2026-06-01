@@ -105,6 +105,42 @@ test("commit and push returns existing commit sha for clean branch ahead of base
   assert.equal(calls.some((command) => command.args.includes("push")), true);
 });
 
+test("commit and push reuses remote branch when worker already pushed", async () => {
+  const calls: Array<{ command: string; args: string[] }> = [];
+  const operator = new SoftwareDevWorktreeOperator({
+    projectRoot: "/repo",
+    worktreesDir: ".northstar/runtime/worktrees",
+    baseBranch: "main",
+    runCommand: async (command) => {
+      calls.push(command);
+      if (command.args.includes("status")) return { exitCode: 0, stdout: " M file.txt\n", stderr: "" };
+      if (command.args.includes("push")) {
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: [
+            " ! [rejected] northstar/issue-42-change -> northstar/issue-42-change (fetch first)",
+            "error: failed to push some refs",
+          ].join("\n"),
+        };
+      }
+      if (command.args.includes("ls-remote")) {
+        return { exitCode: 0, stdout: "remote-worker-commit\trefs/heads/northstar/issue-42-change\n", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const result = await operator.commitAndPush({
+    worktreePath: "/repo/.northstar/runtime/worktrees/issue-42-change",
+    branch: "northstar/issue-42-change",
+    message: "northstar issue 42",
+  });
+
+  assert.deepEqual(result, { pushed: true, commit_sha: "remote-worker-commit", reused: true });
+  assert.ok(calls.some((command) => command.args.join(" ") === "-C /repo/.northstar/runtime/worktrees/issue-42-change ls-remote origin refs/heads/northstar/issue-42-change"));
+});
+
 test("prepare issue worktree reuses existing worktree instead of failing", async () => {
   const operator = new SoftwareDevWorktreeOperator({
     projectRoot: "/repo",

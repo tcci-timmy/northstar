@@ -10,6 +10,7 @@ export interface ManualOrchestratorCommandTarget {
   startIssue(input: { issueId: string }): Promise<unknown>;
   reconcileIssue(input: { issueId: string }): Promise<unknown>;
   releaseIssue(input: { issueId: string; autoRelease: boolean }): Promise<unknown>;
+  retrySyncIssue(input: { issueId: string }): Promise<unknown>;
   inspectIssue(input: { issueId: string }): unknown;
 }
 
@@ -22,7 +23,7 @@ export function createManualOrchestratorCommandRunner(options: {
     const issue = optionValue(command.args, "--issue");
     const dryRun = command.args.includes("--dry-run");
 
-    if (["start", "reconcile", "release", "inspect"].includes(command.command) && !issue) {
+    if (["start", "reconcile", "release", "retry-sync", "inspect"].includes(command.command) && !issue) {
       throw new Error("--issue is required");
     }
     if (command.command === "intake" && !issue && !optionValue(command.args, "--label")) {
@@ -34,6 +35,7 @@ export function createManualOrchestratorCommandRunner(options: {
     if (command.command === "start") return await orchestrator.startIssue({ issueId: issueId(issue) });
     if (command.command === "reconcile") return await orchestrator.reconcileIssue({ issueId: issueId(issue) });
     if (command.command === "release") return await orchestrator.releaseIssue({ issueId: issueId(issue), autoRelease: command.config.runtime.autoRelease });
+    if (command.command === "retry-sync") return await orchestrator.retrySyncIssue({ issueId: issueId(issue) });
     if (command.command === "inspect") return orchestrator.inspectIssue({ issueId: issueId(issue) });
     if (command.command === "intake") {
       const issueNumber = Number(issue);
@@ -68,7 +70,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     return 0;
   }
 
-  if (["intake", "start", "reconcile", "release", "inspect"].includes(argv[0] ?? "") && (argv[1] === "--help" || argv[1] === "-h")) {
+  if (["intake", "start", "reconcile", "release", "retry-sync", "inspect"].includes(argv[0] ?? "") && (argv[1] === "--help" || argv[1] === "-h")) {
     console.log(formatNorthstarHelp());
     return 0;
   }
@@ -77,7 +79,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     return await runWatchCommand(argv.slice(1));
   }
 
-  if (["intake", "start", "reconcile", "release", "inspect"].includes(argv[0] ?? "")) {
+  if (["intake", "start", "reconcile", "release", "retry-sync", "inspect"].includes(argv[0] ?? "")) {
     let builtPromise: ReturnType<typeof createProductionOrchestratorFromDefaultFactory> | undefined;
     const builtFor = (command: BuiltCliCommand) => {
       builtPromise ??= createProductionOrchestratorFromDefaultFactory({

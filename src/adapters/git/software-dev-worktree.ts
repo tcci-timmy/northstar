@@ -61,6 +61,9 @@ export class SoftwareDevWorktreeOperator {
       }
       const push = await this.options.runCommand(gitCommand(["-C", input.worktreePath, "push", "origin", input.branch]));
       if (push.exitCode !== 0) {
+        if (isNonFastForwardPushRejection(push.stderr)) {
+          return await this.reuseRemoteBranch(input.worktreePath, input.branch);
+        }
         throw new GitOperationError("WORKTREE_GIT_FAILED", redactSecrets(push.stderr));
       }
       return { pushed: true, commit_sha: head, reused: true };
@@ -73,6 +76,9 @@ export class SoftwareDevWorktreeOperator {
     ]) {
       const result = await this.options.runCommand(command);
       if (result.exitCode !== 0) {
+        if (command.args.includes("push") && isNonFastForwardPushRejection(result.stderr)) {
+          return await this.reuseRemoteBranch(input.worktreePath, input.branch);
+        }
         throw new GitOperationError("WORKTREE_GIT_FAILED", redactSecrets(result.stderr));
       }
     }
@@ -108,6 +114,18 @@ export class SoftwareDevWorktreeOperator {
       throw new GitOperationError("WORKTREE_GIT_FAILED", redactSecrets(result.stderr));
     }
     return result.stdout.trim();
+  }
+
+  private async reuseRemoteBranch(worktreePath: string, branch: string): Promise<{ pushed: true; commit_sha: string; reused: true }> {
+    const remote = await this.options.runCommand(gitCommand(["-C", worktreePath, "ls-remote", "origin", `refs/heads/${branch}`]));
+    if (remote.exitCode !== 0) {
+      throw new GitOperationError("WORKTREE_GIT_FAILED", redactSecrets(remote.stderr));
+    }
+    const commitSha = remote.stdout.trim().split(/\s+/)[0] ?? "";
+    if (!commitSha) {
+      throw new GitOperationError("WORKTREE_GIT_FAILED", `Remote branch ${branch} was not found after push rejection`);
+    }
+    return { pushed: true, commit_sha: commitSha, reused: true };
   }
 
   private assertManagedWorktreePath(path: string): void {
@@ -157,4 +175,8 @@ export function isPathInside(root: string, path: string, pathImpl: PathImplement
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function isNonFastForwardPushRejection(stderr: string): boolean {
+  return /\[rejected\].*\(fetch first\)|non-fast-forward|Updates were rejected/i.test(stderr);
 }

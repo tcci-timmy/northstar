@@ -10,6 +10,9 @@ interface GatewayOptions {
 interface GitHubPullRequest {
   number: number;
   html_url: string;
+  merged_at?: string | null;
+  merge_commit_sha?: string | null;
+  head?: { sha?: string | null } | null;
 }
 
 export type PullRequestMergeErrorCode =
@@ -80,6 +83,31 @@ export class GitHubSoftwareDevGateway implements SoftwareDevGitHubGateway {
 
   async closeIssue(issueNumber: number): Promise<void> {
     await this.request(`/issues/${issueNumber}`, "PATCH", { state: "closed" });
+  }
+
+  async findMergedPullRequestForIssue(input: {
+    issueNumber: number;
+    branch: string;
+    base: string;
+  }): Promise<{ number: number; html_url: string; merge_commit_sha?: string; head_sha?: string } | undefined> {
+    const issue = await this.request<{ state?: string }>(`/issues/${input.issueNumber}`, "GET");
+    const existing = await this.request<GitHubPullRequest[]>(
+      `/pulls?state=closed&head=${encodeURIComponent(repoOwner(this.options.repo) + ":" + input.branch)}&base=${encodeURIComponent(input.base)}`,
+      "GET",
+    );
+    const merged = existing.find((pr) => pr.merged_at && pr.merge_commit_sha);
+    if (!merged && issue.state !== "closed") {
+      return undefined;
+    }
+    if (!merged) {
+      return undefined;
+    }
+    return {
+      number: merged.number,
+      html_url: merged.html_url,
+      merge_commit_sha: merged.merge_commit_sha ?? undefined,
+      head_sha: merged.head?.sha ?? undefined,
+    };
   }
 
   async readBranchCommit(input: { branch: string }): Promise<{ branch: string; commit_sha: string }> {

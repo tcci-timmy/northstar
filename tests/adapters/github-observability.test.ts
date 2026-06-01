@@ -30,6 +30,46 @@ test("issue observability syncs state label, progress comment, and body marker",
   assert.equal(requests.some((item) => item.method === "PATCH" && JSON.stringify(item.body).includes("northstar-status")), true);
 });
 
+test("issue observability keeps lifecycle labels mutually exclusive and preserves user labels", async () => {
+  const requests: Array<{ url: string; method: string; body?: unknown }> = [];
+  const adapter = new GitHubObservabilityAdapter({
+    repo: "owner/repo",
+    token: "ghp_token",
+    fetch: async (url, init) => {
+      const method = init?.method ?? "GET";
+      requests.push({ url: String(url), method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      if (String(url).endsWith("/issues/9/labels") && method === "GET") {
+        return jsonResponse([
+          { name: "northstar:ready" },
+          { name: "northstar:running" },
+          { name: "northstar:completed" },
+          { name: "customer:keep" },
+        ]);
+      }
+      if (String(url).endsWith("/issues/9") && method === "GET") return jsonResponse({ body: "body" });
+      return jsonResponse({});
+    },
+  });
+
+  await adapter.syncIssueProgress({
+    issueNumber: 9,
+    lifecycleState: "completed",
+    comment: "Northstar completed",
+    statusMarkdown: "State: completed",
+  });
+
+  const deletedLabels = requests
+    .filter((request) => request.method === "DELETE")
+    .map((request) => decodeURIComponent(request.url.split("/labels/").at(-1) ?? ""));
+  assert.deepEqual(deletedLabels.sort(), ["northstar:ready", "northstar:running"]);
+  assert.equal(deletedLabels.includes("northstar:completed"), false);
+  assert.equal(deletedLabels.includes("customer:keep"), false);
+  assert.deepEqual(
+    requests.find((request) => request.method === "POST" && request.url.endsWith("/issues/9/labels"))?.body,
+    { labels: ["northstar:completed"] },
+  );
+});
+
 test("issue observability upserts one status marker and bounds progress comments", async () => {
   const comments: unknown[] = [];
   const patches: unknown[] = [];

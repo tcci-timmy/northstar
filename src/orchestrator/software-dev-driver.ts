@@ -1,5 +1,6 @@
 import { commandSpec, type CommandSpec } from "../adapters/platform/process.ts";
 import { ArtifactValidationError, validateArtifactPayload } from "../runtime/artifacts.ts";
+import { redactSecrets } from "../runtime/redaction.ts";
 import type { HostAdapter, HostChildRunResult, StartBackgroundChildRequest, StartRootSessionRequest } from "../types/host.ts";
 import type {
   DomainDriver,
@@ -9,6 +10,7 @@ import type {
   ReleaseResult,
   ReleaseVerifiedItemInput,
   StagePreparation,
+  ExternalCompletionResult,
 } from "./domain-driver.ts";
 
 export interface SoftwareDevMetrics {
@@ -82,6 +84,16 @@ export interface SoftwareDevGitHubGateway {
   }): Promise<{ number: number; html_url: string; reused?: boolean }>;
   mergePullRequest(input: { number: number; commit_title: string }): Promise<{ merged: boolean; sha: string }>;
   closeIssue(issueNumber: number): Promise<void>;
+  findMergedPullRequestForIssue?(input: {
+    issueNumber: number;
+    branch: string;
+    base: string;
+  }): Promise<{
+    number: number;
+    html_url: string;
+    merge_commit_sha?: string;
+    head_sha?: string;
+  } | undefined>;
 }
 
 export interface SoftwareDevWorktree {
@@ -298,7 +310,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       return { branch, commit_sha: commitSha };
     } catch (error) {
       this.metrics.software_dev_retryable_effect_failures += 1;
-      throw new SoftwareDevRetryableError("Failed to commit and push worktree", error);
+      throw new SoftwareDevRetryableError(`Failed to commit and push worktree: ${retryableCauseSummary(error)}`, error);
     }
   }
 
@@ -346,6 +358,29 @@ export class SoftwareDevDomainDriver implements DomainDriver {
         mergeSha: merge.sha,
       };
     }
+  }
+
+  async reconcileExternalCompletion(input: DomainDriverContext): Promise<ExternalCompletionResult | undefined> {
+    if (!this.github.findMergedPullRequestForIssue) {
+      return undefined;
+    }
+    const branch = this.branch || String(input.runtimeContext.branch ?? `${this.runId}-issue-${input.issue.number}`);
+    const merged = await this.github.findMergedPullRequestForIssue({
+      issueNumber: input.issue.number,
+      branch,
+      base: this.baseBranch,
+    });
+    if (!merged?.merge_commit_sha) {
+      return undefined;
+    }
+    return {
+      completed: true,
+      prNumber: merged.number,
+      prUrl: merged.html_url,
+      branch,
+      commitSha: merged.head_sha,
+      mergeSha: merged.merge_commit_sha,
+    };
   }
 
   private async recoverMergeConflict(input: ReleaseVerifiedItemInput, prNumber: number): Promise<void> {
@@ -545,6 +580,16 @@ function retryable<T>(operation: string, metrics: SoftwareDevMetrics, action: ()
     metrics.software_dev_retryable_effect_failures += 1;
     throw new SoftwareDevRetryableError(`Failed to ${operation}`, error);
   });
+}
+
+function retryableCauseSummary(error: unknown): string {
+  if (error instanceof Error) {
+    const code = typeof (error as { code?: unknown }).code === "string"
+      ? `${(error as { code: string }).code}: `
+      : "";
+    return redactSecrets(`${code}${error.message}`);
+  }
+  return redactSecrets(String(error));
 }
 
 function isMergeConflictError(error: unknown): boolean {

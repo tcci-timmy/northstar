@@ -20,6 +20,15 @@ export interface ReleaseResult {
   mergeSha: string;
 }
 
+export interface ExternalCompletionResult {
+  completed: boolean;
+  prNumber?: number;
+  prUrl?: string;
+  branch?: string;
+  commitSha?: string;
+  mergeSha?: string;
+}
+
 export interface DomainIssueContext {
   id: string;
   number: number;
@@ -63,6 +72,7 @@ export interface DomainDriver {
   prepareStage(input: DomainDriverContext): Promise<StagePreparation>;
   finalizeWorkerArtifact(input: FinalizeWorkerArtifactInput): Promise<PullRequestResult>;
   releaseVerifiedItem(input: ReleaseVerifiedItemInput): Promise<ReleaseResult>;
+  reconcileExternalCompletion?(input: DomainDriverContext): Promise<ExternalCompletionResult | undefined>;
 }
 
 export class FakeDomainDriver implements DomainDriver {

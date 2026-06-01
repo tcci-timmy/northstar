@@ -104,6 +104,13 @@ export const productHardeningProjectReadBackFields = [
   "Merge SHA",
 ] as const;
 
+const productHardeningProjectReadBackFieldAliases = [
+  ["Northstar Lifecycle"],
+  ["Status"],
+  ["PR URL", "Northstar PR"],
+  ["Merge SHA", "Northstar Merge SHA"],
+] as const;
+
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const productHardeningFailureCleanupLabel = "northstar:product-hardening-live-cleanup";
 const defaultCdpCommandTimeoutMs = 10_000;
@@ -921,21 +928,36 @@ async function readBackProjectAssertions(input: {
       token: input.token,
       issueNumber: issue.issueNumber,
     });
+    const lifecycle = projectFieldValue(fields, "Northstar Lifecycle");
+    const status = projectFieldValue(fields, "Status");
+    const prUrl = projectFieldValue(fields, "PR URL", "Northstar PR");
+    const mergeSha = projectFieldValue(fields, "Merge SHA", "Northstar Merge SHA");
+
     checkedIssues += 1;
-    lifecycleCompleted += fields["Northstar Lifecycle"] === "completed" ? 1 : 0;
-    statusDone += fields.Status === "Done" ? 1 : 0;
-    for (const field of productHardeningProjectReadBackFields) {
-      if (!fields[field]) {
+    lifecycleCompleted += lifecycle === "completed" ? 1 : 0;
+    statusDone += status === "Done" ? 1 : 0;
+    for (const aliases of productHardeningProjectReadBackFieldAliases) {
+      if (!projectFieldValue(fields, ...aliases)) {
         mismatches += 1;
       }
     }
-    if (fields["Northstar Lifecycle"] !== "completed") mismatches += 1;
-    if (fields.Status !== "Done") mismatches += 1;
-    if (fields["PR URL"] !== issue.prUrl) mismatches += 1;
-    if (fields["Merge SHA"] !== issue.mergeSha) mismatches += 1;
+    if (lifecycle !== "completed") mismatches += 1;
+    if (status !== "Done") mismatches += 1;
+    if (prUrl !== issue.prUrl) mismatches += 1;
+    if (mergeSha !== issue.mergeSha) mismatches += 1;
   }
 
   return { checkedIssues, lifecycleCompleted, statusDone, mismatches };
+}
+
+function projectFieldValue(fields: Record<string, string>, ...aliases: readonly string[]): string | undefined {
+  for (const alias of aliases) {
+    const value = fields[alias];
+    if (value) {
+      return value;
+    }
+  }
+  return undefined;
 }
 
 async function readProjectFieldsForIssue(input: {

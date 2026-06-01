@@ -8,6 +8,7 @@ import {
   SoftwareDevRetryableError,
   validateWorkerOutput,
 } from "../../src/orchestrator/software-dev-driver.ts";
+import { GitOperationError } from "../../src/adapters/git/executor.ts";
 import type { DomainDriverContext } from "../../src/orchestrator/domain-driver.ts";
 
 test("software-dev prompt uses workflow template and issue/worktree context", () => {
@@ -157,6 +158,34 @@ test("software-dev driver reuses existing PR and does not duplicate", async () =
   assert.equal(github.createdPrCount, 0);
 });
 
+test("software-dev driver reports externally merged same-branch PR for duplicate dispatch guard", async () => {
+  const github = new RecordingGitHub({ mergedPr: true });
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-test",
+    github,
+    worker: new RecordingWorker(),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const completion = await driver.reconcileExternalCompletion(domainContext({
+    runtimeContext: { branch: "northstar/issue-7-template-issue" },
+  }));
+
+  assert.deepEqual(completion, {
+    completed: true,
+    prNumber: 10,
+    prUrl: "https://github.test/pull/10",
+    branch: "northstar/issue-7-template-issue",
+    commitSha: "head-sha-10",
+    mergeSha: "merge-sha-10",
+  });
+  assert.deepEqual(github.calls, ["findMergedPullRequestForIssue"]);
+  assert.equal(github.createdPrCount, 0);
+});
+
 test("software-dev driver requires browser verifier evidence for browser acceptance issues", async () => {
   const driver = new SoftwareDevDomainDriver({
     repo: "owner/repo",
@@ -242,6 +271,35 @@ test("software-dev driver wraps retryable GitHub failures", async () => {
     () => driver.finalizeWorkerArtifact({ ...domainContext({}), branch: "northstar-test-issue-7", changedFiles: ["fixture.json"] }),
     (error) => error instanceof SoftwareDevRetryableError && error.code === "SOFTWARE_DEV_RETRYABLE_EFFECT_FAILURE",
   );
+});
+
+test("software-dev driver reports redacted worktree commit failure details", async () => {
+  const metrics = emptyMetrics();
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-test",
+    github: new RecordingGitHub(),
+    worker: new RecordingWorker(),
+    host: new QueuedHostSessionBridge(),
+    metrics,
+    worktree: {
+      prepareIssueWorktree: async () => ({ path: "/repo/.northstar/runtime/worktrees/issue-7-template-issue", branch: "northstar/issue-7-template-issue" }),
+      commitAndPush: async () => {
+        throw new GitOperationError("WORKTREE_NO_CHANGES", "no changes; token sk_1234567890abcdef");
+      },
+    },
+  });
+
+  const prepared = await driver.prepareStage(domainContext({}));
+
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prepared.branch, changedFiles: ["fixture.json"] }),
+    (error) => error instanceof SoftwareDevRetryableError
+      && /WORKTREE_NO_CHANGES/.test(error.message)
+      && !/sk_1234567890abcdef/.test(error.message),
+  );
+  assert.equal(metrics.software_dev_retryable_effect_failures, 1);
 });
 
 test("software-dev release recovers merge conflict and reuses existing PR", async () => {
@@ -513,9 +571,9 @@ class RecordingGitHub {
   createdBranch = "";
   createdPrCount = 0;
   private readonly externalCalls?: string[];
-  private readonly options: { createBranchError?: Error; calls?: string[]; reusedPr?: boolean };
+  private readonly options: { createBranchError?: Error; calls?: string[]; reusedPr?: boolean; mergedPr?: boolean };
 
-  constructor(options: { createBranchError?: Error; calls?: string[]; reusedPr?: boolean } = {}) {
+  constructor(options: { createBranchError?: Error; calls?: string[]; reusedPr?: boolean; mergedPr?: boolean } = {}) {
     this.options = options;
     this.externalCalls = options.calls;
   }
@@ -556,6 +614,17 @@ class RecordingGitHub {
 
   async closeIssue() {
     this.calls.push("closeIssue");
+  }
+
+  async findMergedPullRequestForIssue() {
+    this.calls.push("findMergedPullRequestForIssue");
+    if (!this.options.mergedPr) return undefined;
+    return {
+      number: 10,
+      html_url: "https://github.test/pull/10",
+      merge_commit_sha: "merge-sha-10",
+      head_sha: "head-sha-10",
+    };
   }
 }
 

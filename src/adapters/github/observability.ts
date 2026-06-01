@@ -34,11 +34,23 @@ export class GitHubObservabilityAdapter {
     progressSignificance?: "transition" | "retryable_failure" | "routine";
   }): Promise<void> {
     const label = stateLabel[input.lifecycleState] ?? `northstar:${input.lifecycleState}`;
+    await this.removeStaleLifecycleLabels(input.issueNumber, label);
     await this.request(`/issues/${input.issueNumber}/labels`, "POST", { labels: [label] });
     if (shouldCreateProgressComment(input.progressSignificance)) {
       await this.request(`/issues/${input.issueNumber}/comments`, "POST", { body: redactShortTokens(input.comment) });
     }
     await this.upsertIssueStatusMarker(input.issueNumber, input.statusMarkdown);
+  }
+
+  private async removeStaleLifecycleLabels(issueNumber: number, targetLabel: string): Promise<void> {
+    const labelsResult = await this.request<unknown>(`/issues/${issueNumber}/labels`, "GET");
+    const labels = Array.isArray(labelsResult) ? labelsResult as Array<{ name?: string }> : [];
+    const lifecycleLabels = new Set(Object.values(stateLabel));
+    for (const label of labels) {
+      const name = label.name;
+      if (!name || name === targetLabel || !lifecycleLabels.has(name)) continue;
+      await this.request(`/issues/${issueNumber}/labels/${encodeURIComponent(name)}`, "DELETE");
+    }
   }
 
   private async upsertIssueStatusMarker(issueNumber: number, statusMarkdown: string): Promise<void> {

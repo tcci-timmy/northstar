@@ -449,6 +449,229 @@ test("production run cycle gates thrown terminal Project projection retries unti
   }
 });
 
+test("production run cycle retries completed Project projection until evidence is synced", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-completed-retry-project-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  let now = "2026-05-31T00:00:00.000Z";
+  let attempts = 0;
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      attempts += 1;
+      if (attempts === 1) {
+        return {
+          type: "projection_result",
+          projection_target: "github_project",
+          status: "failed",
+          last_error: "project temporarily missing item",
+          next_retry_at: "2026-05-31T00:01:00.000Z",
+          mutates_lifecycle: false,
+        };
+      }
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:51", {
+      lifecycle_state: "completed",
+      runtime_context_json: {
+        issue_packet: { issue_number: "51" },
+        stage_cursor: "release",
+        pr: { prUrl: "https://github.test/owner/repo/pull/51" },
+        release: { merge_sha: "merge-51" },
+      },
+    }));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => now,
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    now = "2026-05-31T00:01:01.000Z";
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+
+    assert.deepEqual(projectSyncs.map((sync) => sync.lifecycleState), ["completed", "completed"]);
+    assert.equal(projectSyncs[1]?.fields?.Status, "Done");
+    assert.equal(projectSyncs[1]?.fields?.["PR URL"], "https://github.test/owner/repo/pull/51");
+    assert.equal(projectSyncs[1]?.fields?.["Merge SHA"], "merge-51");
+    assert.equal(store.getIssue("github:51").lifecycle_state, "completed");
+    assert.equal(store.listHistory("github:51").filter((entry) => entry.event_type === "project_projection_synced").length, 1);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("reconcile on completed issue repairs projection without re-running worker or PR creation", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-completed-repair-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:52", {
+      lifecycle_state: "completed",
+      runtime_context_json: {
+        issue_packet: { issue_number: "52" },
+        stage_cursor: "release",
+        pr: { prUrl: "https://github.test/owner/repo/pull/52", prNumber: 52 },
+        release: { merge_sha: "merge-52" },
+      },
+    }));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new ThrowingDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    }) as ReturnType<typeof createProductionOrchestrator> & {
+      reconcileIssue(input: { issueId: string }): Promise<{ next_action?: string }>;
+    };
+
+    const result = await orchestrator.reconcileIssue({ issueId: "github:52" });
+
+    assert.equal(result.next_action, "projection_repaired");
+    assert.deepEqual(projectSyncs.map((sync) => sync.lifecycleState), ["completed"]);
+    assert.equal(store.getIssue("github:52").lifecycle_state, "completed");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("retry-sync repairs completed issue progress labels and Project projection", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-retry-sync-completed-observability-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const progressSyncs: string[] = [];
+  const projectSyncs: string[] = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress(input) {
+      progressSyncs.push(input.lifecycleState);
+      return { status: "success", projection_target: "github_observability", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input.lifecycleState);
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:54", {
+      lifecycle_state: "completed",
+      runtime_context_json: {
+        issue_packet: { issue_number: "54" },
+        stage_cursor: "release",
+        pr: { prUrl: "https://github.test/owner/repo/pull/54", prNumber: 54 },
+        release: { merge_sha: "merge-54" },
+      },
+    }));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new ThrowingDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    }) as ReturnType<typeof createProductionOrchestrator> & {
+      retrySyncIssue(input: { issueId: string }): Promise<{ synced: string[]; skipped: string[]; failed: string[] }>;
+    };
+
+    const result = await orchestrator.retrySyncIssue({ issueId: "github:54" });
+
+    assert.deepEqual(progressSyncs, ["completed"]);
+    assert.deepEqual(projectSyncs, ["completed"]);
+    assert.deepEqual(result.synced.sort(), ["github_observability", "github_project"]);
+    assert.deepEqual(result.failed, []);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("run cycle reconciles externally merged issue to completed without dispatching duplicate PR", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-external-merge-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:53", {
+      lifecycle_state: "ready",
+      runtime_context_json: {
+        issue_packet: {
+          issue_number: "53",
+          title: "Already merged",
+          raw_text: "Already closed by a merged PR",
+          source_url: "https://github.test/owner/repo/issues/53",
+        },
+        stage_cursor: "implementation",
+      },
+    }));
+    const domain = new ExternallyCompletedDomainDriver();
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain,
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    const cycle = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+
+    const snapshot = store.getIssue("github:53");
+    assert.equal(snapshot.lifecycle_state, "completed");
+    assert.equal((snapshot.runtime_context_json.pr as { prNumber?: number }).prNumber, 99);
+    assert.equal((snapshot.runtime_context_json.release as { merge_sha?: string }).merge_sha, "external-merge-99");
+    assert.equal(domain.dispatches, 0);
+    assert.equal(cycle.effectsStarted, 0);
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "completed");
+    assert.equal(projectSyncs.at(-1)?.fields?.["PR URL"], "https://github.test/owner/repo/pull/99");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 class DeterministicHost implements HostAdapter {
   private root = 0;
   private child = 0;
@@ -488,6 +711,35 @@ class DeterministicHost implements HostAdapter {
 
   capabilities() {
     return ["test"];
+  }
+}
+
+class ThrowingDomainDriver extends FakeDomainDriver {
+  override async prepareStage(): Promise<never> {
+    throw new Error("domain driver should not be called");
+  }
+
+  override async finalizeWorkerArtifact(): Promise<never> {
+    throw new Error("domain driver should not be called");
+  }
+
+  override async releaseVerifiedItem(): Promise<never> {
+    throw new Error("domain driver should not be called");
+  }
+}
+
+class ExternallyCompletedDomainDriver extends ThrowingDomainDriver {
+  dispatches = 0;
+
+  async reconcileExternalCompletion() {
+    return {
+      completed: true,
+      prNumber: 99,
+      prUrl: "https://github.test/owner/repo/pull/99",
+      branch: "northstar/issue-53",
+      commitSha: "external-head-99",
+      mergeSha: "external-merge-99",
+    };
   }
 }
 
