@@ -194,6 +194,62 @@ test("production orchestrator emits progress before long worker work finishes", 
   }
 });
 
+test("production orchestrator blocks dispatch when sync worktree cannot prepare base", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-sync-worktree-block-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new ThrowingHost(),
+      domain: new SyncWorktreeFailureDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 47,
+      title: "Sync worktree blocked",
+      body: "sync worktree must gate dispatch",
+      sourceUrl: "https://github.test/owner/repo/issues/47",
+      labels: ["northstar:ready"],
+    });
+    const snapshot = await orchestrator.startIssue({ issueId: "github:47" });
+    const stored = store.getIssue("github:47");
+    const history = store.listHistory("github:47").map((entry) => entry.event_type);
+    const blockedProjection = projectSyncs.at(-1);
+
+    assert.equal(snapshot.lifecycle_state, "quarantined");
+    assert.equal(stored.lifecycle_state, "quarantined");
+    assert.equal(stored.current_session_id, undefined);
+    assert.equal(stored.runtime_context_json.owner_lease, undefined);
+    assert.equal(stored.runtime_context_json.stage_cursor, undefined);
+    assert.equal(stored.runtime_context_json.last_error, "sync worktree dirty");
+    assert.deepEqual(stored.runtime_context_json.blocked_by, ["sync_worktree"]);
+    assert.equal(blockedProjection?.lifecycleState, "quarantined");
+    assert.equal(blockedProjection?.fields?.Status, "Blocked");
+    assert.equal(blockedProjection?.fields?.["Last Error"], "sync worktree dirty");
+    assert.equal(blockedProjection?.fields?.["Blocked By"], "sync_worktree");
+    assert.equal(history.includes("dispatch_blocked_recoverable"), true);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("run cycle reconciles externally merged active issue with audit history and terminal projection", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-external-merge-active-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
@@ -898,6 +954,42 @@ class BlockingPrepareDomainDriver extends FakeDomainDriver {
       worktreePath: "/tmp/northstar/blocking-prepare",
       branch: "northstar/blocking-prepare",
     };
+  }
+}
+
+class SyncWorktreeFailureDomainDriver extends FakeDomainDriver {
+  override async prepareStage(): Promise<never> {
+    throw Object.assign(new Error("sync worktree dirty"), { code: "SYNC_WORKTREE_DIRTY" });
+  }
+}
+
+class ThrowingHost implements HostAdapter {
+  startRootSession(): never {
+    throw new Error("host dispatch should not start when sync worktree is blocked");
+  }
+
+  startBackgroundChild(): never {
+    throw new Error("host dispatch should not start when sync worktree is blocked");
+  }
+
+  recordHeartbeat() {
+    return { status: "recorded" as const };
+  }
+
+  readRootStatus() {
+    return { status: "missing" as const };
+  }
+
+  readChildStatus() {
+    return { status: "missing" };
+  }
+
+  resumeHint(rootSessionId: string) {
+    return `resume ${rootSessionId}`;
+  }
+
+  capabilities() {
+    return ["test"];
   }
 }
 

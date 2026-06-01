@@ -135,6 +135,42 @@ test("software-dev driver prepares real issue worktree and commits pushed branch
   assert.deepEqual(calls, ["prepare-worktree", "implementation-worker", "commit-push", "createPullRequest", "verification-worker"]);
 });
 
+test("software-dev release syncs dedicated base worktree after successful merge", async () => {
+  const calls: string[] = [];
+  const github = new RecordingGitHub({ calls });
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-test",
+    github,
+    worker: new RecordingWorker(calls),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+    worktree: {
+      prepareIssueWorktree: async () => {
+        calls.push("prepare-worktree");
+        return { path: "/repo/.northstar/runtime/worktrees/issue-7-template-issue", branch: "northstar/issue-7-template-issue" };
+      },
+      commitAndPush: async () => {
+        calls.push("commit-push");
+      },
+      syncBaseBranch: async () => {
+        calls.push("sync-base-worktree");
+        return { path: "/repo/.northstar/runtime/sync-worktrees/main", commitSha: "merge-sha-17" };
+      },
+    },
+  });
+
+  const prep = await driver.prepareStage(domainContext({}));
+  const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prep.branch, changedFiles: ["fixture.json"] });
+  const release = await driver.releaseVerifiedItem({ ...domainContext({}), releaseMetadata: { prNumber: pr.prNumber } });
+
+  assert.equal(release.confirmed, true);
+  assert.equal(release.mergeSha, "merge-sha-17");
+  assert.deepEqual(github.calls.slice(-2), ["mergePullRequest", "closeIssue"]);
+  assert.equal(calls.at(-1), "sync-base-worktree");
+});
+
 test("software-dev driver reuses existing PR and does not duplicate", async () => {
   const github = new RecordingGitHub({ reusedPr: true });
   const driver = new SoftwareDevDomainDriver({

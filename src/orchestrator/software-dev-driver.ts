@@ -97,8 +97,9 @@ export interface SoftwareDevGitHubGateway {
 }
 
 export interface SoftwareDevWorktree {
-  prepareIssueWorktree(input: { issueNumber: number; slug: string }): Promise<{ path: string; branch: string }>;
+  prepareIssueWorktree(input: { issueNumber: number; slug: string }): Promise<{ path: string; branch: string; baseCommit?: string }>;
   commitAndPush(input: { worktreePath: string; branch: string; message: string }): Promise<void | { commit_sha?: string; commitSha?: string }>;
+  syncBaseBranch?(): Promise<{ path: string; commitSha: string }>;
 }
 
 export class SoftwareDevRetryableError extends Error {
@@ -350,6 +351,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
 
       if (merge.merged) {
         await retryable("close issue", this.metrics, () => this.github.closeIssue(input.issue.number));
+        await this.syncBaseWorktreeAfterMerge();
         this.metrics.software_dev_driver_live_completed += 1;
         if (recoveryAttempts > 0) incrementMetric(this.metrics, "merge_conflict_recovered_prs_merged");
       }
@@ -357,6 +359,15 @@ export class SoftwareDevDomainDriver implements DomainDriver {
         confirmed: merge.merged,
         mergeSha: merge.sha,
       };
+    }
+  }
+
+  private async syncBaseWorktreeAfterMerge(): Promise<void> {
+    if (!this.worktree?.syncBaseBranch) return;
+    try {
+      await this.worktree.syncBaseBranch();
+    } catch {
+      this.metrics.software_dev_retryable_effect_failures += 1;
     }
   }
 

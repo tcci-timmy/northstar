@@ -13,9 +13,16 @@ export function planMainSync(input: {
     mode,
     worktreePath,
     commands: [
-      ...(input.syncWorktreeExists ? [] : [commandSpec("git", ["worktree", "add", "--detach", worktreePath, input.baseBranch])]),
-      commandSpec("git", ["-C", worktreePath, "fetch", "origin", input.baseBranch]),
-      commandSpec("git", ["-C", worktreePath, "reset", "--hard", `origin/${input.baseBranch}`]),
+      ...(input.syncWorktreeExists
+        ? [
+            commandSpec("git", ["-C", worktreePath, "status", "--porcelain"]),
+            commandSpec("git", ["-C", worktreePath, "fetch", "origin", input.baseBranch]),
+            commandSpec("git", ["-C", worktreePath, "merge", "--ff-only", `origin/${input.baseBranch}`]),
+          ]
+        : [
+            commandSpec("git", ["-C", input.projectRoot, "fetch", "origin", input.baseBranch]),
+            commandSpec("git", ["-C", input.projectRoot, "worktree", "add", "--detach", worktreePath, `origin/${input.baseBranch}`]),
+          ]),
     ],
     failureHistory(last_error: string) {
       return {

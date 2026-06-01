@@ -1,5 +1,5 @@
-import { mkdir, rename, rm } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { mkdir, rename, rm, stat } from "node:fs/promises";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 import { redactSecrets } from "../../runtime/redaction.ts";
 import { commandSpec } from "../platform/process.ts";
@@ -19,33 +19,54 @@ export class SoftwareDevWorktreeOperator {
   private readonly options: {
     projectRoot: string;
     worktreesDir: string;
+    syncWorktreeDir: string;
     baseBranch: string;
     runCommand: GitCommandRunner;
+    pathExists: (path: string) => Promise<boolean>;
+    ensureDirectory: (path: string) => Promise<void>;
   };
 
   constructor(options: {
     projectRoot: string;
     worktreesDir: string;
+    syncWorktreeDir?: string;
     baseBranch: string;
     runCommand: GitCommandRunner;
+    pathExists?: (path: string) => Promise<boolean>;
+    ensureDirectory?: (path: string) => Promise<void>;
   }) {
-    this.options = options;
+    this.options = {
+      ...options,
+      syncWorktreeDir: options.syncWorktreeDir ?? ".northstar/runtime/sync-worktrees/main",
+      pathExists: options.pathExists ?? defaultPathExists,
+      ensureDirectory: options.ensureDirectory ?? defaultEnsureDirectory,
+    };
   }
 
-  async prepareIssueWorktree(input: { issueNumber: number; slug: string }): Promise<{ path: string; branch: string; reused: boolean }> {
+  async prepareIssueWorktree(input: { issueNumber: number; slug: string }): Promise<{ path: string; branch: string; reused: boolean; baseCommit: string }> {
     const safeSlug = sanitizeSlug(input.slug);
     const branch = `northstar/issue-${input.issueNumber}-${safeSlug}`;
     const path = resolve(this.options.projectRoot, this.options.worktreesDir, `issue-${input.issueNumber}-${safeSlug}`);
-    const sync = await this.options.runCommand(gitCommand(["-C", this.options.projectRoot, "fetch", "origin", this.options.baseBranch]));
-    if (sync.exitCode !== 0) {
-      throw new GitOperationError("WORKTREE_BASE_SYNC_FAILED", redactSecrets(sync.stderr));
-    }
-    const command = gitCommand(["-C", this.options.projectRoot, "worktree", "add", "-b", branch, path, `origin/${this.options.baseBranch}`]);
+    const base = await this.syncBaseBranch();
+    const command = gitCommand(["-C", this.options.projectRoot, "worktree", "add", "-b", branch, path, base.commitSha]);
     const result = await this.options.runCommand(command);
     if (result.exitCode !== 0 && !/already exists/i.test(result.stderr)) {
       throw new GitOperationError("WORKTREE_CREATE_FAILED", redactSecrets(result.stderr));
     }
-    return { path, branch, reused: result.exitCode !== 0 };
+    return { path, branch, reused: result.exitCode !== 0, baseCommit: base.commitSha };
+  }
+
+  async syncBaseBranch(): Promise<{ path: string; commitSha: string }> {
+    const syncWorktreePath = resolve(this.options.projectRoot, this.options.syncWorktreeDir);
+    const exists = await this.options.pathExists(syncWorktreePath);
+    if (exists) {
+      await this.assertCleanSyncWorktree(syncWorktreePath);
+      await this.fetchSyncWorktree(syncWorktreePath);
+      await this.fastForwardSyncWorktree(syncWorktreePath);
+    } else {
+      await this.createSyncWorktree(syncWorktreePath);
+    }
+    return { path: syncWorktreePath, commitSha: await this.readCommit(syncWorktreePath, "HEAD") };
   }
 
   async commitAndPush(input: { worktreePath: string; branch: string; message: string }): Promise<{ pushed: true; commit_sha: string; reused?: true }> {
@@ -116,6 +137,42 @@ export class SoftwareDevWorktreeOperator {
     return result.stdout.trim();
   }
 
+  private async assertCleanSyncWorktree(syncWorktreePath: string): Promise<void> {
+    const status = await this.options.runCommand(gitCommand(["-C", syncWorktreePath, "status", "--porcelain"]));
+    if (status.exitCode !== 0) {
+      throw new GitOperationError("SYNC_WORKTREE_STATUS_FAILED", redactSecrets(status.stderr), { retryable: true });
+    }
+    if (status.stdout.trim().length > 0) {
+      throw new GitOperationError("SYNC_WORKTREE_DIRTY", "Sync worktree has uncommitted changes; refusing to dispatch issue worktree", { retryable: true });
+    }
+  }
+
+  private async fetchSyncWorktree(syncWorktreePath: string): Promise<void> {
+    const fetch = await this.options.runCommand(gitCommand(["-C", syncWorktreePath, "fetch", "origin", this.options.baseBranch]));
+    if (fetch.exitCode !== 0) {
+      throw new GitOperationError("SYNC_WORKTREE_FETCH_FAILED", redactSecrets(fetch.stderr), { retryable: true });
+    }
+  }
+
+  private async fastForwardSyncWorktree(syncWorktreePath: string): Promise<void> {
+    const merge = await this.options.runCommand(gitCommand(["-C", syncWorktreePath, "merge", "--ff-only", `origin/${this.options.baseBranch}`]));
+    if (merge.exitCode !== 0) {
+      throw new GitOperationError("SYNC_WORKTREE_FAST_FORWARD_FAILED", redactSecrets(merge.stderr), { retryable: true });
+    }
+  }
+
+  private async createSyncWorktree(syncWorktreePath: string): Promise<void> {
+    await this.options.ensureDirectory(dirname(syncWorktreePath));
+    const fetch = await this.options.runCommand(gitCommand(["-C", this.options.projectRoot, "fetch", "origin", this.options.baseBranch]));
+    if (fetch.exitCode !== 0) {
+      throw new GitOperationError("SYNC_WORKTREE_FETCH_FAILED", redactSecrets(fetch.stderr), { retryable: true });
+    }
+    const add = await this.options.runCommand(gitCommand(["-C", this.options.projectRoot, "worktree", "add", "--detach", syncWorktreePath, `origin/${this.options.baseBranch}`]));
+    if (add.exitCode !== 0) {
+      throw new GitOperationError("SYNC_WORKTREE_CREATE_FAILED", redactSecrets(add.stderr), { retryable: true });
+    }
+  }
+
   private async reuseRemoteBranch(worktreePath: string, branch: string): Promise<{ pushed: true; commit_sha: string; reused: true }> {
     const remote = await this.options.runCommand(gitCommand(["-C", worktreePath, "ls-remote", "origin", `refs/heads/${branch}`]));
     if (remote.exitCode !== 0) {
@@ -179,4 +236,17 @@ function errorMessage(error: unknown): string {
 
 function isNonFastForwardPushRejection(stderr: string): boolean {
   return /\[rejected\].*\(fetch first\)|non-fast-forward|Updates were rejected/i.test(stderr);
+}
+
+async function defaultPathExists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function defaultEnsureDirectory(path: string): Promise<void> {
+  await mkdir(path, { recursive: true });
 }

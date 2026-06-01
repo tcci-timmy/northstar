@@ -43,6 +43,17 @@ test("local main sync uses dedicated sync worktree and never root checkout main"
   assert.equal(plan.worktreePath, "/home/timmypai/apps/vocab1/.northstar/runtime/sync-worktrees/main");
   assert.equal(plan.commands.some((command) => command.argv.join(" ") === "git checkout main"), false);
   assert.equal(plan.commands.some((command) => command.argv.join(" ") === "git switch main"), false);
+  assert.equal(plan.commands.some((command) => command.argv.join(" ") === "git reset --hard origin/main"), false);
+  assert.deepEqual(plan.commands.at(-1)?.argv, [
+    "git",
+    "-C",
+    "/home/timmypai/apps/vocab1",
+    "worktree",
+    "add",
+    "--detach",
+    "/home/timmypai/apps/vocab1/.northstar/runtime/sync-worktrees/main",
+    "origin/main",
+  ]);
 });
 
 test("worktree cleanup failure is represented as retryable effect history", () => {
@@ -382,6 +393,11 @@ test("worktree sync plans cover create, reuse, failure, and repair", () => {
 
   assert.equal(createPlan.mode, "create");
   assert.equal(reusePlan.mode, "reuse");
+  assert.deepEqual(reusePlan.commands.map((command) => command.argv.slice(2, 5).join(" ")), [
+    "/home/timmypai/apps/vocab1/.northstar/runtime/sync-worktrees/main status --porcelain",
+    "/home/timmypai/apps/vocab1/.northstar/runtime/sync-worktrees/main fetch origin",
+    "/home/timmypai/apps/vocab1/.northstar/runtime/sync-worktrees/main merge --ff-only",
+  ]);
   assert.equal(createPlan.failureHistory("boom").event_type, "effect_failed_retryable");
   assert.equal(createPlan.repairHistory().payload.action, "repair_sync_worktree");
 });

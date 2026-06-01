@@ -15,9 +15,12 @@ test("plans issue worktree outside consumer root and uses argv arrays", async ()
   const operator = new SoftwareDevWorktreeOperator({
     projectRoot: "/repo",
     worktreesDir: ".northstar/runtime/worktrees",
+    syncWorktreeDir: ".northstar/runtime/sync-worktrees/main",
     baseBranch: "main",
+    pathExists: async () => true,
     runCommand: async (command) => {
       calls.push(command);
+      if (command.args.includes("rev-parse")) return { exitCode: 0, stdout: "origin-main-sha\n", stderr: "" };
       return { exitCode: 0, stdout: "", stderr: "" };
     },
   });
@@ -28,19 +31,60 @@ test("plans issue worktree outside consumer root and uses argv arrays", async ()
   assert.equal(worktree.branch, "northstar/issue-42-build-report");
   assert.deepEqual(calls[0], {
     command: "git",
-    args: ["-C", "/repo", "fetch", "origin", "main"],
+    args: ["-C", "/repo/.northstar/runtime/sync-worktrees/main", "status", "--porcelain"],
   });
   assert.deepEqual(calls[1], {
     command: "git",
-    args: ["-C", "/repo", "worktree", "add", "-b", "northstar/issue-42-build-report", "/repo/.northstar/runtime/worktrees/issue-42-build-report", "origin/main"],
+    args: ["-C", "/repo/.northstar/runtime/sync-worktrees/main", "fetch", "origin", "main"],
   });
+  assert.deepEqual(calls[2], {
+    command: "git",
+    args: ["-C", "/repo/.northstar/runtime/sync-worktrees/main", "merge", "--ff-only", "origin/main"],
+  });
+  assert.deepEqual(calls[3], {
+    command: "git",
+    args: ["-C", "/repo/.northstar/runtime/sync-worktrees/main", "rev-parse", "HEAD"],
+  });
+  assert.deepEqual(calls[4], {
+    command: "git",
+    args: ["-C", "/repo", "worktree", "add", "-b", "northstar/issue-42-build-report", "/repo/.northstar/runtime/worktrees/issue-42-build-report", "origin-main-sha"],
+  });
+  assert.equal(worktree.baseCommit, "origin-main-sha");
+});
+
+test("prepare issue worktree creates missing sync worktree before using its head", async () => {
+  const calls: Array<{ command: string; args: string[] }> = [];
+  const operator = new SoftwareDevWorktreeOperator({
+    projectRoot: "/repo",
+    worktreesDir: ".northstar/runtime/worktrees",
+    syncWorktreeDir: ".northstar/runtime/sync-worktrees/main",
+    baseBranch: "main",
+    pathExists: async () => false,
+    ensureDirectory: async () => {},
+    runCommand: async (command) => {
+      calls.push(command);
+      if (command.args.includes("rev-parse")) return { exitCode: 0, stdout: "fresh-origin-main\n", stderr: "" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const worktree = await operator.prepareIssueWorktree({ issueNumber: 43, slug: "missing sync" });
+
+  assert.deepEqual(calls.slice(0, 3), [
+    { command: "git", args: ["-C", "/repo", "fetch", "origin", "main"] },
+    { command: "git", args: ["-C", "/repo", "worktree", "add", "--detach", "/repo/.northstar/runtime/sync-worktrees/main", "origin/main"] },
+    { command: "git", args: ["-C", "/repo/.northstar/runtime/sync-worktrees/main", "rev-parse", "HEAD"] },
+  ]);
+  assert.equal(worktree.baseCommit, "fresh-origin-main");
 });
 
 test("prepare issue worktree surfaces base sync failures", async () => {
   const operator = new SoftwareDevWorktreeOperator({
     projectRoot: "/repo",
     worktreesDir: ".northstar/runtime/worktrees",
+    syncWorktreeDir: ".northstar/runtime/sync-worktrees/main",
     baseBranch: "main",
+    pathExists: async () => true,
     runCommand: async (command) => {
       if (command.args.includes("fetch")) return { exitCode: 1, stdout: "", stderr: "fatal ghp_abcdefghijklmnop1234" };
       return { exitCode: 0, stdout: "", stderr: "" };
@@ -49,8 +93,52 @@ test("prepare issue worktree surfaces base sync failures", async () => {
 
   await assert.rejects(
     () => operator.prepareIssueWorktree({ issueNumber: 1, slug: "base sync" }),
-    (error) => error instanceof Error && "code" in error && error.code === "WORKTREE_BASE_SYNC_FAILED" && !/ghp_/.test(error.message),
+    (error) => error instanceof Error && "code" in error && error.code === "SYNC_WORKTREE_FETCH_FAILED" && !/ghp_/.test(error.message),
   );
+});
+
+test("prepare issue worktree blocks dispatch when sync worktree is dirty", async () => {
+  const calls: Array<{ command: string; args: string[] }> = [];
+  const operator = new SoftwareDevWorktreeOperator({
+    projectRoot: "/repo",
+    worktreesDir: ".northstar/runtime/worktrees",
+    syncWorktreeDir: ".northstar/runtime/sync-worktrees/main",
+    baseBranch: "main",
+    pathExists: async () => true,
+    runCommand: async (command) => {
+      calls.push(command);
+      if (command.args.includes("status")) return { exitCode: 0, stdout: " M package.json\n", stderr: "" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  await assert.rejects(
+    () => operator.prepareIssueWorktree({ issueNumber: 44, slug: "dirty sync" }),
+    (error) => error instanceof Error && "code" in error && error.code === "SYNC_WORKTREE_DIRTY",
+  );
+  assert.equal(calls.some((command) => command.args.includes("worktree") && command.args.includes("add") && command.args.includes("-b")), false);
+});
+
+test("prepare issue worktree blocks dispatch when sync worktree cannot fast-forward", async () => {
+  const calls: Array<{ command: string; args: string[] }> = [];
+  const operator = new SoftwareDevWorktreeOperator({
+    projectRoot: "/repo",
+    worktreesDir: ".northstar/runtime/worktrees",
+    syncWorktreeDir: ".northstar/runtime/sync-worktrees/main",
+    baseBranch: "main",
+    pathExists: async () => true,
+    runCommand: async (command) => {
+      calls.push(command);
+      if (command.args.includes("merge")) return { exitCode: 1, stdout: "", stderr: "fatal: Not possible to fast-forward" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  await assert.rejects(
+    () => operator.prepareIssueWorktree({ issueNumber: 45, slug: "ff failure" }),
+    (error) => error instanceof Error && "code" in error && error.code === "SYNC_WORKTREE_FAST_FORWARD_FAILED",
+  );
+  assert.equal(calls.some((command) => command.args.includes("worktree") && command.args.includes("add") && command.args.includes("-b")), false);
 });
 
 test("commit and push rejects empty unchanged branch", async () => {
@@ -145,10 +233,14 @@ test("prepare issue worktree reuses existing worktree instead of failing", async
   const operator = new SoftwareDevWorktreeOperator({
     projectRoot: "/repo",
     worktreesDir: ".northstar/runtime/worktrees",
+    syncWorktreeDir: ".northstar/runtime/sync-worktrees/main",
     baseBranch: "main",
-    runCommand: async (command) => command.args.includes("fetch")
-      ? { exitCode: 0, stdout: "", stderr: "" }
-      : { exitCode: 128, stdout: "", stderr: "fatal: already exists" },
+    pathExists: async () => true,
+    runCommand: async (command) => {
+      if (command.args.includes("rev-parse")) return { exitCode: 0, stdout: "base-sha\n", stderr: "" };
+      if (command.args.includes("worktree") && command.args.includes("add")) return { exitCode: 128, stdout: "", stderr: "fatal: already exists" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
   });
 
   const worktree = await operator.prepareIssueWorktree({ issueNumber: 7, slug: "Existing Branch!" });
@@ -161,10 +253,14 @@ test("worktree command failures are redacted and surfaced with stable codes", as
   const createFailure = new SoftwareDevWorktreeOperator({
     projectRoot: "/repo",
     worktreesDir: ".northstar/runtime/worktrees",
+    syncWorktreeDir: ".northstar/runtime/sync-worktrees/main",
     baseBranch: "main",
-    runCommand: async (command) => command.args.includes("fetch")
-      ? { exitCode: 0, stdout: "", stderr: "" }
-      : { exitCode: 1, stdout: "", stderr: "fatal ghp_abcdefghijklmnop1234" },
+    pathExists: async () => true,
+    runCommand: async (command) => {
+      if (command.args.includes("rev-parse")) return { exitCode: 0, stdout: "base-sha\n", stderr: "" };
+      if (command.args.includes("worktree") && command.args.includes("add")) return { exitCode: 1, stdout: "", stderr: "fatal ghp_abcdefghijklmnop1234" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
   });
 
   await assert.rejects(

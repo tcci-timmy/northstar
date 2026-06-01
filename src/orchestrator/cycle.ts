@@ -102,12 +102,29 @@ export function createProductionOrchestrator(options: {
         stage: stageName,
         role: roleName,
       });
-      const prepared = await options.domain.prepareStage(domainContext({
-        snapshot,
-        workflow,
-        stageName,
-        roleName,
-      }));
+      let prepared: Awaited<ReturnType<DomainDriver["prepareStage"]>>;
+      try {
+        prepared = await options.domain.prepareStage(domainContext({
+          snapshot,
+          workflow,
+          stageName,
+          roleName,
+        }));
+      } catch (error) {
+        if (!isRecoverableDispatchBlocker(error)) throw error;
+        const blocked = recoverableDispatchBlockedResult({
+          snapshot,
+          workflow,
+          error,
+          now: options.now(),
+        });
+        options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, blocked.history, blocked.snapshot);
+        await syncIssueProgress(options.observability, blocked.snapshot, options.now(), `Dispatch blocked: ${errorMessage(error)}`);
+        await syncProjectProjection(options.observability, manual, options.store, blocked.snapshot, workflow, options.projectId, {
+          progress: options.progress,
+        });
+        return blocked.snapshot;
+      }
       const dispatch = dispatchStageRoot({
         host: options.host,
         workflow,
@@ -746,6 +763,58 @@ function projectFieldsForSnapshot(snapshot: IssueSnapshot, workflow: WorkflowDef
     "Retry Count": retryCountForSnapshot(snapshot),
     "Blocked By": blockedByForSnapshot(snapshot),
   };
+}
+
+function recoverableDispatchBlockedResult(input: {
+  snapshot: IssueSnapshot;
+  workflow: WorkflowDefinition;
+  error: unknown;
+  now: string;
+}) {
+  const code = errorCode(input.error) ?? "DISPATCH_BLOCKED_RECOVERABLE";
+  const message = errorMessage(input.error);
+  const result = applyRuntimeEvents(input.snapshot, input.workflow, [{
+    type: "operator_quarantine",
+    reason: `Recoverable dispatch blocked by ${code}: ${message}`,
+  }]);
+  result.snapshot.runtime_context_json = {
+    ...result.snapshot.runtime_context_json,
+    last_error: message,
+    blocked_by: ["sync_worktree"],
+    recoverable: true,
+    blocked_error_code: code,
+  };
+  result.history.push({
+    event_type: "dispatch_blocked_recoverable",
+    payload: {
+      code,
+      message,
+      blocked_by: "sync_worktree",
+      at: input.now,
+    },
+  });
+  return result;
+}
+
+function isRecoverableDispatchBlocker(error: unknown): boolean {
+  return [
+    "SYNC_WORKTREE_DIRTY",
+    "SYNC_WORKTREE_STATUS_FAILED",
+    "SYNC_WORKTREE_FETCH_FAILED",
+    "SYNC_WORKTREE_FAST_FORWARD_FAILED",
+    "SYNC_WORKTREE_CREATE_FAILED",
+    "WORKTREE_BASE_SYNC_FAILED",
+  ].includes(errorCode(error) ?? "");
+}
+
+function errorCode(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null || !("code" in error)) return undefined;
+  const value = (error as { code?: unknown }).code;
+  return typeof value === "string" ? value : undefined;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function recordProjectProjectionResult(

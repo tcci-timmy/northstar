@@ -80,6 +80,7 @@ export async function createProductionDependencies(input: {
   const worktree = new SoftwareDevWorktreeOperator({
     projectRoot: input.config.project.root,
     worktreesDir: input.config.git.worktreesDir,
+    syncWorktreeDir: input.config.git.syncWorktreeDir,
     baseBranch: input.config.git.baseBranch,
     runCommand,
   });
