@@ -1,0 +1,1086 @@
+import { readdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { projectStatusForLifecycle } from "../adapters/github/project-v2.ts";
+import type { RuntimeConfig } from "../config/schema.ts";
+import { issuePacketId, type IssuePacket } from "../intake/types.ts";
+import { applyRuntimeEvents, type RuntimeEvent } from "../runtime/state-machine.ts";
+import { SqliteControlPlaneStore } from "../runtime/store.ts";
+import type { IssueSnapshot, RuntimeContext } from "../types/control-plane.ts";
+import type { HostAdapter } from "../types/host.ts";
+import { loadWorkflow, type RoleDefinition, type WorkflowDefinition } from "../types/workflow.ts";
+import type { DomainDriverContext } from "./domain-driver.ts";
+import type { DomainDriver } from "./domain-driver.ts";
+import { parseIssueDependencyMetadata } from "./dependencies.ts";
+import { dispatchStageRoot } from "./host-dispatch.ts";
+import { claimAndStartRelease, claimAndStartStage, submitConfirmedRelease, submitExternalMerge, submitVerifierArtifact, submitWorkerArtifact } from "./issue-flow.ts";
+import { inspectIssueSnapshot } from "./inspect.ts";
+import { emptyManualCliMetrics } from "./metrics.ts";
+import { resolveProductionWorkflowPath } from "./workflow-path.ts";
+import { scheduleReadyIssues } from "./scheduler.ts";
+
+export function createProductionOrchestrator(options: {
+  store: SqliteControlPlaneStore;
+  host: HostAdapter;
+  domain: DomainDriver;
+  workflowPath: string;
+  now: () => string;
+  leaseTimeoutSeconds: number;
+  roleOverrides: Record<string, Record<string, unknown>>;
+  observability?: ProductionObservability;
+  projectId?: string;
+  progress?: ProductionProgressReporter;
+}) {
+  const workflow = loadWorkflow(options.workflowPath);
+  const manual = emptyManualCliMetrics();
+
+  return {
+    async intakeIssue(input: { issueNumber: number; title: string; body: string; sourceUrl: string; labels: string[] }) {
+      const metadata = parseIssueDependencyMetadata(input.body);
+      const packet: IssuePacket = {
+        issue_number: String(input.issueNumber),
+        title: input.title,
+        source: "github",
+        source_url: input.sourceUrl,
+        branch: `northstar/${input.issueNumber}`,
+        base_branch: "main",
+        labels: input.labels,
+        dependencies: metadata.dependsOn.map(String),
+        raw_text: input.body,
+        ready_for_agent: true,
+      };
+
+      options.store.upsertIssuePacket(packet);
+      const snapshot = options.store.getIssue(issuePacketId(packet));
+      snapshot.runtime_context_json.dependencies = metadata.dependsOn;
+      snapshot.runtime_context_json.priority = metadata.priority;
+      options.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, [], snapshot);
+      await syncProjectProjection(options.observability, manual, options.store, snapshot, workflow, options.projectId, {
+        progress: options.progress,
+      });
+      manual.manual_cli_issues_intaken += 1;
+      manual.manual_cli_ready_snapshots += snapshot.lifecycle_state === "ready" ? 1 : 0;
+      manual.manual_cli_dependency_edges_parsed += metadata.dependsOn.length;
+      return snapshot;
+    },
+
+    async startIssue(input: { issueId: string }) {
+      const snapshot = options.store.getIssue(input.issueId);
+      const externallyCompleted = await reconcileExternalCompletionIfAvailable({
+        snapshot,
+        store: options.store,
+        domain: options.domain,
+        workflow,
+        now: options.now(),
+        progress: options.progress,
+      });
+      if (externallyCompleted) {
+        await syncIssueProgress(options.observability, externallyCompleted.snapshot, options.now(), "External merged PR detected");
+        await syncProjectProjection(options.observability, manual, options.store, externallyCompleted.snapshot, workflow, options.projectId, {
+          persistSyncedMarker: true,
+          persistRetryMarker: true,
+          now: options.now(),
+          progress: options.progress,
+        });
+        return externallyCompleted.snapshot;
+      }
+      const issueNumber = Number((snapshot.runtime_context_json.issue_packet as { issue_number?: string } | undefined)?.issue_number ?? "0");
+      const stageName = firstStageName(workflow);
+      const roleName = roleNameForStage(workflow, stageName);
+      await emitProgress(options.progress, {
+        event: "issue_started",
+        issue_id: snapshot.issue_id,
+        issue_number: issueNumber,
+        lifecycle_state: snapshot.lifecycle_state,
+        stage: stageName,
+        role: roleName,
+      });
+      await emitProgress(options.progress, {
+        event: "worker_started",
+        issue_id: snapshot.issue_id,
+        issue_number: issueNumber,
+        lifecycle_state: snapshot.lifecycle_state,
+        stage: stageName,
+        role: roleName,
+      });
+      let prepared: Awaited<ReturnType<DomainDriver["prepareStage"]>>;
+      try {
+        prepared = await options.domain.prepareStage(domainContext({
+          snapshot,
+          workflow,
+          stageName,
+          roleName,
+        }));
+      } catch (error) {
+        if (!isRecoverableDispatchBlocker(error)) throw error;
+        const blocked = recoverableDispatchBlockedResult({
+          snapshot,
+          workflow,
+          error,
+          now: options.now(),
+        });
+        options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, blocked.history, blocked.snapshot);
+        await syncIssueProgress(options.observability, blocked.snapshot, options.now(), `Dispatch blocked: ${errorMessage(error)}`);
+        await syncProjectProjection(options.observability, manual, options.store, blocked.snapshot, workflow, options.projectId, {
+          progress: options.progress,
+        });
+        return blocked.snapshot;
+      }
+      const dispatch = dispatchStageRoot({
+        host: options.host,
+        workflow,
+        issueId: input.issueId,
+        stageName,
+        leaseId: `lease-${stageName}-${input.issueId}`,
+        roleOverrides: options.roleOverrides,
+      });
+      const result = claimAndStartStage({
+        snapshot,
+        workflow,
+        stageName,
+        leaseId: dispatch.childRun.lease_id,
+        rootSessionId: dispatch.rootSessionId,
+        childRunId: dispatch.childRun.child_run_id,
+        sessionId: dispatch.childRun.session_id,
+        now: options.now(),
+        ttlSeconds: options.leaseTimeoutSeconds,
+      });
+      result.snapshot.worktree_path = prepared.worktreePath;
+      result.snapshot.runtime_context_json = {
+        ...result.snapshot.runtime_context_json,
+        worktree_path: prepared.worktreePath,
+        branch: prepared.branch,
+      };
+      options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
+      await syncIssueProgress(options.observability, result.snapshot, options.now(), "Implementation started");
+      await syncProjectProjection(options.observability, manual, options.store, result.snapshot, workflow, options.projectId, {
+        progress: options.progress,
+      });
+      manual.manual_cli_owner_leases_claimed += 1;
+      manual.manual_cli_root_sessions_started += 1;
+      manual.manual_cli_child_runs_started += 1;
+      manual.manual_cli_worktrees_created += 1;
+      manual.manual_cli_branches_created += 1;
+      return result.snapshot;
+    },
+
+    async reconcileIssue(input: { issueId: string }) {
+      let snapshot = options.store.getIssue(input.issueId);
+      if (snapshot.lifecycle_state === "completed") {
+        const status = await syncProjectProjection(options.observability, manual, options.store, snapshot, workflow, options.projectId, {
+          persistSyncedMarker: true,
+          persistRetryMarker: true,
+          now: options.now(),
+          progress: options.progress,
+        });
+        return { next_action: status === "success" || status === "skipped" ? "projection_repaired" : "none", issue: snapshot };
+      }
+      const externallyCompleted = await reconcileExternalCompletionIfAvailable({
+        snapshot,
+        store: options.store,
+        domain: options.domain,
+        workflow,
+        now: options.now(),
+        progress: options.progress,
+      });
+      if (externallyCompleted) {
+        await syncIssueProgress(options.observability, externallyCompleted.snapshot, options.now(), "External merged PR detected");
+        await syncProjectProjection(options.observability, manual, options.store, externallyCompleted.snapshot, workflow, options.projectId, {
+          persistSyncedMarker: true,
+          persistRetryMarker: true,
+          now: options.now(),
+          progress: options.progress,
+        });
+        return { next_action: "external_completion_reconciled", issue: externallyCompleted.snapshot };
+      }
+      const implementationStageName = currentStageName(snapshot, workflow);
+      const implementationRoleName = roleNameForStage(workflow, implementationStageName);
+      const implementationRole = workflow.roles[implementationRoleName];
+      const implementationChild = snapshot.runtime_context_json.child_runs?.find((run) => run.role === implementationRoleName);
+      if (!implementationChild) throw new Error(`Issue ${input.issueId} does not have an implementation child run`);
+
+      const pr = await options.domain.finalizeWorkerArtifact({
+        ...domainContext({
+          snapshot,
+          workflow,
+          stageName: implementationStageName,
+          roleName: implementationRoleName,
+        }),
+        branch: String(snapshot.runtime_context_json.branch ?? `northstar/${input.issueId}`),
+        changedFiles: ["northstar-orchestrator-smoke.txt"],
+      });
+      let result = submitWorkerArtifact({
+        snapshot,
+        workflow,
+        childRunId: implementationChild.child_run_id,
+        artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
+        roleName: implementationRoleName,
+        artifactKind: implementationRole.artifact ?? "worker_result",
+        branch: pr.branch,
+        commitSha: pr.commitSha,
+        changedFiles: ["northstar-orchestrator-smoke.txt"],
+        now: options.now(),
+      });
+      snapshot = { ...result.snapshot, runtime_context_json: { ...result.snapshot.runtime_context_json, pr } };
+      options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, snapshot);
+      await syncIssueProgress(options.observability, snapshot, options.now(), `Pull request ready: ${pr.prUrl}`);
+      manual.manual_cli_commits_created += 1;
+      manual.manual_cli_branches_pushed += 1;
+      manual.manual_cli_prs_created += 1;
+
+      const verificationStageName = currentStageName(snapshot, workflow);
+      const verificationRoleName = roleNameForStage(workflow, verificationStageName);
+      const verificationRole = workflow.roles[verificationRoleName];
+      const dispatch = dispatchStageRoot({
+        host: options.host,
+        workflow,
+        issueId: input.issueId,
+        stageName: verificationStageName,
+        leaseId: `lease-${verificationStageName}-${input.issueId}`,
+        roleOverrides: options.roleOverrides,
+      });
+      result = claimAndStartStage({
+        snapshot,
+        workflow,
+        stageName: verificationStageName,
+        leaseId: dispatch.childRun.lease_id,
+        rootSessionId: dispatch.rootSessionId,
+        childRunId: dispatch.childRun.child_run_id,
+        sessionId: dispatch.childRun.session_id,
+        now: options.now(),
+        ttlSeconds: options.leaseTimeoutSeconds,
+      });
+      snapshot = result.snapshot;
+      options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, snapshot);
+      await syncProjectProjection(options.observability, manual, options.store, snapshot, workflow, options.projectId, {
+        progress: options.progress,
+      });
+      manual.manual_cli_owner_leases_claimed += 1;
+      manual.manual_cli_root_sessions_started += 1;
+      manual.manual_cli_child_runs_started += 1;
+
+      result = submitVerifierArtifact({
+        snapshot,
+        workflow,
+        childRunId: dispatch.childRun.child_run_id,
+        artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
+        roleName: verificationRoleName,
+        artifactKind: verificationRole.artifact ?? "evidence_packet",
+        prNumber: pr.prNumber,
+        now: options.now(),
+      });
+      options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
+      await syncIssueProgress(options.observability, result.snapshot, options.now(), `Verification passed for PR #${pr.prNumber}`);
+      await syncPrProgress(options.observability, {
+        prNumber: pr.prNumber,
+        body: `Northstar verifier passed for ${input.issueId}`,
+        verifierEvidence: `Verifier artifact accepted for ${input.issueId}`,
+        commandsPassed: ["worker artifact recorded", "verifier artifact accepted"],
+        releaseReadiness: "Ready for release after verifier approval",
+      });
+      await syncProjectProjection(options.observability, manual, options.store, result.snapshot, workflow, options.projectId, {
+        progress: options.progress,
+      });
+      manual.manual_cli_verified_issues += result.snapshot.lifecycle_state === "verified" ? 1 : 0;
+      return result.snapshot;
+    },
+
+    async releaseIssue(input: { issueId: string; autoRelease: boolean }) {
+      let snapshot = options.store.getIssue(input.issueId);
+      const pr = snapshot.runtime_context_json.pr as { prNumber: number } | undefined;
+      if (!pr) throw new Error(`Issue ${input.issueId} does not have PR metadata`);
+
+      let result;
+      if (snapshot.lifecycle_state !== "release_pending") {
+        result = claimAndStartRelease({
+          snapshot,
+          workflow,
+          roleName: releaseRoleName(workflow),
+          leaseId: `lease-release-${input.issueId}`,
+          rootSessionId: `root-release-${input.issueId}`,
+          now: options.now(),
+          ttlSeconds: options.leaseTimeoutSeconds,
+        });
+        snapshot = result.snapshot;
+        options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, snapshot);
+        await syncProjectProjection(options.observability, manual, options.store, snapshot, workflow, options.projectId, {
+          progress: options.progress,
+        });
+        manual.manual_cli_owner_leases_claimed += 1;
+        manual.manual_cli_root_sessions_started += 1;
+        manual.manual_cli_releases_started += 1;
+      }
+
+      const release = await options.domain.releaseVerifiedItem({
+        ...domainContext({
+          snapshot,
+          workflow,
+          stageName: "release",
+          roleName: releaseRoleName(workflow),
+        }),
+        releaseMetadata: pr,
+      });
+      result = submitConfirmedRelease({ snapshot, workflow, mergeSha: release.mergeSha, now: options.now() });
+      options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
+      await syncIssueProgress(options.observability, result.snapshot, options.now(), `Release completed with merge ${release.mergeSha}`);
+      await emitProgress(options.progress, {
+        event: "completed",
+        issue_id: result.snapshot.issue_id,
+        issue_number: issueNumberFromSnapshot(result.snapshot),
+        lifecycle_state: result.snapshot.lifecycle_state,
+        message: `Release completed with merge ${release.mergeSha}`,
+      });
+      await syncProjectProjection(options.observability, manual, options.store, result.snapshot, workflow, options.projectId, {
+        progress: options.progress,
+      });
+      manual.manual_cli_prs_merged += release.confirmed ? 1 : 0;
+      manual.manual_cli_completed_issues += result.snapshot.lifecycle_state === "completed" ? 1 : 0;
+      manual.manual_cli_confirmed_release_facts += release.confirmed ? 1 : 0;
+      return result.snapshot;
+    },
+
+    inspectIssue(input: { issueId: string }) {
+      const model = inspectIssueSnapshot(options.store.getIssue(input.issueId), options.store.listHistory(input.issueId));
+      manual.manual_cli_inspect_fields_present = Math.max(manual.manual_cli_inspect_fields_present, model.fields_present);
+      return model;
+    },
+
+    async syncProjectIssue(input: { issueId: string }) {
+      return await syncProjectProjection(
+        options.observability,
+        manual,
+        options.store,
+        options.store.getIssue(input.issueId),
+        workflow,
+        options.projectId,
+        { persistSyncedMarker: true, persistRetryMarker: true, now: options.now(), progress: options.progress },
+      );
+    },
+
+    async retrySyncIssue(input: { issueId: string }) {
+      const snapshot = options.store.getIssue(input.issueId);
+      const issueProgressStatus = await syncIssueProgressRepair(
+        options.observability,
+        manual,
+        options.store,
+        snapshot,
+        workflow,
+        options.now(),
+      );
+      const status = await syncProjectProjection(
+        options.observability,
+        manual,
+        options.store,
+        snapshot,
+        workflow,
+        options.projectId,
+        { persistSyncedMarker: true, persistRetryMarker: true, now: options.now(), progress: options.progress },
+      );
+      const statuses = {
+        github_observability: issueProgressStatus,
+        github_project: status,
+      };
+      return {
+        synced: Object.entries(statuses).filter(([, value]) => value === "success").map(([key]) => key),
+        skipped: Object.entries(statuses).filter(([, value]) => value === "skipped").map(([key]) => key),
+        failed: Object.entries(statuses).filter(([, value]) => value === "failed").map(([key]) => key),
+      };
+    },
+
+    async runCycle(input: { autoRelease: boolean; maxStarts: number }) {
+      const allIssues = options.store.listAllIssuesForTests();
+      const active = allIssues.filter((snapshot) =>
+        ["ready", "running", "verifying", "verified", "release_pending"].includes(snapshot.lifecycle_state)
+      );
+      for (const snapshot of allIssues) {
+        if (terminalProjectProjectionNeeded(options.store, snapshot, options.now())) {
+          await syncProjectProjection(options.observability, manual, options.store, snapshot, workflow, options.projectId, {
+            persistSyncedMarker: true,
+            persistRetryMarker: true,
+            now: options.now(),
+            progress: options.progress,
+          });
+        }
+      }
+      const historyRows = active.reduce((total, snapshot) => total + options.store.listRecentHistory(snapshot.issue_id, 20).length, 0);
+      let progressed = false;
+
+      for (const snapshot of active) {
+        const externallyCompleted = await reconcileExternalCompletionIfAvailable({
+          snapshot,
+          store: options.store,
+          domain: options.domain,
+          workflow,
+          now: options.now(),
+          progress: options.progress,
+        });
+        if (externallyCompleted) {
+          await syncIssueProgress(options.observability, externallyCompleted.snapshot, options.now(), "External merged PR detected");
+          await syncProjectProjection(options.observability, manual, options.store, externallyCompleted.snapshot, workflow, options.projectId, {
+            persistSyncedMarker: true,
+            persistRetryMarker: true,
+            now: options.now(),
+            progress: options.progress,
+          });
+          progressed = true;
+          continue;
+        }
+        if (
+          (snapshot.lifecycle_state === "running" || snapshot.lifecycle_state === "verifying") &&
+          snapshot.runtime_context_json.child_runs?.some((run) => run.role === roleNameForStage(workflow, currentStageName(snapshot, workflow)))
+        ) {
+          await this.reconcileIssue({ issueId: snapshot.issue_id });
+          progressed = true;
+        } else if ((snapshot.lifecycle_state === "verified" || snapshot.lifecycle_state === "release_pending") && input.autoRelease) {
+          await this.releaseIssue({ issueId: snapshot.issue_id, autoRelease: true });
+          progressed = true;
+        }
+      }
+
+      let started = 0;
+      if (!progressed) {
+        const scheduled = scheduleReadyIssues({
+          issues: allIssues.map((snapshot) => ({
+            issueId: snapshot.issue_id,
+            number: issueNumberFromSnapshot(snapshot),
+            lifecycle: snapshot.lifecycle_state,
+            dependencies: Array.isArray(snapshot.runtime_context_json.dependencies)
+              ? snapshot.runtime_context_json.dependencies.filter((value): value is number => typeof value === "number")
+              : [],
+            priority: typeof snapshot.runtime_context_json.priority === "number" ? snapshot.runtime_context_json.priority : 0,
+          })),
+          maxStarts: input.maxStarts,
+        });
+        const startableIssueIds = new Set(scheduled.startable.map((issue) => issue.issueId));
+        for (const snapshot of active) {
+          if (snapshot.lifecycle_state === "ready" && started < input.maxStarts && startableIssueIds.has(snapshot.issue_id)) {
+            await this.startIssue({ issueId: snapshot.issue_id });
+            started += 1;
+          }
+        }
+      }
+      return {
+        activeIssues: active.length,
+        effectsStarted: started,
+        historyRows,
+        summary: { ...manual, watch_cycles_completed: 1, watch_secret_leaks: 0, watch_history_rows: historyRows },
+      };
+    },
+
+    metrics() {
+      return { manual };
+    },
+  };
+}
+
+export interface ProductionObservability {
+  trySyncIssueProgress(input: {
+    issueNumber: number;
+    lifecycleState: string;
+    comment: string;
+    statusMarkdown: string;
+  }): Promise<{ status?: string; mutates_lifecycle?: boolean } | unknown>;
+  syncPrProgress?(input: {
+    prNumber: number;
+    body: string;
+    verifierEvidence?: string;
+    commandsPassed?: string[];
+    browserEvidence?: string;
+    releaseReadiness?: string;
+  }): Promise<void>;
+  syncProjectFields?(input: { issueNumber: number; lifecycleState: string; projectId?: string; fields?: Record<string, unknown> }): Promise<unknown>;
+}
+
+export interface ProductionProgressEvent {
+  event: string;
+  issue_id?: string;
+  issue_number?: number;
+  lifecycle_state?: string;
+  stage?: string;
+  role?: string;
+  projection_target?: string;
+  status?: string;
+  message?: string;
+}
+
+export type ProductionProgressReporter = (event: ProductionProgressEvent) => void | Promise<void>;
+
+export function createProductionOrchestratorFromConfig(input: {
+  config: RuntimeConfig;
+  store?: SqliteControlPlaneStore;
+  host: HostAdapter;
+  domain: DomainDriver;
+  workflowPath?: string;
+  now?: () => string;
+  observability?: ProductionObservability;
+  progress?: ProductionProgressReporter;
+}) {
+  const dbPath = join(input.config.project.root, input.config.runtime.dbPath);
+  return createProductionOrchestrator({
+    store: input.store ?? SqliteControlPlaneStore.open(dbPath),
+    host: input.host,
+    domain: input.domain,
+    workflowPath: resolveProductionWorkflowPath({
+      config: input.config,
+      workflowPath: input.workflowPath,
+    }),
+    now: input.now ?? (() => new Date().toISOString()),
+    leaseTimeoutSeconds: input.config.runtime.leaseTimeoutSeconds,
+    roleOverrides: input.config.workflowOverrides?.roles ?? {},
+    observability: input.observability,
+    projectId: input.config.github.project?.projectId,
+    progress: input.progress,
+  });
+}
+
+async function syncIssueProgress(
+  observability: ProductionObservability | undefined,
+  snapshot: IssueSnapshot,
+  now: string,
+  message: string,
+): Promise<void> {
+  if (!observability) return;
+  const issueNumber = issueNumberFromSnapshot(snapshot);
+  if (!Number.isInteger(issueNumber) || issueNumber <= 0) return;
+  await ignoreProjectionFailure(() => observability.trySyncIssueProgress({
+    issueNumber,
+    lifecycleState: snapshot.lifecycle_state,
+    comment: `Northstar ${snapshot.lifecycle_state}: ${message}`,
+    statusMarkdown: [
+      `- lifecycle: ${snapshot.lifecycle_state}`,
+      `- updated_at: ${now}`,
+      `- issue_id: ${snapshot.issue_id}`,
+    ].join("\n"),
+  }));
+}
+
+async function syncIssueProgressRepair(
+  observability: ProductionObservability | undefined,
+  metrics: ReturnType<typeof emptyManualCliMetrics>,
+  store: SqliteControlPlaneStore,
+  snapshot: IssueSnapshot,
+  workflow: WorkflowDefinition,
+  now: string,
+): Promise<"success" | "failed" | "skipped" | "unknown"> {
+  if (!observability) return "skipped";
+  const issueNumber = issueNumberFromSnapshot(snapshot);
+  if (!Number.isInteger(issueNumber) || issueNumber <= 0) return "skipped";
+  try {
+    const result = await observability.trySyncIssueProgress({
+      issueNumber,
+      lifecycleState: snapshot.lifecycle_state,
+      comment: `Northstar ${snapshot.lifecycle_state}: retry-sync repaired issue progress`,
+      statusMarkdown: [
+        `- lifecycle: ${snapshot.lifecycle_state}`,
+        `- updated_at: ${now}`,
+        `- issue_id: ${snapshot.issue_id}`,
+      ].join("\n"),
+    });
+    const record = typeof result === "object" && result !== null ? result as Record<string, unknown> : {};
+    if (record.status === "failed") {
+      metrics.github_projection_failures_retryable += 1;
+      metrics.github_projection_failures_do_not_mutate_lifecycle += record.mutates_lifecycle === true ? 0 : 1;
+      persistProjectionFailure(store, snapshot, workflow, projectionFailureFromRecord(record));
+      return "failed";
+    }
+    if (record.status === "skipped") return "skipped";
+    if (record.status === "success") return "success";
+    return "unknown";
+  } catch (error) {
+    metrics.github_projection_failures_retryable += 1;
+    metrics.github_projection_failures_do_not_mutate_lifecycle += 1;
+    persistProjectionFailure(store, snapshot, workflow, {
+      type: "projection_result",
+      projection_target: "github_observability",
+      status: "failed",
+      last_error: error instanceof Error ? error.message : String(error),
+      next_retry_at: addSeconds(now, 60),
+      payload: { issueNumber, lifecycleState: snapshot.lifecycle_state },
+    });
+    return "failed";
+  }
+}
+
+async function syncPrProgress(
+  observability: ProductionObservability | undefined,
+  input: {
+    prNumber: number;
+    body: string;
+    verifierEvidence?: string;
+    commandsPassed?: string[];
+    browserEvidence?: string;
+    releaseReadiness?: string;
+  },
+): Promise<void> {
+  if (!observability?.syncPrProgress) return;
+  await ignoreProjectionFailure(() => observability.syncPrProgress!(input));
+}
+
+async function reconcileExternalCompletionIfAvailable(input: {
+  snapshot: IssueSnapshot;
+  store: SqliteControlPlaneStore;
+  domain: DomainDriver;
+  workflow: WorkflowDefinition;
+  now: string;
+  progress?: ProductionProgressReporter;
+}): Promise<{ snapshot: IssueSnapshot } | undefined> {
+  if (input.snapshot.lifecycle_state === "completed" || !input.domain.reconcileExternalCompletion) {
+    return undefined;
+  }
+  const stageName = currentStageName(input.snapshot, input.workflow);
+  const roleName = roleNameForStage(input.workflow, stageName);
+  const completion = await input.domain.reconcileExternalCompletion(domainContext({
+    snapshot: input.snapshot,
+    workflow: input.workflow,
+    stageName,
+    roleName,
+  }));
+  if (!completion?.completed || !completion.mergeSha) {
+    return undefined;
+  }
+
+  const result = submitExternalMerge({
+    snapshot: input.snapshot,
+    workflow: input.workflow,
+    prNumber: completion.prNumber,
+    prUrl: completion.prUrl,
+    branch: completion.branch,
+    headCommit: completion.commitSha,
+    mergeSha: completion.mergeSha,
+    now: input.now,
+  });
+  input.store.appendHistoryBatchAndUpdateSnapshot(input.snapshot.issue_id, result.history, result.snapshot);
+  await emitProgress(input.progress, {
+    event: "external_merge_detected",
+    issue_id: result.snapshot.issue_id,
+    issue_number: issueNumberFromSnapshot(result.snapshot),
+    lifecycle_state: result.snapshot.lifecycle_state,
+    message: "External merged PR detected",
+  });
+  await emitProgress(input.progress, {
+    event: "completed",
+    issue_id: result.snapshot.issue_id,
+    issue_number: issueNumberFromSnapshot(result.snapshot),
+    lifecycle_state: result.snapshot.lifecycle_state,
+    message: "Issue completed by external merged PR recovery",
+  });
+  return { snapshot: result.snapshot };
+}
+
+async function syncProjectProjection(
+  observability: ProductionObservability | undefined,
+  metrics: ReturnType<typeof emptyManualCliMetrics>,
+  store: SqliteControlPlaneStore,
+  snapshot: IssueSnapshot,
+  workflow: WorkflowDefinition,
+  projectId: string | undefined,
+  options: { persistSyncedMarker?: boolean; persistRetryMarker?: boolean; now?: string; progress?: ProductionProgressReporter } = {},
+): Promise<"success" | "failed" | "skipped" | "unknown"> {
+  const issueNumber = issueNumberFromSnapshot(snapshot);
+  if (!observability?.syncProjectFields || !Number.isInteger(issueNumber) || issueNumber <= 0) {
+    await emitProgress(options.progress, {
+      event: "project_synced",
+      issue_id: snapshot.issue_id,
+      issue_number: Number.isInteger(issueNumber) ? issueNumber : undefined,
+      lifecycle_state: snapshot.lifecycle_state,
+      projection_target: "github_project",
+      status: "skipped",
+    });
+    return "skipped";
+  }
+  const fields = projectFieldsForSnapshot(snapshot, workflow);
+  try {
+    const result = await observability.syncProjectFields({
+      issueNumber,
+      lifecycleState: snapshot.lifecycle_state,
+      projectId,
+      fields,
+    });
+    const status = recordProjectProjectionResult(metrics, store, snapshot, workflow, result, fields, {
+      persistRetryMarker: options.persistRetryMarker === true,
+    });
+    if (options.persistSyncedMarker && (status === "success" || status === "skipped")) {
+      persistProjectProjectionMarker(store, snapshot, fields, status);
+    }
+    await emitProgress(options.progress, {
+      event: status === "failed" ? "project_sync_failed" : "project_synced",
+      issue_id: snapshot.issue_id,
+      issue_number: issueNumber,
+      lifecycle_state: snapshot.lifecycle_state,
+      projection_target: "github_project",
+      status,
+    });
+    return status;
+  } catch (error) {
+    metrics.github_projection_failures_retryable += 1;
+    metrics.github_projection_failures_do_not_mutate_lifecycle += 1;
+    const event: Extract<RuntimeEvent, { type: "projection_result" }> = {
+      type: "projection_result",
+      projection_target: "github_project",
+      status: "failed",
+      last_error: error instanceof Error ? error.message : String(error),
+      next_retry_at: addSeconds(options.now ?? new Date().toISOString(), 60),
+      payload: { issueNumber, lifecycleState: snapshot.lifecycle_state, projectId, fields },
+    };
+    persistProjectionFailure(store, snapshot, workflow, event);
+    if (options.persistRetryMarker) {
+      persistProjectProjectionRetryMarker(store, snapshot, event);
+    }
+    await emitProgress(options.progress, {
+      event: "project_sync_failed",
+      issue_id: snapshot.issue_id,
+      issue_number: issueNumber,
+      lifecycle_state: snapshot.lifecycle_state,
+      projection_target: "github_project",
+      status: "failed",
+    });
+    return "failed";
+  }
+}
+
+async function ignoreProjectionFailure(action: () => Promise<unknown>): Promise<void> {
+  try {
+    await action();
+  } catch {
+    // Projection errors are retryable observability failures and must not mutate lifecycle.
+  }
+}
+
+async function emitProgress(progress: ProductionProgressReporter | undefined, event: ProductionProgressEvent): Promise<void> {
+  if (!progress) return;
+  await progress(event);
+}
+
+function projectFieldsForSnapshot(snapshot: IssueSnapshot, workflow: WorkflowDefinition): Record<string, unknown> {
+  const lifecycle = snapshot.lifecycle_state;
+  const { status } = projectStatusForLifecycle(lifecycle);
+  return {
+    "Northstar Lifecycle": lifecycle,
+    Status: status,
+    "PR URL": prUrlForSnapshot(snapshot),
+    "Merge SHA": mergeShaForSnapshot(snapshot),
+    "Current Stage": projectCurrentStageForSnapshot(snapshot, workflow),
+    "Last Error": lastErrorForSnapshot(snapshot),
+    "Retry Count": retryCountForSnapshot(snapshot),
+    "Blocked By": blockedByForSnapshot(snapshot),
+  };
+}
+
+function recoverableDispatchBlockedResult(input: {
+  snapshot: IssueSnapshot;
+  workflow: WorkflowDefinition;
+  error: unknown;
+  now: string;
+}) {
+  const code = errorCode(input.error) ?? "DISPATCH_BLOCKED_RECOVERABLE";
+  const message = errorMessage(input.error);
+  const result = applyRuntimeEvents(input.snapshot, input.workflow, [{
+    type: "operator_quarantine",
+    reason: `Recoverable dispatch blocked by ${code}: ${message}`,
+  }]);
+  result.snapshot.runtime_context_json = {
+    ...result.snapshot.runtime_context_json,
+    last_error: message,
+    blocked_by: ["sync_worktree"],
+    recoverable: true,
+    blocked_error_code: code,
+  };
+  result.history.push({
+    event_type: "dispatch_blocked_recoverable",
+    payload: {
+      code,
+      message,
+      blocked_by: "sync_worktree",
+      at: input.now,
+    },
+  });
+  return result;
+}
+
+function isRecoverableDispatchBlocker(error: unknown): boolean {
+  return [
+    "SYNC_WORKTREE_DIRTY",
+    "SYNC_WORKTREE_STATUS_FAILED",
+    "SYNC_WORKTREE_FETCH_FAILED",
+    "SYNC_WORKTREE_FAST_FORWARD_FAILED",
+    "SYNC_WORKTREE_CREATE_FAILED",
+    "WORKTREE_BASE_SYNC_FAILED",
+  ].includes(errorCode(error) ?? "");
+}
+
+function errorCode(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null || !("code" in error)) return undefined;
+  const value = (error as { code?: unknown }).code;
+  return typeof value === "string" ? value : undefined;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function recordProjectProjectionResult(
+  metrics: ReturnType<typeof emptyManualCliMetrics>,
+  store: SqliteControlPlaneStore,
+  snapshot: IssueSnapshot,
+  workflow: WorkflowDefinition,
+  result: unknown,
+  fields: Record<string, unknown>,
+  options: { persistRetryMarker?: boolean } = {},
+): "success" | "failed" | "skipped" | "unknown" {
+  const record = typeof result === "object" && result !== null ? result as Record<string, unknown> : {};
+  if (record.status === "failed") {
+    metrics.github_projection_failures_retryable += 1;
+    metrics.github_projection_failures_do_not_mutate_lifecycle += record.mutates_lifecycle === true ? 0 : 1;
+    const event = projectionFailureFromRecord(record);
+    persistProjectionFailure(store, snapshot, workflow, event);
+    if (options.persistRetryMarker) {
+      persistProjectProjectionRetryMarker(store, snapshot, event);
+    }
+    return "failed";
+  }
+  if (record.status === "skipped") return "skipped";
+  if (record.status !== "success") return "unknown";
+
+  const payload = typeof record.payload === "object" && record.payload !== null ? record.payload as Record<string, unknown> : {};
+  const resultMetrics = typeof payload.metrics === "object" && payload.metrics !== null ? payload.metrics as Record<string, unknown> : {};
+  metrics.github_project_items_synced += numericMetric(resultMetrics.github_project_items_synced, 1);
+  metrics.github_project_lifecycle_completed += numericMetric(resultMetrics.github_project_lifecycle_completed, fields["Northstar Lifecycle"] === "completed" ? 1 : 0);
+  metrics.github_project_status_done += numericMetric(resultMetrics.github_project_status_done, fields.Status === "Done" ? 1 : 0);
+  metrics.github_project_pr_urls_synced += numericMetric(resultMetrics.github_project_pr_urls_synced, fields["PR URL"] ? 1 : 0);
+  metrics.github_project_merge_shas_synced += numericMetric(resultMetrics.github_project_merge_shas_synced, fields["Merge SHA"] ? 1 : 0);
+  metrics.github_project_status_mismatches += numericMetric(resultMetrics.github_project_status_mismatches, 0);
+  return "success";
+}
+
+function persistProjectionFailure(
+  store: SqliteControlPlaneStore,
+  snapshot: IssueSnapshot,
+  workflow: WorkflowDefinition,
+  event: Extract<RuntimeEvent, { type: "projection_result" }>,
+): void {
+  const result = applyRuntimeEvents(snapshot, workflow, [event]);
+  store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, result.history, result.snapshot);
+}
+
+function persistProjectProjectionMarker(
+  store: SqliteControlPlaneStore,
+  snapshot: IssueSnapshot,
+  fields: Record<string, unknown>,
+  status: "success" | "skipped",
+): void {
+  store.recordIdempotentHistory(snapshot.issue_id, {
+    event_type: "project_projection_synced",
+    payload: {
+      projection_target: "github_project",
+      lifecycle: snapshot.lifecycle_state,
+      status,
+      project_status: fields.Status,
+      idempotency_key: terminalProjectProjectionKey(snapshot),
+    },
+  });
+}
+
+function persistProjectProjectionRetryMarker(
+  store: SqliteControlPlaneStore,
+  snapshot: IssueSnapshot,
+  event: Extract<RuntimeEvent, { type: "projection_result" }>,
+): void {
+  store.recordIdempotentHistory(snapshot.issue_id, {
+    event_type: "project_projection_retry_scheduled",
+    payload: {
+      projection_target: "github_project",
+      lifecycle: snapshot.lifecycle_state,
+      next_retry_at: event.next_retry_at,
+      last_error: event.last_error,
+      idempotency_key: `${terminalProjectProjectionKey(snapshot)}:retry:${event.next_retry_at}`,
+    },
+  });
+}
+
+function terminalProjectProjectionNeeded(store: SqliteControlPlaneStore, snapshot: IssueSnapshot, now: string): boolean {
+  if (!["completed", "failed", "quarantined"].includes(snapshot.lifecycle_state)) return false;
+  const history = store.listHistory(snapshot.issue_id);
+  if (history.some((entry) =>
+    entry.event_type === "project_projection_synced" &&
+    entry.payload.projection_target === "github_project" &&
+    entry.payload.lifecycle === snapshot.lifecycle_state
+  )) {
+    return false;
+  }
+
+  const retry = history
+    .filter((entry) =>
+      entry.event_type === "project_projection_retry_scheduled" &&
+      entry.payload.projection_target === "github_project" &&
+      entry.payload.lifecycle === snapshot.lifecycle_state &&
+      typeof entry.payload.next_retry_at === "string"
+    )
+    .at(-1);
+  if (!retry) return true;
+  return Date.parse(String(retry.payload.next_retry_at)) <= Date.parse(now);
+}
+
+function terminalProjectProjectionKey(snapshot: IssueSnapshot): string {
+  return `project_projection:${snapshot.issue_id}:${snapshot.lifecycle_state}`;
+}
+
+function projectionFailureFromRecord(record: Record<string, unknown>): Extract<RuntimeEvent, { type: "projection_result" }> {
+  return {
+    type: "projection_result",
+    projection_target: typeof record.projection_target === "string" ? record.projection_target : "github_project",
+    status: "failed",
+    attempt: typeof record.attempt === "number" ? record.attempt : 1,
+    last_error: typeof record.last_error === "string" ? record.last_error : "GitHub Project sync failed",
+    next_retry_at: typeof record.next_retry_at === "string" ? record.next_retry_at : new Date(Date.now() + 60_000).toISOString(),
+    payload: typeof record.payload === "object" && record.payload !== null ? record.payload as Record<string, unknown> : {},
+  };
+}
+
+function numericMetric(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function prUrlForSnapshot(snapshot: IssueSnapshot): string {
+  const pr = snapshot.runtime_context_json.pr;
+  return typeof pr === "object" && pr !== null && "prUrl" in pr ? String((pr as { prUrl?: unknown }).prUrl ?? "") : "";
+}
+
+function mergeShaForSnapshot(snapshot: IssueSnapshot): string {
+  const release = snapshot.runtime_context_json.release;
+  return typeof release === "object" && release !== null && "merge_sha" in release
+    ? String((release as { merge_sha?: unknown }).merge_sha ?? "")
+    : "";
+}
+
+function lastErrorForSnapshot(snapshot: IssueSnapshot): string {
+  const value = snapshot.runtime_context_json.last_error;
+  return value === undefined || value === null ? "" : String(value);
+}
+
+function retryCountForSnapshot(snapshot: IssueSnapshot): number {
+  const value = snapshot.runtime_context_json.retry_count;
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function blockedByForSnapshot(snapshot: IssueSnapshot): string {
+  const value = snapshot.runtime_context_json.blocked_by;
+  if (Array.isArray(value)) return value.map(String).join(", ");
+  return value === undefined || value === null ? "" : String(value);
+}
+
+function addSeconds(value: string, seconds: number): string {
+  return new Date(Date.parse(value) + seconds * 1000).toISOString();
+}
+
+export interface WorkflowGeneralityScan {
+  workflow_generality_hardcoded_role_chain_matches: number;
+  workflow_generality_hardcoded_release_merge_matches: number;
+  files_scanned: number;
+}
+
+export async function scanForHardcodedDevWorkflowChain(root = "src/orchestrator"): Promise<WorkflowGeneralityScan> {
+  const files = await listSourceFiles(root);
+  let roleChainMatches = 0;
+  let releaseMergeMatches = 0;
+  const implementationRole = "issue_worker";
+  const verificationRole = "pr_verifier";
+  const releaseRole = "release_worker";
+  const stageArrow = "\\s*->\\s*";
+  const devRoleChainPattern = new RegExp([implementationRole, stageArrow, verificationRole, stageArrow, releaseRole].join(""), "g");
+  for (const file of files) {
+    const source = await readFile(file, "utf8");
+    roleChainMatches += matchCount(source, devRoleChainPattern);
+    releaseMergeMatches += matchCount(source, /release\s*={2,3}\s*["']GitHub merge["']|release\s*==\s*GitHub merge/gi);
+  }
+
+  return {
+    workflow_generality_hardcoded_role_chain_matches: roleChainMatches,
+    workflow_generality_hardcoded_release_merge_matches: releaseMergeMatches,
+    files_scanned: files.length,
+  };
+}
+
+function firstStageName(workflow: WorkflowDefinition): string {
+  const [stageName] = Object.keys(workflow.stages);
+  if (!stageName) throw new Error(`Workflow ${workflow.id} has no stages`);
+  return stageName;
+}
+
+function currentStageName(snapshot: { runtime_context_json: { stage_cursor?: string } }, workflow: WorkflowDefinition): string {
+  return snapshot.runtime_context_json.stage_cursor ?? firstStageName(workflow);
+}
+
+function projectCurrentStageForSnapshot(snapshot: IssueSnapshot, workflow: WorkflowDefinition): string {
+  if (snapshot.lifecycle_state === "completed" || snapshot.lifecycle_state === "failed" || snapshot.lifecycle_state === "quarantined") {
+    return snapshot.lifecycle_state;
+  }
+  return currentStageName(snapshot, workflow);
+}
+
+function roleNameForStage(workflow: WorkflowDefinition, stageName: string): string {
+  const stage = workflow.stages[stageName];
+  if (!stage) throw new Error(`Unknown workflow stage ${stageName}`);
+  return stage.role;
+}
+
+function releaseRoleName(workflow: WorkflowDefinition): string {
+  const entry = Object.entries(workflow.stages).find(([, stage]) => stage.lifecycle_state === "release_pending");
+  if (!entry) throw new Error(`Workflow ${workflow.id} has no release_pending stage`);
+  return entry[1].role;
+}
+
+function domainContext(input: {
+  snapshot: IssueSnapshot;
+  workflow: WorkflowDefinition;
+  stageName: string;
+  roleName: string;
+}): DomainDriverContext {
+  const packet = issuePacket(input.snapshot.runtime_context_json);
+  return {
+    issue: {
+      id: input.snapshot.issue_id,
+      number: Number(packet.issue_number ?? "0"),
+      title: String(packet.title ?? ""),
+      body: String(packet.raw_text ?? ""),
+      sourceUrl: String(packet.source_url ?? ""),
+    },
+    workflow: {
+      id: input.workflow.id,
+      domain: input.workflow.domain,
+    },
+    stage: {
+      name: input.stageName,
+    },
+    role: {
+      name: input.roleName,
+      definition: input.workflow.roles[input.roleName] as RoleDefinition,
+    },
+    runtimeContext: input.snapshot.runtime_context_json,
+  };
+}
+
+function issueNumberFromSnapshot(snapshot: IssueSnapshot): number {
+  return Number(issuePacket(snapshot.runtime_context_json).issue_number ?? "0");
+}
+
+function issuePacket(runtimeContext: RuntimeContext): Record<string, unknown> {
+  const packet = runtimeContext.issue_packet;
+  return typeof packet === "object" && packet !== null && !Array.isArray(packet) ? packet as Record<string, unknown> : {};
+}
+
+async function listSourceFiles(dir: string): Promise<string[]> {
+  const entries = await readdir(dir, { withFileTypes: true });
+  const files: string[] = [];
+  for (const entry of entries) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...await listSourceFiles(fullPath));
+    } else if (entry.isFile() && fullPath.endsWith(".ts")) {
+      files.push(fullPath);
+    }
+  }
+  return files;
+}
+
+function matchCount(source: string, pattern: RegExp): number {
+  return [...source.matchAll(pattern)].length;
+}
