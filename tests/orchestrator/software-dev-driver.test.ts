@@ -171,6 +171,97 @@ test("software-dev release syncs dedicated base worktree after successful merge"
   assert.equal(calls.at(-1), "sync-base-worktree");
 });
 
+test("software-dev release reports recoverable sync worktree refresh failure after merge", async () => {
+  const calls: string[] = [];
+  const metrics = emptyMetrics();
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-test",
+    github: new RecordingGitHub({ calls }),
+    worker: new RecordingWorker(calls),
+    host: new QueuedHostSessionBridge(),
+    metrics,
+    worktree: {
+      prepareIssueWorktree: async () => ({ path: "/repo/.northstar/runtime/worktrees/issue-7-template-issue", branch: "northstar/issue-7-template-issue" }),
+      commitAndPush: async () => undefined,
+      syncBaseBranch: async () => {
+        throw Object.assign(new Error("sync worktree dirty; token sk_1234567890abcdef"), { code: "SYNC_WORKTREE_DIRTY" });
+      },
+    },
+  });
+
+  const prep = await driver.prepareStage(domainContext({}));
+  const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prep.branch, changedFiles: ["fixture.json"] });
+  const release = await driver.releaseVerifiedItem({ ...domainContext({}), releaseMetadata: { prNumber: pr.prNumber } });
+
+  assert.equal(release.confirmed, true);
+  assert.equal(release.mergeSha, "merge-sha-17");
+  assert.deepEqual(release.syncWorktree, {
+    status: "failed",
+    expectedCommit: "merge-sha-17",
+    code: "SYNC_WORKTREE_DIRTY",
+    lastError: "SYNC_WORKTREE_DIRTY: sync worktree dirty; token [REDACTED]",
+    retryable: true,
+  });
+  assert.equal(metrics.software_dev_retryable_effect_failures, 1);
+});
+
+test("software-dev release treats stale sync worktree head as recoverable refresh failure", async () => {
+  const metrics = emptyMetrics();
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-test",
+    github: new RecordingGitHub(),
+    worker: new RecordingWorker(),
+    host: new QueuedHostSessionBridge(),
+    metrics,
+    worktree: {
+      prepareIssueWorktree: async () => ({ path: "/repo/.northstar/runtime/worktrees/issue-7-template-issue", branch: "northstar/issue-7-template-issue" }),
+      commitAndPush: async () => undefined,
+      syncBaseBranch: async () => ({ path: "/repo/.northstar/runtime/sync-worktrees/main", commitSha: "stale-main" }),
+    },
+  });
+
+  const prep = await driver.prepareStage(domainContext({}));
+  const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prep.branch, changedFiles: ["fixture.json"] });
+  const release = await driver.releaseVerifiedItem({ ...domainContext({}), releaseMetadata: { prNumber: pr.prNumber } });
+
+  assert.equal(release.confirmed, true);
+  assert.deepEqual(release.syncWorktree, {
+    status: "failed",
+    path: "/repo/.northstar/runtime/sync-worktrees/main",
+    headCommit: "stale-main",
+    expectedCommit: "merge-sha-17",
+    code: "SYNC_WORKTREE_HEAD_MISMATCH",
+    lastError: "sync worktree HEAD stale-main does not match merged main merge-sha-17",
+    retryable: true,
+  });
+  assert.equal(metrics.software_dev_retryable_effect_failures, 1);
+});
+
+test("software-dev release reports skipped sync worktree refresh when no base sync adapter exists", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-test",
+    github: new RecordingGitHub(),
+    worker: new RecordingWorker(),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  await driver.prepareStage(domainContext({}));
+  const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: "northstar-test-issue-7", changedFiles: ["fixture.json"] });
+  const release = await driver.releaseVerifiedItem({ ...domainContext({}), releaseMetadata: { prNumber: pr.prNumber } });
+
+  assert.deepEqual(release.syncWorktree, {
+    status: "skipped",
+    expectedCommit: "merge-sha-17",
+  });
+});
+
 test("software-dev driver reuses existing PR and does not duplicate", async () => {
   const github = new RecordingGitHub({ reusedPr: true });
   const driver = new SoftwareDevDomainDriver({

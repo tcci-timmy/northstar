@@ -343,7 +343,13 @@ export function createProductionOrchestrator(options: {
         }),
         releaseMetadata: pr,
       });
-      result = submitConfirmedRelease({ snapshot, workflow, mergeSha: release.mergeSha, now: options.now() });
+      result = submitConfirmedRelease({
+        snapshot,
+        workflow,
+        mergeSha: release.mergeSha,
+        syncWorktree: release.syncWorktree,
+        now: options.now(),
+      });
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
       await syncIssueProgress(options.observability, result.snapshot, options.now(), `Release completed with merge ${release.mergeSha}`);
       await emitProgress(options.progress, {

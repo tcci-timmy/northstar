@@ -105,3 +105,37 @@ test("shared issue flow advances issue to completed", () => {
   result = submitConfirmedRelease({ snapshot, workflow, mergeSha: "merge-sha", now });
   assert.equal(result.snapshot.lifecycle_state, "completed");
 });
+
+test("submit confirmed release maps sync worktree result into runtime event audit payload", () => {
+  const snapshot = newIssueSnapshot("github:sync", {
+    lifecycle_state: "release_pending",
+    stage_cursor: "release",
+  });
+
+  const result = submitConfirmedRelease({
+    snapshot,
+    workflow,
+    mergeSha: "merge-sync",
+    now,
+    syncWorktree: {
+      status: "synced",
+      path: "/repo/.northstar/runtime/sync-worktrees/main",
+      headCommit: "merge-sync",
+      expectedCommit: "merge-sync",
+      code: "UNUSED_CODE",
+      lastError: "unused",
+      retryable: false,
+    },
+  });
+
+  assert.deepEqual(result.snapshot.runtime_context_json.release?.sync_worktree_refresh, {
+    status: "synced",
+    path: "/repo/.northstar/runtime/sync-worktrees/main",
+    head_commit: "merge-sync",
+    expected_commit: "merge-sync",
+    code: "UNUSED_CODE",
+    last_error: "unused",
+    retryable: false,
+  });
+  assert.equal(result.history.some((entry) => entry.event_type === "sync_worktree_refreshed"), true);
+});

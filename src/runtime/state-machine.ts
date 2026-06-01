@@ -14,6 +14,16 @@ import { ArtifactValidationError, artifactRejectionHistory, validateArtifactPayl
 export const activeLifecycleStates = ["claimed", "running", "verifying", "release_pending"];
 export const terminalLifecycleStates = ["completed", "cancelled", "failed", "quarantined"];
 
+type ReleaseSyncWorktreeEvent = {
+  status: "synced" | "failed" | "skipped";
+  path?: string;
+  head_commit?: string;
+  expected_commit?: string;
+  code?: string;
+  last_error?: string;
+  retryable?: boolean;
+};
+
 export type RuntimeEvent =
   | { type: "claim_owner_lease"; lease: OwnerLease }
   | { type: "heartbeat"; lease_id: string; at: string; ttl_seconds: number }
@@ -34,7 +44,7 @@ export type RuntimeEvent =
       payload?: Record<string, unknown>;
     }
   | { type: "projection_result"; projection_target: string; status: "failed"; attempt?: number; last_error: string; next_retry_at: string; payload?: Record<string, unknown> }
-  | { type: "release_result"; status: "success"; pr_merged: boolean; at: string; merge_sha?: string }
+  | { type: "release_result"; status: "success"; pr_merged: boolean; at: string; merge_sha?: string; sync_worktree?: ReleaseSyncWorktreeEvent }
   | {
       type: "external_merge_detected";
       at: string;
@@ -411,12 +421,24 @@ function recordReleaseResult(
       ...(result.snapshot.runtime_context_json.release ?? {}),
       pr_merged: true,
       ...(event.merge_sha ? { merge_sha: event.merge_sha } : {}),
+      ...(event.sync_worktree ? { sync_worktree_refresh: event.sync_worktree } : {}),
     };
+    if (event.sync_worktree?.status === "failed") {
+      result.snapshot.runtime_context_json.last_error = event.sync_worktree.last_error ?? "sync worktree refresh failed";
+      result.snapshot.runtime_context_json.blocked_by = ["sync_worktree"];
+    }
     normalizeTerminalRuntime(result.snapshot);
     appendHistory(result, "release_completed", {
       pr_merged: true,
       ...(event.merge_sha ? { merge_sha: event.merge_sha } : {}),
     });
+    if (event.sync_worktree?.status === "synced") {
+      appendHistory(result, "sync_worktree_refreshed", event.sync_worktree);
+    } else if (event.sync_worktree?.status === "failed") {
+      appendHistory(result, "sync_worktree_refresh_failed", event.sync_worktree);
+    } else if (event.sync_worktree?.status === "skipped") {
+      appendHistory(result, "sync_worktree_refresh_skipped", event.sync_worktree);
+    }
     return;
   }
 

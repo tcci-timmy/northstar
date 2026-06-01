@@ -580,3 +580,94 @@ test("terminal lifecycle clears active runtime ownership and resolves running ch
   assert.equal(quarantined.snapshot.runtime_context_json.stage_cursor, undefined);
   assert.equal(quarantined.snapshot.runtime_context_json.child_runs?.[0]?.status, "blocked");
 });
+
+test("release result records successful sync worktree refresh audit after completion", () => {
+  const result = applyRuntimeEvents(
+    newIssueSnapshot("sync-worktree-success-1", {
+      lifecycle_state: "release_pending",
+      owner_lease: { ...lease, role: "release_worker" },
+      stage_cursor: "release",
+    }),
+    workflow,
+    [{
+      type: "release_result",
+      status: "success",
+      pr_merged: true,
+      merge_sha: "merge-sync-1",
+      at: now,
+      sync_worktree: {
+        status: "synced",
+        path: "/repo/.northstar/runtime/sync-worktrees/main",
+        head_commit: "merge-sync-1",
+        expected_commit: "merge-sync-1",
+      },
+    }],
+  );
+
+  assert.equal(result.snapshot.lifecycle_state, "completed");
+  assert.deepEqual(result.snapshot.runtime_context_json.release?.sync_worktree_refresh, {
+    status: "synced",
+    path: "/repo/.northstar/runtime/sync-worktrees/main",
+    head_commit: "merge-sync-1",
+    expected_commit: "merge-sync-1",
+  });
+  assert.equal(result.history.some((entry) => entry.event_type === "sync_worktree_refreshed"), true);
+});
+
+test("release result records failed sync worktree refresh as recoverable audit without reversing completion", () => {
+  const result = applyRuntimeEvents(
+    newIssueSnapshot("sync-worktree-failed-1", {
+      lifecycle_state: "release_pending",
+      owner_lease: { ...lease, role: "release_worker" },
+      stage_cursor: "release",
+    }),
+    workflow,
+    [{
+      type: "release_result",
+      status: "success",
+      pr_merged: true,
+      merge_sha: "merge-sync-2",
+      at: now,
+      sync_worktree: {
+        status: "failed",
+        path: "/repo/.northstar/runtime/sync-worktrees/main",
+        head_commit: "stale-main",
+        expected_commit: "merge-sync-2",
+        code: "SYNC_WORKTREE_HEAD_MISMATCH",
+        last_error: "sync worktree HEAD stale-main does not match merged main merge-sync-2",
+        retryable: true,
+      },
+    }],
+  );
+
+  assert.equal(result.snapshot.lifecycle_state, "completed");
+  assert.equal(result.snapshot.runtime_context_json.last_error, "sync worktree HEAD stale-main does not match merged main merge-sync-2");
+  assert.deepEqual(result.snapshot.runtime_context_json.blocked_by, ["sync_worktree"]);
+  assert.equal(result.history.some((entry) => entry.event_type === "sync_worktree_refresh_failed"), true);
+});
+
+test("release result records skipped sync worktree refresh audit after completion", () => {
+  const result = applyRuntimeEvents(
+    newIssueSnapshot("sync-worktree-skipped-1", {
+      lifecycle_state: "release_pending",
+      owner_lease: { ...lease, role: "release_worker" },
+      stage_cursor: "release",
+    }),
+    workflow,
+    [{
+      type: "release_result",
+      status: "success",
+      pr_merged: true,
+      merge_sha: "merge-sync-3",
+      at: now,
+      sync_worktree: {
+        status: "skipped",
+        expected_commit: "merge-sync-3",
+      },
+    }],
+  );
+
+  assert.equal(result.snapshot.lifecycle_state, "completed");
+  assert.equal(result.snapshot.runtime_context_json.last_error, undefined);
+  assert.equal(result.history.some((entry) => entry.event_type === "sync_worktree_refresh_skipped"), true);
+});

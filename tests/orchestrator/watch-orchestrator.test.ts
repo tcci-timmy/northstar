@@ -350,6 +350,61 @@ test("production orchestrator blocks dispatch when sync worktree cannot prepare 
   }
 });
 
+test("production orchestrator records post-release sync worktree refresh failures as recoverable readiness errors", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-release-sync-worktree-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new ReleaseSyncWorktreeFailureDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 57,
+      title: "Release sync worktree refresh",
+      body: "release sync worktree failure must remain recoverable",
+      sourceUrl: "https://github.test/owner/repo/issues/57",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.startIssue({ issueId: "github:57" });
+    await orchestrator.reconcileIssue({ issueId: "github:57" });
+    const released = await orchestrator.releaseIssue({ issueId: "github:57", autoRelease: true });
+    const stored = store.getIssue("github:57");
+    const history = store.listHistory("github:57");
+
+    assert.equal(released.lifecycle_state, "completed");
+    assert.equal(stored.lifecycle_state, "completed");
+    assert.equal(stored.runtime_context_json.last_error, "sync worktree HEAD stale-main does not match merged main merge-57");
+    assert.deepEqual(stored.runtime_context_json.blocked_by, ["sync_worktree"]);
+    assert.equal(history.some((entry) => entry.event_type === "release_completed"), true);
+    assert.equal(history.some((entry) => entry.event_type === "sync_worktree_refresh_failed"), true);
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "completed");
+    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Done");
+    assert.equal(projectSyncs.at(-1)?.fields?.["Last Error"], "sync worktree HEAD stale-main does not match merged main merge-57");
+    assert.equal(projectSyncs.at(-1)?.fields?.["Blocked By"], "sync_worktree");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("run cycle reconciles externally merged active issue with audit history and terminal projection", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-external-merge-active-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
@@ -1084,6 +1139,24 @@ class BlockingPrepareDomainDriver extends FakeDomainDriver {
 class SyncWorktreeFailureDomainDriver extends FakeDomainDriver {
   override async prepareStage(): Promise<never> {
     throw Object.assign(new Error("sync worktree dirty"), { code: "SYNC_WORKTREE_DIRTY" });
+  }
+}
+
+class ReleaseSyncWorktreeFailureDomainDriver extends FakeDomainDriver {
+  override async releaseVerifiedItem() {
+    return {
+      confirmed: true,
+      mergeSha: "merge-57",
+      syncWorktree: {
+        status: "failed" as const,
+        path: "/repo/.northstar/runtime/sync-worktrees/main",
+        headCommit: "stale-main",
+        expectedCommit: "merge-57",
+        code: "SYNC_WORKTREE_HEAD_MISMATCH",
+        lastError: "sync worktree HEAD stale-main does not match merged main merge-57",
+        retryable: true,
+      },
+    };
   }
 }
 
