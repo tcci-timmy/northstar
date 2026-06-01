@@ -7,6 +7,7 @@ import { GitHubSoftwareDevGateway } from "../adapters/github/software-dev-gatewa
 import { SoftwareDevWorktreeOperator } from "../adapters/git/software-dev-worktree.ts";
 import { CodexSdkSoftwareDevWorker } from "../adapters/host/codex-worker.ts";
 import { OpenCodeSdkSoftwareDevWorker } from "../adapters/host/opencode-worker.ts";
+import { PiSdkSoftwareDevWorker } from "../adapters/host/pi-worker.ts";
 import { HostWorkerFactory } from "../adapters/host/worker-factory.ts";
 import type { RuntimeConfig } from "../config/schema.ts";
 import type { CommandRunner } from "../runtime/credential-provider.ts";
@@ -37,6 +38,7 @@ export async function createProductionDependencies(input: {
   sdkWorkers?: {
     codex?: () => SoftwareDevWorker;
     opencode?: () => SoftwareDevWorker;
+    pi?: () => SoftwareDevWorker;
   };
 }): Promise<{
   host: QueuedHostSessionBridge;
@@ -51,7 +53,11 @@ export async function createProductionDependencies(input: {
   const runCommand = input.runCommand ?? execFileCommandRunner;
   const credentials = input.config.credentials ?? {
     github: { tokenEnv: "GITHUB_TOKEN", allowGhTokenFallback: false },
-    hostSdk: { codex: { mode: "sdk_default" as const }, opencode: { mode: "sdk_default" as const } },
+    hostSdk: {
+      codex: { mode: "sdk_default" as const },
+      opencode: { mode: "sdk_default" as const },
+      pi: { mode: "sdk_default" as const },
+    },
   };
   const token = await resolveGitHubToken({
     tokenEnv: credentials.github.tokenEnv,
@@ -95,6 +101,11 @@ export async function createProductionDependencies(input: {
       verificationTimeoutMs: sdkWorkerTimeoutMs,
     })),
     opencodeWorker: input.sdkWorkers?.opencode ?? (() => new OpenCodeSdkSoftwareDevWorker({
+      workingDirectory: input.config.project.root,
+      implementationTimeoutMs: sdkWorkerTimeoutMs,
+      verificationTimeoutMs: sdkWorkerTimeoutMs,
+    })),
+    piWorker: input.sdkWorkers?.pi ?? (() => new PiSdkSoftwareDevWorker({
       workingDirectory: input.config.project.root,
       implementationTimeoutMs: sdkWorkerTimeoutMs,
       verificationTimeoutMs: sdkWorkerTimeoutMs,

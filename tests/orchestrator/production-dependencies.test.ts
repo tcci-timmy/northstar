@@ -25,6 +25,7 @@ test("default production factory creates real dependency composition", async () 
     sdkWorkers: {
       codex: () => fakeWorker("codex"),
       opencode: () => fakeWorker("opencode"),
+      pi: () => fakeWorker("pi"),
     },
   });
 
@@ -75,10 +76,41 @@ test("production factory configures SDK worker timeouts from runtime child timeo
   assert.equal(opencode.verificationTimeoutMs, 1_234_000);
 });
 
+test("production factory wires pi worker symmetrically with codex and opencode", async () => {
+  const config = fixtureConfig({
+    projectRoot: "/repo",
+    repo: "owner/repo",
+    hostAdapter: "pi",
+  });
+  const created = await createProductionDependencies({
+    config,
+    usage: "watch",
+    env: { GITHUB_TOKEN: "ghp_token" },
+    runCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    fetch: async () => jsonResponse([]),
+    sdkWorkers: {
+      codex: () => fakeWorker("codex"),
+      opencode: () => fakeWorker("opencode"),
+      pi: () => fakeWorker("pi"),
+    },
+  });
+
+  const driver = created.registry.resolve({
+    workflow: loadWorkflow("tests/fixtures/workflows/issue-to-pr-release.yaml"),
+    config,
+    dependencies: {},
+  }) as unknown as {
+    worker: { factory: { resolveHostForRole(roleName: string): string; workerForRole(roleName: string): { kind: string } } };
+  };
+
+  assert.equal(driver.worker.factory.resolveHostForRole("issue_worker"), "pi");
+  assert.equal(driver.worker.factory.workerForRole("issue_worker").kind, "pi");
+});
+
 function fixtureConfig(input: {
   projectRoot: string;
   repo: string;
-  hostAdapter: "codex" | "opencode";
+  hostAdapter: "codex" | "opencode" | "pi";
 }): RuntimeConfig {
   const config = loadConfig("tests/fixtures/.northstar.yaml");
   return {
@@ -89,7 +121,7 @@ function fixtureConfig(input: {
   };
 }
 
-function fakeWorker(kind: "codex" | "opencode"): SoftwareDevWorker & { kind: "codex" | "opencode" } {
+function fakeWorker(kind: "codex" | "opencode" | "pi"): SoftwareDevWorker & { kind: "codex" | "opencode" | "pi" } {
   return {
     kind,
     async runImplementation() {
