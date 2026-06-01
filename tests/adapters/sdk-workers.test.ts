@@ -239,3 +239,141 @@ test("opencode sdk worker rejects missing session APIs", async () => {
     prompt: "implement",
   }), /HOST_SDK_CONFIG_INVALID/);
 });
+
+test("codex sdk worker reports unsupported optional role capabilities and uses role timeout", async () => {
+  let timeoutStarted = false;
+  const worker = new CodexSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    implementationTimeoutMs: 1,
+    loader: async () => ({
+      Codex: class {
+        startThread() {
+          return {
+            id: "codex-root",
+            async run() {
+              timeoutStarted = true;
+              await new Promise((resolve) => setTimeout(resolve, 20));
+              return { finalResponse: "late" };
+            },
+          };
+        }
+      },
+    }),
+  });
+
+  await assert.rejects(() => worker.runImplementation({
+    issue_number: 1,
+    issue_url: "https://github.test/issues/1",
+    repo: "owner/repo",
+    branch: "northstar/1",
+    fixture_path: "fixture.json",
+    fixture_content: "{}",
+    prompt: "implement",
+    role_name: "issue_worker",
+    role: {
+      run_mode: "background_child",
+      agent: "build",
+      model: "openai/gpt-5",
+      load_skills: ["tdd"],
+      timeout_seconds: 1,
+    },
+    timeout_ms: 1,
+  }), /CODEX_CREDENTIAL_MISSING/);
+  assert.equal(timeoutStarted, true);
+});
+
+test("codex sdk worker reports capability status for role metadata", async () => {
+  const worker = new CodexSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => ({
+      Codex: class {
+        startThread() {
+          return {
+            id: "codex-root",
+            async run() {
+              return { finalResponse: "done" };
+            },
+          };
+        }
+      },
+    }),
+  });
+
+  const result = await worker.runImplementation({
+    issue_number: 1,
+    issue_url: "https://github.test/issues/1",
+    repo: "owner/repo",
+    branch: "northstar/1",
+    fixture_path: "fixture.json",
+    fixture_content: "{}",
+    prompt: "implement",
+    role_name: "issue_worker",
+    role: {
+      run_mode: "background_child",
+      agent: "build",
+      model: "openai/gpt-5",
+      load_skills: ["tdd"],
+      timeout_seconds: 5,
+    },
+    timeout_ms: 5_000,
+  });
+
+  assert.deepEqual(result.capability_report, {
+    host: "codex",
+    applied: [],
+    defaulted: [],
+    unsupported: ["agent", "model", "load_skills"],
+  });
+});
+
+test("opencode sdk worker passes role agent and reports unsupported skills", async () => {
+  let createBody: Record<string, unknown> = {};
+  const worker = new OpenCodeSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => ({
+      createOpencode: async () => ({
+        client: {
+          session: {
+            create: async (options: { body?: Record<string, unknown> }) => {
+              createBody = options.body ?? {};
+              return { data: { id: "opencode-root" } };
+            },
+            prompt: async () => ({
+              data: {
+                info: { id: "opencode-message" },
+                parts: [{ text: "done" }],
+              },
+            }),
+          },
+        },
+      }),
+    }),
+  });
+
+  const result = await worker.runImplementation({
+    issue_number: 1,
+    issue_url: "https://github.test/issues/1",
+    repo: "owner/repo",
+    branch: "northstar/1",
+    fixture_path: "fixture.json",
+    fixture_content: "{}",
+    prompt: "implement",
+    role_name: "issue_worker",
+    role: {
+      run_mode: "background_child",
+      agent: "review",
+      model: "openai/gpt-5",
+      load_skills: ["browser-qa"],
+      timeout_seconds: 5,
+    },
+    timeout_ms: 5_000,
+  });
+
+  assert.equal(createBody.agent, "review");
+  assert.deepEqual(result.capability_report, {
+    host: "opencode",
+    applied: ["agent"],
+    defaulted: [],
+    unsupported: ["model", "load_skills"],
+  });
+});
