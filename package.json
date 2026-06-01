@@ -63,6 +63,7 @@
     "statements": 85
   },
   "optionalDependencies": {
+    "@earendil-works/pi-coding-agent": "^0.78.0",
     "@openai/codex-sdk": "^0.135.0",
     "@opencode-ai/sdk": "^1.15.12"
   },

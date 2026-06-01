@@ -2,7 +2,36 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { CodexSdkSoftwareDevWorker } from "../../src/adapters/host/codex-worker.ts";
+import {
+  buildCapabilityReport,
+  parseHostModelReference,
+  productionHostNames,
+} from "../../src/adapters/host/capabilities.ts";
 import { OpenCodeSdkSoftwareDevWorker } from "../../src/adapters/host/opencode-worker.ts";
+import { piLoader, piSdkPackageName } from "../../src/adapters/host/sdk-loaders.ts";
+
+test("host capability helpers normalize model references and reports", () => {
+  assert.deepEqual(productionHostNames, ["codex", "opencode", "pi"]);
+  assert.deepEqual(parseHostModelReference(undefined), undefined);
+  assert.deepEqual(parseHostModelReference("gpt-5"), { modelId: "gpt-5" });
+  assert.deepEqual(parseHostModelReference("openai/gpt-5"), { provider: "openai", modelId: "gpt-5" });
+  assert.deepEqual(buildCapabilityReport({
+    host: "pi",
+    applied: ["model"],
+    defaulted: ["agent"],
+    unsupported: ["load_skills", "mcp_servers"],
+  }), {
+    host: "pi",
+    applied: ["model"],
+    defaulted: ["agent"],
+    unsupported: ["load_skills", "mcp_servers"],
+  });
+});
+
+test("pi SDK loader pins concrete package name behind dynamic import boundary", () => {
+  assert.equal(piSdkPackageName(), "@earendil-works/pi-coding-agent");
+  assert.match(piLoader.toString(), /import\("@earendil-works\/pi-coding-agent"\)/);
+});
 
 test("codex sdk worker starts a thread and returns implementation output", async () => {
   let workingDirectory = "";
