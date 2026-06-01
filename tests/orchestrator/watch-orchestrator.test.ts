@@ -147,6 +147,70 @@ test("production orchestrator syncs Project fields at each lifecycle transition"
   }
 });
 
+test("production orchestrator records post-release sync worktree refresh failures as recoverable readiness errors", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-release-sync-failure-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new ReleaseSyncWorktreeFailureDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 60,
+      title: "Release sync refresh failure",
+      body: "release should record sync worktree refresh failures",
+      sourceUrl: "https://github.test/owner/repo/issues/60",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.startIssue({ issueId: "github:60" });
+    await orchestrator.reconcileIssue({ issueId: "github:60" });
+    await orchestrator.releaseIssue({ issueId: "github:60", autoRelease: true });
+
+    const stored = store.getIssue("github:60");
+    const history = store.listHistory("github:60").map((entry) => entry.event_type);
+    const completedProjection = projectSyncs.at(-1);
+    const release = stored.runtime_context_json.release as Record<string, unknown>;
+
+    assert.equal(stored.lifecycle_state, "completed");
+    assert.equal(stored.runtime_context_json.last_error, "SYNC_WORKTREE_FAST_FORWARD_FAILED: fast-forward failed");
+    assert.deepEqual(stored.runtime_context_json.blocked_by, ["sync_worktree"]);
+    assert.deepEqual(release.sync_worktree_refresh, {
+      status: "failed",
+      expected_commit: "merge-60",
+      code: "SYNC_WORKTREE_FAST_FORWARD_FAILED",
+      last_error: "SYNC_WORKTREE_FAST_FORWARD_FAILED: fast-forward failed",
+      retryable: true,
+    });
+    assert.equal(history.includes("release_completed"), true);
+    assert.equal(history.includes("sync_worktree_refresh_failed"), true);
+    assert.equal(completedProjection?.lifecycleState, "completed");
+    assert.equal(completedProjection?.fields?.Status, "Done");
+    assert.equal(completedProjection?.fields?.["Last Error"], "SYNC_WORKTREE_FAST_FORWARD_FAILED: fast-forward failed");
+    assert.equal(completedProjection?.fields?.["Blocked By"], "sync_worktree");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("production orchestrator emits progress before long worker work finishes", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-watch-progress-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
@@ -936,6 +1000,22 @@ class ExternallyCompletedDomainDriver extends ThrowingDomainDriver {
       branch: "northstar/issue-53",
       commitSha: "external-head-99",
       mergeSha: "external-merge-99",
+    };
+  }
+}
+
+class ReleaseSyncWorktreeFailureDomainDriver extends FakeDomainDriver {
+  override async releaseVerifiedItem() {
+    return {
+      confirmed: true,
+      mergeSha: "merge-60",
+      syncWorktree: {
+        status: "failed" as const,
+        expectedCommit: "merge-60",
+        code: "SYNC_WORKTREE_FAST_FORWARD_FAILED",
+        lastError: "SYNC_WORKTREE_FAST_FORWARD_FAILED: fast-forward failed",
+        retryable: true,
+      },
     };
   }
 }

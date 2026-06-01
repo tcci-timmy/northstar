@@ -8,6 +8,7 @@ import type {
   FinalizeWorkerArtifactInput,
   PullRequestResult,
   ReleaseResult,
+  ReleaseSyncWorktreeResult,
   ReleaseVerifiedItemInput,
   StagePreparation,
   ExternalCompletionResult,
@@ -351,9 +352,14 @@ export class SoftwareDevDomainDriver implements DomainDriver {
 
       if (merge.merged) {
         await retryable("close issue", this.metrics, () => this.github.closeIssue(input.issue.number));
-        await this.syncBaseWorktreeAfterMerge();
+        const syncWorktree = await this.syncBaseWorktreeAfterMerge(merge.sha);
         this.metrics.software_dev_driver_live_completed += 1;
         if (recoveryAttempts > 0) incrementMetric(this.metrics, "merge_conflict_recovered_prs_merged");
+        return {
+          confirmed: merge.merged,
+          mergeSha: merge.sha,
+          syncWorktree,
+        };
       }
       return {
         confirmed: merge.merged,
@@ -362,12 +368,37 @@ export class SoftwareDevDomainDriver implements DomainDriver {
     }
   }
 
-  private async syncBaseWorktreeAfterMerge(): Promise<void> {
-    if (!this.worktree?.syncBaseBranch) return;
+  private async syncBaseWorktreeAfterMerge(expectedCommit: string): Promise<ReleaseSyncWorktreeResult> {
+    if (!this.worktree?.syncBaseBranch) return { status: "skipped", expectedCommit };
     try {
-      await this.worktree.syncBaseBranch();
-    } catch {
+      const synced = await this.worktree.syncBaseBranch();
+      if (synced.commitSha !== expectedCommit) {
+        this.metrics.software_dev_retryable_effect_failures += 1;
+        return {
+          status: "failed",
+          path: synced.path,
+          headCommit: synced.commitSha,
+          expectedCommit,
+          code: "SYNC_WORKTREE_HEAD_MISMATCH",
+          lastError: `sync worktree HEAD ${synced.commitSha} does not match merged main ${expectedCommit}`,
+          retryable: true,
+        };
+      }
+      return {
+        status: "synced",
+        path: synced.path,
+        headCommit: synced.commitSha,
+        expectedCommit,
+      };
+    } catch (error) {
       this.metrics.software_dev_retryable_effect_failures += 1;
+      return {
+        status: "failed",
+        expectedCommit,
+        code: errorCode(error) ?? "SYNC_WORKTREE_REFRESH_FAILED",
+        lastError: retryableCauseSummary(error),
+        retryable: true,
+      };
     }
   }
 
@@ -601,6 +632,12 @@ function retryableCauseSummary(error: unknown): string {
     return redactSecrets(`${code}${error.message}`);
   }
   return redactSecrets(String(error));
+}
+
+function errorCode(error: unknown): string | undefined {
+  return typeof error === "object" && error !== null && typeof (error as { code?: unknown }).code === "string"
+    ? (error as { code: string }).code
+    : undefined;
 }
 
 function isMergeConflictError(error: unknown): boolean {

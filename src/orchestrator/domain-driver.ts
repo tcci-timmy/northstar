@@ -15,9 +15,20 @@ export interface PullRequestResult {
   commitSha: string;
 }
 
+export interface ReleaseSyncWorktreeResult {
+  status: "synced" | "failed" | "skipped";
+  path?: string;
+  headCommit?: string;
+  expectedCommit?: string;
+  code?: string;
+  lastError?: string;
+  retryable?: boolean;
+}
+
 export interface ReleaseResult {
   confirmed: boolean;
   mergeSha: string;
+  syncWorktree?: ReleaseSyncWorktreeResult;
 }
 
 export interface ExternalCompletionResult {

@@ -1,6 +1,7 @@
 import type { IssueSnapshot, StateMachineResult } from "../types/control-plane.ts";
 import type { WorkflowDefinition } from "../types/workflow.ts";
 import { applyRuntimeEvents, createOwnerLease } from "../runtime/state-machine.ts";
+import type { ReleaseSyncWorktreeResult } from "./domain-driver.ts";
 
 export function claimAndStartStage(input: {
   snapshot: IssueSnapshot;
@@ -129,11 +130,31 @@ export function submitConfirmedRelease(input: {
   snapshot: IssueSnapshot;
   workflow: WorkflowDefinition;
   mergeSha: string;
+  syncWorktree?: ReleaseSyncWorktreeResult;
   now: string;
 }): StateMachineResult {
   return applyRuntimeEvents(input.snapshot, input.workflow, [
-    { type: "release_result", status: "success", pr_merged: true, merge_sha: input.mergeSha, at: input.now },
+    {
+      type: "release_result",
+      status: "success",
+      pr_merged: true,
+      merge_sha: input.mergeSha,
+      ...(input.syncWorktree ? { sync_worktree: toRuntimeSyncWorktree(input.syncWorktree) } : {}),
+      at: input.now,
+    },
   ]);
+}
+
+function toRuntimeSyncWorktree(syncWorktree: ReleaseSyncWorktreeResult) {
+  return {
+    status: syncWorktree.status,
+    ...(syncWorktree.path === undefined ? {} : { path: syncWorktree.path }),
+    ...(syncWorktree.headCommit === undefined ? {} : { head_commit: syncWorktree.headCommit }),
+    ...(syncWorktree.expectedCommit === undefined ? {} : { expected_commit: syncWorktree.expectedCommit }),
+    ...(syncWorktree.code === undefined ? {} : { code: syncWorktree.code }),
+    ...(syncWorktree.lastError === undefined ? {} : { last_error: syncWorktree.lastError }),
+    ...(syncWorktree.retryable === undefined ? {} : { retryable: syncWorktree.retryable }),
+  };
 }
 
 export function submitExternalMerge(input: {
