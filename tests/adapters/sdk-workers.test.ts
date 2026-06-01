@@ -447,7 +447,44 @@ test("pi sdk worker starts session, prompts, extracts final assistant text, and 
   });
 });
 
-test("pi sdk worker defaults unqualified model and rejects missing final text", async () => {
+test("pi sdk worker defaults unqualified model without passing model option", async () => {
+  const createOptions: Record<string, unknown>[] = [];
+  const worker = new PiSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => fakePiSdk({
+      sessionManagers: [],
+      createOptions,
+      finalText: "verified",
+    }),
+  });
+
+  const result = await worker.runVerification({
+    pr_number: 1,
+    pr_url: "https://github.test/pull/1",
+    expected_fixture_path: "fixture.json",
+    prompt: "verify",
+    role_name: "pr_verifier",
+    role: {
+      run_mode: "background_child",
+      agent: "review",
+      model: "gpt-5",
+      load_skills: [],
+      timeout_seconds: 5,
+    },
+    timeout_ms: 5_000,
+  });
+
+  assert.equal("model" in createOptions[0], false);
+  assert.equal(result.final_response, "verified");
+  assert.deepEqual(result.capability_report, {
+    host: "pi",
+    applied: [],
+    defaulted: ["model", "agent"],
+    unsupported: [],
+  });
+});
+
+test("pi sdk worker rejects missing final assistant text", async () => {
   const worker = new PiSdkSoftwareDevWorker({
     workingDirectory: "/repo",
     loader: async () => fakePiSdk({
