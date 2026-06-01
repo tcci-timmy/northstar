@@ -1,4 +1,6 @@
 export interface WatchWriterLease {
+  assertCurrentOwner?(): Promise<void>;
+  heartbeat?(now?: string): Promise<void>;
   release(): Promise<void>;
 }
 
@@ -14,11 +16,12 @@ export interface WatchLoopOptions {
   runCycle(): Promise<WatchCycleResult>;
   sleep(ms: number): Promise<void>;
   shouldStop(): boolean;
+  now?: () => string;
 }
 
 export interface WatchLoopResult {
   cycles: number;
-  skipped_reason?: "writer_lock_unavailable";
+  skipped_reason?: "writer_lock_unavailable" | "writer_lock_lost";
 }
 
 export function createWatchLoop(options: WatchLoopOptions) {
@@ -32,8 +35,18 @@ export function createWatchLoop(options: WatchLoopOptions) {
       let cycles = 0;
       try {
         while (!options.shouldStop() && (options.maxCycles === undefined || cycles < options.maxCycles)) {
+          try {
+            await writer.assertCurrentOwner?.();
+          } catch {
+            return { cycles, skipped_reason: "writer_lock_lost" };
+          }
           await options.runCycle();
           cycles += 1;
+          try {
+            await writer.heartbeat?.((options.now ?? (() => new Date().toISOString()))());
+          } catch {
+            return { cycles, skipped_reason: "writer_lock_lost" };
+          }
           if (options.shouldStop() || cycles === options.maxCycles) {
             break;
           }

@@ -1,4 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 import type { IssuePacket } from "../intake/types.ts";
 import { issuePacketId } from "../intake/types.ts";
 import type { HistoryEntry, IssueSnapshot } from "../types/control-plane.ts";
@@ -13,6 +15,7 @@ export class SqliteControlPlaneStore {
   }
 
   static open(path: string): SqliteControlPlaneStore {
+    mkdirSync(dirname(path), { recursive: true });
     return new SqliteControlPlaneStore(new DatabaseSync(path));
   }
 
@@ -211,6 +214,7 @@ export class SqliteControlPlaneStore {
         payload_json TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+
     `);
   }
 

@@ -34,6 +34,19 @@ test("production source does not construct shell-chain runtime commands", async 
   assert.deepEqual(violations, []);
 });
 
+test("production source avoids host-specific absolute path literals", async () => {
+  const forbiddenPatterns = [/\/home\/timmypai\/apps\/northstar/, /\/tmp\/northstar/, /\/bin\/sh/, /\.sh\b/];
+  const violations: string[] = [];
+  for (const file of await listSourceFiles(join(repoRoot, "src"))) {
+    const content = await readFile(file, "utf8");
+    if (forbiddenPatterns.some((pattern) => pattern.test(content))) {
+      violations.push(file);
+    }
+  }
+
+  assert.deepEqual(violations, []);
+});
+
 test("host adapters are SDK-first and do not shell out to host CLIs", async () => {
   const opencode = await readFile(join(repoRoot, "src/adapters/host/opencode.ts"), "utf8");
   const codex = await readFile(join(repoRoot, "src/adapters/host/codex.ts"), "utf8");
@@ -241,6 +254,78 @@ test("full live exception e2e coverage matrix maps FLX requirements and quantifi
     "tests/e2e-full-live-exceptions/recovery-exceptions.test.ts",
   ]) {
     assert.match(matrix, new RegExp(escapeRegExp(required)));
+  }
+});
+
+test("opencode full live e2e coverage matrix maps happy path and OCX requirements", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/opencode-full-live-e2e-coverage.md"), "utf8");
+  for (const id of ["OCX-01", "OCX-02", "OCX-03", "OCX-04", "OCX-05", "OCX-06", "OCX-07", "OCX-08", "OCX-09", "OCX-10", "OCX-11", "OCX-12", "OCX-13", "OCX-14"]) {
+    assert.match(matrix, new RegExp(`\\| \`${id}\` \\|`), `${id} should be mapped`);
+  }
+  for (const file of [
+    "tests/e2e-full-live-opencode/opencode-full-live.test.ts",
+    "tests/e2e-full-live-opencode/opencode-exceptions.test.ts",
+    "tests/e2e-full-live-opencode/harness.ts",
+    "tests/e2e-full-live-opencode/opencode-worker.ts",
+    "tests/e2e-full-live-opencode/metrics.ts",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(file)), `${file} should be referenced`);
+  }
+});
+
+test("production orchestrator coverage matrix maps quantified production requirements", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/production-orchestrator-coverage.md"), "utf8");
+  for (const required of [
+    "Manual CLI",
+    "Watch daemon",
+    "Dependency scheduling",
+    "Workflow generality",
+    "Recovery metrics",
+    "Production live",
+    "production_orchestrator_requirement_coverage_percent",
+    "tests/orchestrator/orchestrator-cli.test.ts",
+    "tests/orchestrator/watch-orchestrator.test.ts",
+    "tests/orchestrator/workflow-generality.test.ts",
+    "tests/e2e-production-live/production-live.test.ts",
+    "src/orchestrator/cycle.ts",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(required)));
+  }
+});
+
+test("domain driver registry coverage matrix maps registry and software-dev requirements", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/domain-driver-registry-coverage.md"), "utf8");
+  for (const required of [
+    "Domain registry",
+    "Deferred domains",
+    "Production SoftwareDevDriver",
+    "Production CLI/watch",
+    "Production-live E2E",
+    "tests/orchestrator/domain-registry.test.ts",
+    "tests/orchestrator/software-dev-driver.test.ts",
+    "tests/orchestrator/production-factory.test.ts",
+    "tests/e2e-production-live/production-live.test.ts",
+    "src/orchestrator/domain-registry.ts",
+    "src/orchestrator/software-dev-driver.ts",
+    "src/orchestrator/production-factory.ts",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(required)));
+  }
+});
+
+test("northstar global skill coverage matrix maps skill requirements", async () => {
+  const matrix = await readFile(join(repoRoot, "docs/superpowers/northstar-global-skill-coverage.md"), "utf8");
+  for (const requirement of [
+    "Bootstrap config draft requires confirmation",
+    "Global sync overwrites target",
+    "Doctor reports platform, SQLite, git, gh, CLI, SDK",
+    "Project setup requires confirmation and defines fields/views",
+    "Operator issue commands map to argv arrays",
+    "Recovery scenarios and risk gates",
+    "Linux/macOS/Windows path fixtures and no Unix-only hardcoding",
+    "Skill source instructions exist",
+  ]) {
+    assert.match(matrix, new RegExp(escapeRegExp(requirement)));
   }
 });
 

@@ -77,6 +77,51 @@ test("executable entrypoint prints help without loading project config", async (
   assert.match(output.join("\n"), /northstar retry-sync/);
 });
 
+test("executable entrypoint supports alternate help and version aliases", async () => {
+  const output: string[] = [];
+  const originalLog = console.log;
+  console.log = (value?: unknown) => {
+    output.push(String(value ?? ""));
+  };
+  try {
+    assert.equal(await main([]), 0);
+    assert.equal(await main(["-h"]), 0);
+    assert.equal(await main(["help"]), 0);
+    assert.equal(await main(["-v"]), 0);
+    assert.equal(await main(["watch", "-h"]), 0);
+  } finally {
+    console.log = originalLog;
+  }
+
+  const text = output.join("\n");
+  assert.match(text, /northstar init/);
+  assert.match(text, /0\.1\.0/);
+  assert.match(text, /--max-cycles/);
+});
+
+test("executable entrypoint prints engine command JSON and reports unknown commands", async () => {
+  const output: string[] = [];
+  const errors: string[] = [];
+  const originalLog = console.log;
+  const originalError = console.error;
+  console.log = (value?: unknown) => {
+    output.push(String(value ?? ""));
+  };
+  console.error = (value?: unknown) => {
+    errors.push(String(value ?? ""));
+  };
+  try {
+    assert.equal(await main(["init", "--config", configPath]), 0);
+    assert.equal(await main(["unknown"]), 1);
+  } finally {
+    console.log = originalLog;
+    console.error = originalError;
+  }
+
+  assert.match(output.join("\n"), /"type":"init"/);
+  assert.match(errors.join("\n"), /Unknown northstar command/);
+});
+
 test("watch command is part of the CLI surface", () => {
   const parsed = runNorthstarCli(["watch"]);
   assert.equal(parsed.command, "watch");
@@ -89,6 +134,22 @@ test("watch help documents daemon e2e safe bounded flags", () => {
   assert.match(help, /--max-cycles/);
   assert.match(help, /--interval-ms/);
   assert.match(help, /--log-json/);
+});
+
+test("manual command help prints without loading project config", async () => {
+  const output: string[] = [];
+  const originalLog = console.log;
+  console.log = (value?: unknown) => {
+    output.push(String(value ?? ""));
+  };
+  try {
+    assert.equal(await main(["inspect", "--help"]), 0);
+  } finally {
+    console.log = originalLog;
+  }
+
+  assert.match(output.join("\n"), /northstar inspect/);
+  assert.match(output.join("\n"), /northstar release/);
 });
 
 test("watch command parses bounded daemon options", () => {

@@ -45,3 +45,9 @@ test("role overrides cover agent, model, skills, run mode, timeout, and retry po
     backoff_seconds: [15, 60],
   });
 });
+
+test("workflow roles preserve typed prompt templates", () => {
+  const workflow = loadWorkflow(releaseWorkflowPath);
+
+  assert.match(workflow.roles.issue_worker.prompt_template ?? "", /{{issue_title}}/);
+});

@@ -29,6 +29,7 @@ export function createProductionOrchestrator(options: {
   observability?: ProductionObservability;
   projectId?: string;
   progress?: ProductionProgressReporter;
+  externalCompletionEnabled?: boolean;
 }) {
   const workflow = loadWorkflow(options.workflowPath);
   const manual = emptyManualCliMetrics();
@@ -65,14 +66,16 @@ export function createProductionOrchestrator(options: {
 
     async startIssue(input: { issueId: string }) {
       const snapshot = options.store.getIssue(input.issueId);
-      const externallyCompleted = await reconcileExternalCompletionIfAvailable({
-        snapshot,
-        store: options.store,
-        domain: options.domain,
-        workflow,
-        now: options.now(),
-        progress: options.progress,
-      });
+      const externallyCompleted = options.externalCompletionEnabled === false
+        ? undefined
+        : await reconcileExternalCompletionIfAvailable({
+            snapshot,
+            store: options.store,
+            domain: options.domain,
+            workflow,
+            now: options.now(),
+            progress: options.progress,
+          });
       if (externallyCompleted) {
         await syncIssueProgress(options.observability, externallyCompleted.snapshot, options.now(), "External merged PR detected");
         await syncProjectProjection(options.observability, manual, options.store, externallyCompleted.snapshot, workflow, options.projectId, {
@@ -174,14 +177,16 @@ export function createProductionOrchestrator(options: {
         });
         return { next_action: status === "success" || status === "skipped" ? "projection_repaired" : "none", issue: snapshot };
       }
-      const externallyCompleted = await reconcileExternalCompletionIfAvailable({
-        snapshot,
-        store: options.store,
-        domain: options.domain,
-        workflow,
-        now: options.now(),
-        progress: options.progress,
-      });
+      const externallyCompleted = options.externalCompletionEnabled === false
+        ? undefined
+        : await reconcileExternalCompletionIfAvailable({
+            snapshot,
+            store: options.store,
+            domain: options.domain,
+            workflow,
+            now: options.now(),
+            progress: options.progress,
+          });
       if (externallyCompleted) {
         await syncIssueProgress(options.observability, externallyCompleted.snapshot, options.now(), "External merged PR detected");
         await syncProjectProjection(options.observability, manual, options.store, externallyCompleted.snapshot, workflow, options.projectId, {
@@ -405,14 +410,16 @@ export function createProductionOrchestrator(options: {
       let progressed = false;
 
       for (const snapshot of active) {
-        const externallyCompleted = await reconcileExternalCompletionIfAvailable({
-          snapshot,
-          store: options.store,
-          domain: options.domain,
-          workflow,
-          now: options.now(),
-          progress: options.progress,
-        });
+        const externallyCompleted = options.externalCompletionEnabled === false
+          ? undefined
+          : await reconcileExternalCompletionIfAvailable({
+              snapshot,
+              store: options.store,
+              domain: options.domain,
+              workflow,
+              now: options.now(),
+              progress: options.progress,
+            });
         if (externallyCompleted) {
           await syncIssueProgress(options.observability, externallyCompleted.snapshot, options.now(), "External merged PR detected");
           await syncProjectProjection(options.observability, manual, options.store, externallyCompleted.snapshot, workflow, options.projectId, {

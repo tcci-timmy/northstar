@@ -54,6 +54,7 @@ export function createProductionOrchestratorFromFactory(input: {
       roleOverrides: input.config.workflowOverrides?.roles ?? {},
       observability: input.observability,
       projectId: input.config.github.project?.projectId,
+      externalCompletionEnabled: input.config.github.sync.enabled,
       progress: input.progress,
     }),
     metrics,
@@ -77,7 +78,7 @@ export async function createProductionOrchestratorFromDefaultFactory(input: {
     ...input,
     host: dependencies.host,
     registry: dependencies.registry,
-    observability: dependencies.observability,
+    observability: input.config.github.sync.enabled ? dependencies.observability : undefined,
   });
   return {
     ...built,

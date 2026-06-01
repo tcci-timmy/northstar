@@ -25,6 +25,7 @@ export interface RoleDefinition {
   agent: string;
   model?: string;
   load_skills: string[];
+  prompt_template?: string;
   artifact?: string;
   timeout_seconds: number;
   retry_policy?: RetryPolicy;
@@ -153,6 +154,7 @@ export function validateWorkflow(value: unknown, options: WorkflowValidationOpti
       agent: stringValue(roleRecord.agent, `workflow.roles.${name}.agent`),
       model: optionalStringValue(roleRecord.model, `workflow.roles.${name}.model`),
       load_skills: stringArrayValue(roleRecord.load_skills, `workflow.roles.${name}.load_skills`),
+      prompt_template: optionalStringValue(roleRecord.prompt_template, `workflow.roles.${name}.prompt_template`),
       artifact,
       timeout_seconds: numberValue(roleRecord.timeout_seconds, `workflow.roles.${name}.timeout_seconds`),
       retry_policy: normalizeRetryPolicy(roleRecord.retry_policy, `workflow.roles.${name}.retry_policy`),
@@ -221,6 +223,7 @@ export function resolveWorkflowRoles(
       ...roles[roleName],
       ...override,
       load_skills: override.load_skills ?? roles[roleName].load_skills,
+      prompt_template: override.prompt_template ?? roles[roleName].prompt_template,
       retry_policy: override.retry_policy ?? roles[roleName].retry_policy,
     };
   }

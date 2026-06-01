@@ -108,18 +108,25 @@ async function writeDaemonConfig(dir: string): Promise<string> {
     `  root: ${dir}`,
     "runtime:",
     "  db_path: .northstar/runtime/control-plane.sqlite3",
-    "  host_adapter: fake",
+    "  host_adapter: opencode",
     "  development_capacity: 1",
     "  release_capacity: 1",
     "  heartbeat_interval_seconds: 30",
     "  lease_timeout_seconds: 180",
     "  child_timeout_seconds: 7200",
+    "  watch_lock_stale_seconds: 120",
+    "  max_recovery_attempts: 2",
+    "  auto_release: false",
+    "  session_scope: stage_root",
     "workflow:",
     "  package: northstar/workflows/issue-to-pr-release",
     "  id: issue_to_pr_release",
     '  version: "1.0"',
     "github:",
     "  repo: owner/name",
+    "  intake:",
+    "    enabled: false",
+    "    label: northstar:ready",
     "  sync:",
     "    enabled: false",
     "    retry_backoff_seconds:",
@@ -128,9 +135,22 @@ async function writeDaemonConfig(dir: string): Promise<string> {
     "  base_branch: main",
     "  worktrees_dir: .northstar/runtime/worktrees",
     "  sync_worktree_dir: .northstar/runtime/sync-worktrees/main",
+    "cleanup:",
+    "  completed_worktrees: archive",
+    "  keep_last: 5",
+    "  failed_or_quarantined: keep",
     "policy:",
     "  github_sync_blocks_lifecycle: false",
     "  quarantine_requires_operator: true",
+    "credentials:",
+    "  github:",
+    "    token_env: NORTHSTAR_DAEMON_E2E_TOKEN",
+    "    allow_gh_token_fallback: false",
+    "  host_sdk:",
+    "    codex:",
+    "      mode: sdk_default",
+    "    opencode:",
+    "      mode: sdk_default",
     "",
   ].join("\n"));
   seedActiveRuntimeState(join(dir, ".northstar/runtime/control-plane.sqlite3"));
@@ -178,7 +198,7 @@ async function runDaemon(configPath: string, extraArgs: string[]): Promise<{ cod
 
 async function runDaemonAndTerminate(configPath: string): Promise<{ code: number | null; stdout: string; stderr: string; exitMs: number }> {
   const daemon = await spawnLoggedProcess(northstarWatchArgs(configPath, ["--interval-ms", "50", "--log-json"]));
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await daemon.waitForStdout("watch_cycle", 5_000);
   const started = Date.now();
   daemon.child.kill("SIGTERM");
   const code = await waitForExit(daemon.child, 5_000);
@@ -214,6 +234,7 @@ async function runProcess(args: string[], timeoutMs: number): Promise<{ code: nu
 
 async function spawnLoggedProcess(args: string[]): Promise<{
   child: ChildProcessWithoutNullStreams;
+  waitForStdout(pattern: string, timeoutMs: number): Promise<void>;
   readLogs(): Promise<{ stdout: string; stderr: string }>;
 }> {
   const dir = await mkdtemp(join(tmpdir(), "northstar-daemon-process-"));
@@ -223,10 +244,23 @@ async function spawnLoggedProcess(args: string[]): Promise<{
   const stderrHandle = await open(stderrPath, "w+");
   const child = spawn(process.execPath, args, {
     cwd: process.cwd(),
+    env: {
+      ...process.env,
+      NORTHSTAR_DAEMON_E2E_TOKEN: "northstar-daemon-e2e-token",
+    },
     stdio: ["ignore", stdoutHandle.fd, stderrHandle.fd],
   }) as ChildProcessWithoutNullStreams;
   return {
     child,
+    async waitForStdout(pattern: string, timeoutMs: number) {
+      const started = Date.now();
+      while (Date.now() - started < timeoutMs) {
+        const content = await readFile(stdoutPath, "utf8").catch(() => "");
+        if (content.includes(pattern)) return;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      throw new Error(`daemon stdout did not include ${pattern} within ${timeoutMs}ms`);
+    },
     async readLogs() {
       await stdoutHandle.close();
       await stderrHandle.close();

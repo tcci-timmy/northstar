@@ -62,18 +62,112 @@ test("watch loop enforces one writer per project", async () => {
   assert.equal(result.skipped_reason, "writer_lock_unavailable");
 });
 
+test("watch loop heartbeats writer lease after each completed cycle", async () => {
+  const heartbeats: string[] = [];
+  let tick = 0;
+  const loop = createWatchLoop({
+    intervalMs: 1,
+    maxCycles: 2,
+    acquireWriter: async () => ({
+      heartbeat: async (now) => {
+        heartbeats.push(now ?? "missing");
+      },
+      release: async () => undefined,
+    }),
+    runCycle: async () => ({ activeIssues: 1, effectsStarted: 0 }),
+    sleep: async () => undefined,
+    shouldStop: () => false,
+    now: () => `2026-05-31T01:00:0${tick++}.000Z`,
+  });
+
+  const result = await loop.run();
+
+  assert.equal(result.cycles, 2);
+  assert.deepEqual(heartbeats, [
+    "2026-05-31T01:00:00.000Z",
+    "2026-05-31T01:00:01.000Z",
+  ]);
+});
+
+test("watch loop stops before a cycle when writer ownership is lost", async () => {
+  let ownerChecks = 0;
+  let cycles = 0;
+  const loop = createWatchLoop({
+    intervalMs: 1,
+    maxCycles: 2,
+    acquireWriter: async () => ({
+      assertCurrentOwner: async () => {
+        ownerChecks += 1;
+        if (ownerChecks > 1) {
+          throw new Error("stale watch lock owner");
+        }
+      },
+      heartbeat: async () => undefined,
+      release: async () => undefined,
+    }),
+    runCycle: async () => {
+      cycles += 1;
+      return { activeIssues: 1, effectsStarted: 0 };
+    },
+    sleep: async () => undefined,
+    shouldStop: () => false,
+  });
+
+  const result = await loop.run();
+
+  assert.equal(cycles, 1);
+  assert.equal(result.cycles, 1);
+  assert.equal(result.skipped_reason, "writer_lock_lost");
+});
+
+test("watch loop reports ownership loss when heartbeat fails after a completed cycle", async () => {
+  let cycles = 0;
+  const loop = createWatchLoop({
+    intervalMs: 1,
+    maxCycles: 2,
+    acquireWriter: async () => ({
+      assertCurrentOwner: async () => undefined,
+      heartbeat: async () => {
+        throw new Error("stale watch lock owner");
+      },
+      release: async () => undefined,
+    }),
+    runCycle: async () => {
+      cycles += 1;
+      return { activeIssues: 1, effectsStarted: 0 };
+    },
+    sleep: async () => undefined,
+    shouldStop: () => false,
+  });
+
+  const result = await loop.run();
+
+  assert.equal(cycles, 1);
+  assert.equal(result.cycles, 1);
+  assert.equal(result.skipped_reason, "writer_lock_lost");
+});
+
 test("file watch writer lock rejects a second writer", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-watch-lock-"));
   try {
-    const first = await acquireFileWatchWriter(join(dir, "watch.lock"));
-    const second = await acquireFileWatchWriter(join(dir, "watch.lock"));
+    const input = {
+      path: join(dir, "watch.lock"),
+      projectRoot: dir,
+      configPath: join(dir, ".northstar.yaml"),
+      staleAfterSeconds: 120,
+      now: () => "2026-05-31T01:00:00.000Z",
+      isPidAlive: () => true,
+    };
+    const first = await acquireFileWatchWriter(input);
+    const second = await acquireFileWatchWriter(input);
 
-    assert.ok(first);
-    assert.equal(second, undefined);
-    await first?.release();
-    const third = await acquireFileWatchWriter(join(dir, "watch.lock"));
-    assert.ok(third);
-    await third?.release();
+    assert.equal(first.acquired, true);
+    assert.equal(second.acquired, false);
+    assert.equal(second.reason, "fresh_writer_exists");
+    await first.lease?.release();
+    const third = await acquireFileWatchWriter(input);
+    assert.equal(third.acquired, true);
+    await third.lease?.release();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
