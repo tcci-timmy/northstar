@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { GitHubSandboxClient } from "../e2e-full-live/github-sandbox.ts";
 import { CodexFullLiveWorker } from "../e2e-full-live/codex-worker.ts";
 import { OpenCodeFullLiveWorker } from "../e2e-full-live-opencode/opencode-worker.ts";
+import { PiSdkSoftwareDevWorker } from "../../src/adapters/host/pi-worker.ts";
 import { loadConfig } from "../../src/config/load-config.ts";
 import { createDefaultDomainDriverRegistry } from "../../src/orchestrator/domain-registry.ts";
 import { createProductionOrchestratorFromFactory } from "../../src/orchestrator/production-factory.ts";
@@ -17,6 +18,7 @@ import {
   type SoftwareDevGitHubGateway,
   type SoftwareDevMetrics,
   type SoftwareDevWorker,
+  type SoftwareDevWorkerResult,
 } from "../../src/orchestrator/software-dev-driver.ts";
 
 const defaultSandboxRepo = "paulpai0412/northstar-live-sandbox";
@@ -25,6 +27,7 @@ interface ProductionLiveMetrics {
   production_live_issues_created: number;
   production_live_opencode_runs_completed: number;
   production_live_codex_runs_completed: number;
+  production_live_pi_runs_completed: number;
   production_live_prs_created: number;
   production_live_prs_merged: number;
   production_live_completed: number;
@@ -69,17 +72,19 @@ test("production live E2E requires real GitHub and SDK-backed production path", 
 
   await runProductionLiveFlow({ kind: "opencode", github, repo: configuredRepo, metrics });
   await runProductionLiveFlow({ kind: "codex", github, repo: configuredRepo, metrics });
+  await runProductionLiveFlow({ kind: "pi", github, repo: configuredRepo, metrics });
   metrics.production_live_runs_against_configured_repo = configuredRepo === process.env.NORTHSTAR_LIVE_GITHUB_REPO ? 1 : 0;
   t.diagnostic(formatProductionLiveSummary(metrics));
 
-  assert.equal(metrics.production_live_issues_created, 2);
+  assert.equal(metrics.production_live_issues_created, 3);
   assert.equal(metrics.production_live_opencode_runs_completed, 1);
   assert.equal(metrics.production_live_codex_runs_completed, 1);
-  assert.equal(metrics.production_live_prs_created, 2);
-  assert.equal(metrics.production_live_prs_merged, 2);
-  assert.equal(metrics.production_live_completed, 2);
-  assert.equal(metrics.production_live_confirmed_merge_facts, 2);
-  assert.equal(metrics.production_live_github_issues_closed, 2);
+  assert.equal(metrics.production_live_pi_runs_completed, 1);
+  assert.equal(metrics.production_live_prs_created, 3);
+  assert.equal(metrics.production_live_prs_merged, 3);
+  assert.equal(metrics.production_live_completed, 3);
+  assert.equal(metrics.production_live_confirmed_merge_facts, 3);
+  assert.equal(metrics.production_live_github_issues_closed, 3);
   assert.equal(metrics.production_live_secret_leaks, 0);
   assert.equal(metrics.production_live_shell_fallbacks, 0);
   assert.equal(metrics.production_live_runs_against_configured_repo, 1);
@@ -94,6 +99,7 @@ function emptyProductionLiveMetrics(): ProductionLiveMetrics {
     production_live_issues_created: 0,
     production_live_opencode_runs_completed: 0,
     production_live_codex_runs_completed: 0,
+    production_live_pi_runs_completed: 0,
     production_live_prs_created: 0,
     production_live_prs_merged: 0,
     production_live_completed: 0,
@@ -110,7 +116,7 @@ function resolveProductionLiveRepo(env: Record<string, string | undefined>): str
 }
 
 async function runProductionLiveFlow(input: {
-  kind: "opencode" | "codex";
+  kind: "opencode" | "codex" | "pi";
   github: GitHubSandboxClient;
   repo: string;
   metrics: ProductionLiveMetrics;
@@ -125,7 +131,11 @@ async function runProductionLiveFlow(input: {
   const dir = await mkdtemp(join(tmpdir(), `northstar-production-live-${input.kind}-`));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
   const host = new QueuedHostSessionBridge();
-  const worker = input.kind === "opencode" ? new OpenCodeFullLiveWorker() : new CodexFullLiveWorker();
+  const worker = input.kind === "opencode"
+    ? new OpenCodeFullLiveWorker()
+    : input.kind === "codex"
+      ? new CodexFullLiveWorker()
+      : new ProductionLivePiWorker({ workingDirectory: dir });
   const softwareMetrics = emptySoftwareDevMetrics();
   const domain = new SoftwareDevDomainDriver({
     kind: input.kind,
@@ -174,6 +184,7 @@ async function runProductionLiveFlow(input: {
     }
     if (input.kind === "opencode") input.metrics.production_live_opencode_runs_completed += 1;
     if (input.kind === "codex") input.metrics.production_live_codex_runs_completed += 1;
+    if (input.kind === "pi") input.metrics.production_live_pi_runs_completed += 1;
     input.metrics.production_live_completed += 1;
     input.metrics.production_live_confirmed_merge_facts += 1;
     input.metrics.production_live_secret_leaks += softwareMetrics.software_dev_driver_secret_leaks;
@@ -188,6 +199,24 @@ async function runProductionLiveFlow(input: {
     store.close();
     await worker.dispose?.();
     await rm(dir, { recursive: true, force: true });
+  }
+}
+
+class ProductionLivePiWorker implements SoftwareDevWorker {
+  private readonly worker: PiSdkSoftwareDevWorker;
+  private readonly workingDirectory: string;
+
+  constructor(input: { workingDirectory: string }) {
+    this.workingDirectory = input.workingDirectory;
+    this.worker = new PiSdkSoftwareDevWorker({ workingDirectory: input.workingDirectory });
+  }
+
+  async runImplementation(input: Parameters<SoftwareDevWorker["runImplementation"]>[0]): Promise<SoftwareDevWorkerResult> {
+    return await this.worker.runImplementation({ ...input, worktree_path: this.workingDirectory });
+  }
+
+  async runVerification(input: Parameters<SoftwareDevWorker["runVerification"]>[0]): Promise<SoftwareDevWorkerResult> {
+    return await this.worker.runVerification(input);
   }
 }
 
