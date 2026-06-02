@@ -1,6 +1,6 @@
 import type { IssueSnapshot, StateMachineResult } from "../types/control-plane.ts";
 import type { WorkflowDefinition } from "../types/workflow.ts";
-import { applyRuntimeEvents, createOwnerLease } from "../runtime/state-machine.ts";
+import { applyRuntimeEvents, createOwnerLease, type RuntimeEvent } from "../runtime/state-machine.ts";
 import type { ReleaseSyncWorktreeResult } from "./domain-driver.ts";
 
 export function claimAndStartStage(input: {
@@ -148,6 +148,11 @@ export function submitConfirmedRelease(input: {
 export function submitExternalMerge(input: {
   snapshot: IssueSnapshot;
   workflow: WorkflowDefinition;
+  classification?: "pre_release_external_merge";
+  possibleCause?: string;
+  detectedLifecycle?: string;
+  detectedStage?: string;
+  expectedStage?: string;
   prNumber?: number;
   prUrl?: string;
   branch?: string;
@@ -156,13 +161,33 @@ export function submitExternalMerge(input: {
   syncWorktree?: ReleaseSyncWorktreeResult;
   now: string;
 }): StateMachineResult {
-  return applyRuntimeEvents(input.snapshot, input.workflow, [{
+  const diagnosticEvent: RuntimeEvent[] = input.classification
+    ? [{
+        type: "unexpected_external_merge_detected",
+        at: input.now,
+        classification: input.classification,
+        possible_cause: input.possibleCause ?? "external_actor_merged_before_release_stage",
+        ...(input.detectedLifecycle === undefined ? {} : { detected_lifecycle: input.detectedLifecycle }),
+        ...(input.detectedStage === undefined ? {} : { detected_stage: input.detectedStage }),
+        ...(input.expectedStage === undefined ? {} : { expected_stage: input.expectedStage }),
+        ...(input.prNumber === undefined ? {} : { pr_number: input.prNumber }),
+        ...(input.prUrl === undefined ? {} : { pr_url: input.prUrl }),
+        ...(input.branch === undefined ? {} : { branch: input.branch }),
+        ...(input.headCommit === undefined ? {} : { head_commit: input.headCommit }),
+        merge_sha: input.mergeSha,
+      }]
+    : [];
+  return applyRuntimeEvents(input.snapshot, input.workflow, [...diagnosticEvent, {
     type: "external_merge_detected",
     at: input.now,
-    pr_number: input.prNumber,
-    pr_url: input.prUrl,
-    branch: input.branch,
-    head_commit: input.headCommit,
+    ...(input.classification === undefined ? {} : { classification: input.classification }),
+    ...(input.detectedLifecycle === undefined ? {} : { detected_lifecycle: input.detectedLifecycle }),
+    ...(input.detectedStage === undefined ? {} : { detected_stage: input.detectedStage }),
+    ...(input.expectedStage === undefined ? {} : { expected_stage: input.expectedStage }),
+    ...(input.prNumber === undefined ? {} : { pr_number: input.prNumber }),
+    ...(input.prUrl === undefined ? {} : { pr_url: input.prUrl }),
+    ...(input.branch === undefined ? {} : { branch: input.branch }),
+    ...(input.headCommit === undefined ? {} : { head_commit: input.headCommit }),
     merge_sha: input.mergeSha,
     ...(input.syncWorktree ? { sync_worktree: syncWorktreeResultToEvent(input.syncWorktree) } : {}),
   }]);

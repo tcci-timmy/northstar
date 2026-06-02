@@ -555,6 +555,10 @@ export function buildSoftwareDevPrompt(input: {
     "- Do not leave long-running foreground commands running. Do not run `npm run dev` as a foreground command.",
     "- Use build, unit, coverage, or Playwright commands that terminate.",
     "- If a dev server is required for browser tests, rely on the Playwright webServer config or start and stop it within the same command.",
+    "- Do not merge pull requests from this worker stage.",
+    "- Do not close GitHub issues from this worker stage.",
+    "- Do not change GitHub Project terminal fields from this worker stage.",
+    "- Only Northstar's release stage may merge PRs or close issues. Treat acceptance criteria mentioning merged PRs or closed issues as release-stage responsibilities.",
     "- Before final response, stop any server process you started and summarize the terminating verification commands you ran.",
   ].join("\n");
 }

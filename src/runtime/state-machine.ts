@@ -49,8 +49,26 @@ export type RuntimeEvent =
   | { type: "release_result"; status: "success"; pr_merged: boolean; at: string; merge_sha?: string; sync_worktree?: ReleaseSyncWorktreeEvent }
   | { type: "sync_worktree_refresh_result"; at: string; sync_worktree: ReleaseSyncWorktreeEvent }
   | {
+      type: "unexpected_external_merge_detected";
+      at: string;
+      classification: "pre_release_external_merge";
+      possible_cause: string;
+      detected_lifecycle?: string;
+      detected_stage?: string;
+      expected_stage?: string;
+      pr_number?: number;
+      pr_url?: string;
+      branch?: string;
+      head_commit?: string;
+      merge_sha: string;
+    }
+  | {
       type: "external_merge_detected";
       at: string;
+      classification?: string;
+      detected_lifecycle?: string;
+      detected_stage?: string;
+      expected_stage?: string;
       pr_number?: number;
       pr_url?: string;
       branch?: string;
@@ -231,6 +249,9 @@ function applyRuntimeEvent(
       return;
     case "sync_worktree_refresh_result":
       recordSyncWorktreeRefresh(result, event.sync_worktree, event.at);
+      return;
+    case "unexpected_external_merge_detected":
+      recordUnexpectedExternalMergeDetected(result, event);
       return;
     case "external_merge_detected":
       recordExternalMergeDetected(result, event);
@@ -521,6 +542,10 @@ function recordExternalMergeDetected(
   };
   normalizeTerminalRuntime(result.snapshot);
   appendHistory(result, "external_merge_detected", {
+    ...(event.classification === undefined ? {} : { classification: event.classification }),
+    ...(event.detected_lifecycle === undefined ? {} : { detected_lifecycle: event.detected_lifecycle }),
+    ...(event.detected_stage === undefined ? {} : { detected_stage: event.detected_stage }),
+    ...(event.expected_stage === undefined ? {} : { expected_stage: event.expected_stage }),
     ...(event.pr_number === undefined ? {} : { pr_number: event.pr_number }),
     ...(event.pr_url === undefined ? {} : { pr_url: event.pr_url }),
     ...(event.branch === undefined ? {} : { branch: event.branch }),
@@ -533,6 +558,24 @@ function recordExternalMergeDetected(
     source: "external_merge",
   });
   recordSyncWorktreeRefresh(result, event.sync_worktree, event.at);
+}
+
+function recordUnexpectedExternalMergeDetected(
+  result: StateMachineResult,
+  event: Extract<RuntimeEvent, { type: "unexpected_external_merge_detected" }>,
+): void {
+  appendHistory(result, "unexpected_external_merge_detected", {
+    classification: event.classification,
+    possible_cause: event.possible_cause,
+    ...(event.detected_lifecycle === undefined ? {} : { detected_lifecycle: event.detected_lifecycle }),
+    ...(event.detected_stage === undefined ? {} : { detected_stage: event.detected_stage }),
+    ...(event.expected_stage === undefined ? {} : { expected_stage: event.expected_stage }),
+    ...(event.pr_number === undefined ? {} : { pr_number: event.pr_number }),
+    ...(event.pr_url === undefined ? {} : { pr_url: event.pr_url }),
+    ...(event.branch === undefined ? {} : { branch: event.branch }),
+    ...(event.head_commit === undefined ? {} : { head_commit: event.head_commit }),
+    merge_sha: event.merge_sha,
+  });
 }
 
 function recordSyncWorktreeRefresh(

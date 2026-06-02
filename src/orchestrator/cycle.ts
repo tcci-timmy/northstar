@@ -781,6 +781,10 @@ async function reconcileExternalCompletionIfAvailable(input: {
   workflow: WorkflowDefinition;
   now: string;
   progress?: ProductionProgressReporter;
+  cleanupPolicy?: CompletedWorktreeCleanupPolicy;
+  cleanup?: ManagedWorktreeCleanup;
+  projectRoot?: string;
+  worktreesDir?: string;
 }): Promise<{ snapshot: IssueSnapshot } | undefined> {
   if (input.snapshot.lifecycle_state === "completed" || !input.domain.reconcileExternalCompletion) {
     return undefined;
@@ -805,10 +809,12 @@ async function reconcileExternalCompletionIfAvailable(input: {
   const syncWorktree = input.domain.refreshCompletedBase
     ? await refreshCompletedBaseAfterExternalMerge(input.domain, context, completion.mergeSha)
     : undefined;
+  const unexpectedMerge = unexpectedExternalMergeDiagnostic(input.snapshot, input.workflow, stageName);
 
   const result = submitExternalMerge({
     snapshot: input.snapshot,
     workflow: input.workflow,
+    ...unexpectedMerge,
     prNumber: completion.prNumber,
     prUrl: completion.prUrl,
     branch: completion.branch,
@@ -827,6 +833,16 @@ async function reconcileExternalCompletionIfAvailable(input: {
     projectRoot: input.projectRoot,
     worktreesDir: input.worktreesDir,
   });
+  if (unexpectedMerge) {
+    await emitProgress(input.progress, {
+      event: "unexpected_external_merge_detected",
+      issue_id: result.snapshot.issue_id,
+      issue_number: issueNumberFromSnapshot(result.snapshot),
+      lifecycle_state: result.snapshot.lifecycle_state,
+      stage: unexpectedMerge.detectedStage,
+      message: "External merged PR detected before Northstar release stage",
+    });
+  }
   await emitProgress(input.progress, {
     event: "external_merge_detected",
     issue_id: result.snapshot.issue_id,
@@ -842,6 +858,31 @@ async function reconcileExternalCompletionIfAvailable(input: {
     message: "Issue completed by external merged PR recovery",
   });
   return { snapshot: result.snapshot };
+}
+
+function unexpectedExternalMergeDiagnostic(
+  snapshot: IssueSnapshot,
+  workflow: WorkflowDefinition,
+  detectedStage: string,
+): {
+  classification: "pre_release_external_merge";
+  possibleCause: string;
+  detectedLifecycle: string;
+  detectedStage: string;
+  expectedStage: string;
+} | undefined {
+  const expectedStage = releaseStageName(workflow);
+  if (!expectedStage) return undefined;
+  if (snapshot.lifecycle_state === "release_pending" || detectedStage === expectedStage) {
+    return undefined;
+  }
+  return {
+    classification: "pre_release_external_merge",
+    possibleCause: "worker_or_external_actor_merged_before_release_stage",
+    detectedLifecycle: snapshot.lifecycle_state,
+    detectedStage,
+    expectedStage,
+  };
 }
 
 async function cleanupTerminalWorktreeIfConfigured(input: {

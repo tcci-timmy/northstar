@@ -27,6 +27,10 @@ test("software-dev prompt uses workflow template and issue/worktree context", ()
   assert.match(prompt, /branch, commit_sha, changed_files/);
   assert.match(prompt, /Do not leave long-running foreground commands/);
   assert.match(prompt, /npm run dev/);
+  assert.match(prompt, /Do not merge pull requests/);
+  assert.match(prompt, /Do not close GitHub issues/);
+  assert.match(prompt, /Do not change GitHub Project terminal fields/);
+  assert.match(prompt, /Only Northstar's release stage may merge PRs or close issues/);
 });
 
 test("software-dev prompt has deterministic default when template is omitted", () => {

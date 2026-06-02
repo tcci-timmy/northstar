@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWatchOrchestratorRunner, runWatchCycleWithProductionIntake } from "../../src/cli/watch-command.ts";
 import { createProductionOrchestrator, type ProductionObservability } from "../../src/orchestrator/cycle.ts";
-import { FakeDomainDriver } from "../../src/orchestrator/domain-driver.ts";
+import { FakeDomainDriver, type DomainDriverContext } from "../../src/orchestrator/domain-driver.ts";
 import { ArtifactValidationError } from "../../src/runtime/artifacts.ts";
 import { SqliteControlPlaneStore } from "../../src/runtime/store.ts";
 import { newIssueSnapshot } from "../../src/runtime/state-machine.ts";
@@ -580,7 +580,31 @@ test("run cycle reconciles externally merged active issue with audit history and
       head_commit: "external-merge-99",
       expected_commit: "external-merge-99",
     });
-    assert.equal(history.some((entry) => entry.event_type === "external_merge_detected"), true);
+    const unexpectedMerge = history.find((entry) => entry.event_type === "unexpected_external_merge_detected");
+    assert.deepEqual(unexpectedMerge?.payload, {
+      classification: "pre_release_external_merge",
+      possible_cause: "worker_or_external_actor_merged_before_release_stage",
+      detected_lifecycle: "running",
+      detected_stage: "implementation",
+      expected_stage: "release",
+      pr_number: 99,
+      pr_url: "https://github.test/owner/repo/pull/99",
+      branch: "northstar/issue-55",
+      head_commit: "external-head-99",
+      merge_sha: "external-merge-99",
+    });
+    const externalMerge = history.find((entry) => entry.event_type === "external_merge_detected");
+    assert.deepEqual(externalMerge?.payload, {
+      classification: "pre_release_external_merge",
+      detected_lifecycle: "running",
+      detected_stage: "implementation",
+      expected_stage: "release",
+      pr_number: 99,
+      pr_url: "https://github.test/owner/repo/pull/99",
+      branch: "northstar/issue-55",
+      head_commit: "external-head-99",
+      merge_sha: "external-merge-99",
+    });
     assert.equal(history.some((entry) => entry.event_type === "sync_worktree_refreshed"), true);
     assert.equal(history.some((entry) => entry.event_type === "completed_worktree_cleanup_succeeded"), true);
     assert.deepEqual(archivedWorktrees, [{
@@ -592,7 +616,8 @@ test("run cycle reconciles externally merged active issue with audit history and
     assert.equal(cycle.effectsStarted, 0);
     assert.equal(projectSyncs.at(-1)?.lifecycleState, "completed");
     assert.equal(projectSyncs.at(-1)?.fields?.["Current Stage"], "completed");
-    assert.deepEqual(progressEvents.filter((event) => event === "external_merge_detected" || event === "completed"), [
+    assert.deepEqual(progressEvents.filter((event) => event === "unexpected_external_merge_detected" || event === "external_merge_detected" || event === "completed"), [
+      "unexpected_external_merge_detected",
       "external_merge_detected",
       "completed",
     ]);
@@ -1306,12 +1331,12 @@ class ExternallyCompletedDomainDriver extends ThrowingDomainDriver {
   dispatches = 0;
   syncRefreshes = 0;
 
-  async reconcileExternalCompletion() {
+  async reconcileExternalCompletion(input: DomainDriverContext) {
     return {
       completed: true,
       prNumber: 99,
       prUrl: "https://github.test/owner/repo/pull/99",
-      branch: "northstar/issue-53",
+      branch: `northstar/issue-${input.issue.number}`,
       commitSha: "external-head-99",
       mergeSha: "external-merge-99",
     };
