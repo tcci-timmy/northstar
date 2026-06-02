@@ -306,7 +306,7 @@ test("production orchestrator emits progress before long worker work finishes", 
   }
 });
 
-test("production orchestrator blocks dispatch when sync worktree cannot prepare base", async () => {
+test("production orchestrator keeps recoverable dispatch block non-terminal when sync worktree cannot prepare base", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-watch-sync-worktree-block-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
   const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
@@ -344,14 +344,14 @@ test("production orchestrator blocks dispatch when sync worktree cannot prepare 
     const history = store.listHistory("github:47").map((entry) => entry.event_type);
     const blockedProjection = projectSyncs.at(-1);
 
-    assert.equal(snapshot.lifecycle_state, "quarantined");
-    assert.equal(stored.lifecycle_state, "quarantined");
+    assert.equal(snapshot.lifecycle_state, "ready");
+    assert.equal(stored.lifecycle_state, "ready");
     assert.equal(stored.current_session_id, undefined);
     assert.equal(stored.runtime_context_json.owner_lease, undefined);
     assert.equal(stored.runtime_context_json.stage_cursor, undefined);
     assert.equal(stored.runtime_context_json.last_error, "sync worktree dirty");
     assert.deepEqual(stored.runtime_context_json.blocked_by, ["sync_worktree"]);
-    assert.equal(blockedProjection?.lifecycleState, "quarantined");
+    assert.equal(blockedProjection?.lifecycleState, "ready");
     assert.equal(blockedProjection?.fields?.Status, "Blocked");
     assert.equal(blockedProjection?.fields?.["Last Error"], "sync worktree dirty");
     assert.equal(blockedProjection?.fields?.["Blocked By"], "sync_worktree");
@@ -1527,7 +1527,7 @@ test("run cycle refreshes PR metadata for already completed issue", async () => 
   }
 });
 
-test("run cycle repairs expired active owner lease before worker reconciliation", async () => {
+test("run cycle releases expired active owner lease before worker reconciliation", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-watch-expired-active-lease-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
   const projectSyncs: Array<{ issueNumber: number; lifecycleState: string; fields?: Record<string, unknown> }> = [];
@@ -1558,27 +1558,28 @@ test("run cycle repairs expired active owner lease before worker reconciliation"
     const snapshot = store.getIssue("github:50");
     const history = store.listHistory("github:50");
 
-    assert.equal(snapshot.lifecycle_state, "quarantined");
+    assert.equal(snapshot.lifecycle_state, "ready");
     assert.equal(snapshot.current_session_id, undefined);
     assert.equal(snapshot.runtime_context_json.owner_lease, undefined);
     assert.equal(snapshot.runtime_context_json.stage_cursor, undefined);
-    assert.equal(snapshot.runtime_context_json.child_runs?.[0]?.status, "blocked");
+    assert.equal(snapshot.runtime_context_json.child_runs?.[0]?.status, "lost");
     assert.equal(cycle.effectsStarted, 0);
     assert.equal(history.some((entry) =>
       entry.event_type === "admin_action" &&
-      entry.payload.action === "quarantine_active_issue_without_valid_lease" &&
+      entry.payload.action === "release_active_runtime_ownership" &&
+      entry.payload.reason_code === "active_issue_invalid_owner_lease" &&
       Array.isArray(entry.payload.violations) &&
       entry.payload.violations.includes("active_issue_expired_owner_lease")
     ), true);
-    assert.equal(projectSyncs.at(-1)?.lifecycleState, "quarantined");
-    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Blocked");
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "ready");
+    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Todo");
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("run cycle repairs running issue missing expected child run", async () => {
+test("run cycle releases running issue missing expected child run", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-watch-missing-child-run-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
   const projectSyncs: Array<{ issueNumber: number; lifecycleState: string; fields?: Record<string, unknown> }> = [];
@@ -1611,22 +1612,70 @@ test("run cycle repairs running issue missing expected child run", async () => {
     const repaired = store.getIssue("github:60");
     const history = store.listHistory("github:60");
 
-    assert.equal(repaired.lifecycle_state, "quarantined");
+    assert.equal(repaired.lifecycle_state, "ready");
     assert.equal(repaired.runtime_context_json.owner_lease, undefined);
     assert.equal(repaired.current_session_id, undefined);
     assert.equal(cycle.effectsStarted, 0);
     assert.equal(history.some((entry) =>
       entry.event_type === "admin_action" &&
-      entry.payload.action === "quarantine_active_issue_missing_child_run"
+      entry.payload.action === "release_active_runtime_ownership" &&
+      entry.payload.reason_code === "active_issue_missing_child_run"
     ), true);
-    assert.equal(projectSyncs.at(-1)?.lifecycleState, "quarantined");
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "ready");
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("run cycle quarantines running issue when host root session is missing", async () => {
+test("run cycle reconciles external merge before host liveness recovery", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-external-before-host-quarantine-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ issueNumber: number; lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(runningIssueSnapshot(82));
+    const domain = new ExternallyCompletedDomainDriver();
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new MissingRootHost(),
+      domain,
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:05:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+    });
+
+    const cycle = await orchestrator.runCycle({ autoRelease: false, maxStarts: 1 });
+    const completed = store.getIssue("github:82");
+    const history = store.listHistory("github:82");
+
+    assert.equal(completed.lifecycle_state, "completed");
+    assert.equal((completed.runtime_context_json.release as { merge_sha?: string }).merge_sha, "external-merge-99");
+    assert.equal(cycle.effectsStarted, 0);
+    assert.equal(history.some((entry) => entry.event_type === "external_merge_detected"), true);
+    assert.equal(history.some((entry) =>
+      entry.event_type === "admin_action" &&
+      entry.payload.action === "quarantine_active_issue_missing_host_process"
+    ), false);
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "completed");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("run cycle releases running issue when host root session is missing", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-watch-missing-host-root-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
   const progressEvents: string[] = [];
@@ -1659,15 +1708,15 @@ test("run cycle quarantines running issue when host root session is missing", as
     const repaired = store.getIssue("github:80");
     const history = store.listHistory("github:80");
 
-    assert.equal(repaired.lifecycle_state, "quarantined");
-    assert.deepEqual(repaired.runtime_context_json.blocked_by, ["host_liveness"]);
+    assert.equal(repaired.lifecycle_state, "ready");
     assert.equal(repaired.runtime_context_json.owner_lease, undefined);
     assert.equal(repaired.current_session_id, undefined);
-    assert.equal(repaired.runtime_context_json.last_error, "Host root process missing or stale: missing");
+    assert.equal(repaired.runtime_context_json.child_runs?.[0]?.status, "lost");
     assert.equal(cycle.effectsStarted, 0);
     assert.equal(history.some((entry) =>
       entry.event_type === "admin_action" &&
-      entry.payload.action === "quarantine_active_issue_missing_host_process" &&
+      entry.payload.action === "release_active_runtime_ownership" &&
+      entry.payload.reason_code === "host_liveness_lost" &&
       entry.payload.host_component === "root"
     ), true);
     assert.equal(progressEvents.includes("runtime_invariant_repair"), true);
@@ -1677,7 +1726,7 @@ test("run cycle quarantines running issue when host root session is missing", as
   }
 });
 
-test("run cycle quarantines running issue when expected child process is missing", async () => {
+test("run cycle releases running issue when expected child process is missing", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-watch-missing-host-child-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
   const observability: ProductionObservability = {
@@ -1706,15 +1755,15 @@ test("run cycle quarantines running issue when expected child process is missing
     const repaired = store.getIssue("github:81");
     const history = store.listHistory("github:81");
 
-    assert.equal(repaired.lifecycle_state, "quarantined");
-    assert.deepEqual(repaired.runtime_context_json.blocked_by, ["host_liveness"]);
+    assert.equal(repaired.lifecycle_state, "ready");
     assert.equal(repaired.runtime_context_json.owner_lease, undefined);
     assert.equal(repaired.current_session_id, undefined);
-    assert.equal(repaired.runtime_context_json.last_error, "Host child process missing or stale: stopped");
+    assert.equal(repaired.runtime_context_json.child_runs?.[0]?.status, "lost");
     assert.equal(cycle.effectsStarted, 0);
     assert.equal(history.some((entry) =>
       entry.event_type === "admin_action" &&
-      entry.payload.action === "quarantine_active_issue_missing_host_process" &&
+      entry.payload.action === "release_active_runtime_ownership" &&
+      entry.payload.reason_code === "host_liveness_lost" &&
       entry.payload.host_component === "child"
     ), true);
   } finally {
