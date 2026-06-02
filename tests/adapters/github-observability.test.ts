@@ -70,6 +70,43 @@ test("issue observability keeps lifecycle labels mutually exclusive and preserve
   );
 });
 
+test("issue observability projects dependency blocked ready issues to blocked label", async () => {
+  const requests: Array<{ url: string; method: string; body?: unknown }> = [];
+  const adapter = new GitHubObservabilityAdapter({
+    repo: "owner/repo",
+    token: "ghp_token",
+    fetch: async (url, init) => {
+      const method = init?.method ?? "GET";
+      requests.push({ url: String(url), method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      if (String(url).endsWith("/issues/40/labels") && method === "GET") {
+        return jsonResponse([
+          { name: "northstar:ready" },
+          { name: "customer:keep" },
+        ]);
+      }
+      if (String(url).endsWith("/issues/40") && method === "GET") return jsonResponse({ body: "body" });
+      return jsonResponse({});
+    },
+  });
+
+  await adapter.syncIssueProgress({
+    issueNumber: 40,
+    lifecycleState: "ready",
+    blockedBy: ["dependency:39:quarantined"],
+    comment: "Northstar ready but dependency blocked",
+    statusMarkdown: "State: ready\nBlocked By: dependency:39:quarantined",
+  });
+
+  const deletedLabels = requests
+    .filter((request) => request.method === "DELETE")
+    .map((request) => decodeURIComponent(request.url.split("/labels/").at(-1) ?? ""));
+  assert.deepEqual(deletedLabels, ["northstar:ready"]);
+  assert.deepEqual(
+    requests.find((request) => request.method === "POST" && request.url.endsWith("/issues/40/labels"))?.body,
+    { labels: ["northstar:blocked"] },
+  );
+});
+
 test("issue observability upserts one status marker and bounds progress comments", async () => {
   const comments: unknown[] = [];
   const patches: unknown[] = [];

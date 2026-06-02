@@ -340,6 +340,60 @@ test("invalid child artifact records artifact rejection without advancing lifecy
   assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.status, "running");
 });
 
+test("child artifact validation keeps runtime envelope fields canonical over worker payload aliases", () => {
+  const result = applyRuntimeEvents(
+    newIssueSnapshot("artifact-canonical-1", {
+      lifecycle_state: "running",
+      stage_cursor: "implementation",
+      runtime_context_json: {
+        issue_packet: {
+          issue_number: "39",
+          title: "Canonical artifact",
+          raw_text: "Acceptance: validate artifact aliases",
+          source_url: "https://github.test/owner/repo/issues/39",
+        },
+      },
+      child_runs: [{
+        child_run_id: "child-1",
+        lease_id: "lease-1",
+        root_session_id: "root-1",
+        role: "issue_worker",
+        status: "running",
+        session_id: "session-1",
+        started_at: now,
+        last_seen_at: now,
+      }],
+    }),
+    workflow,
+    [{
+      type: "child_artifact",
+      child_run_id: "child-1",
+      role: "issue_worker",
+      artifact_kind: "worker_result",
+      status: "succeeded",
+      artifact_history_id: 1000,
+      at: now,
+      observed_at: now,
+      summary: "worker finished",
+      payload: {
+        artifact_kind: "northstar_worker_result",
+        status: "success",
+        branch: "northstar/issue-39",
+        base_branch: "main",
+        commit_sha: "head-39",
+        changed_files: ["README.md"],
+        commands_run: [{ command: "npm test", status: "passed" }],
+        test_summary: { status: "passed" },
+        self_check_summary: "browser tests passed",
+      },
+    }],
+  );
+
+  assert.equal(result.snapshot.lifecycle_state, "verifying");
+  assert.equal(result.history.some((entry) => entry.event_type === "artifact_rejected"), false);
+  assert.equal(result.history.some((entry) => entry.event_type === "child_artifact_received"), true);
+});
+
 test("active lifecycle states are stable", () => {
   assert.deepEqual(activeLifecycleStates, ["claimed", "running", "verifying", "release_pending"]);
 });

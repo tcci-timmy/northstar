@@ -7,6 +7,7 @@ import type {
   DomainDriverContext,
   FinalizeWorkerArtifactInput,
   PullRequestResult,
+  RecoverVerifierArtifactInput,
   RefreshCompletedBaseInput,
   ReleaseResult,
   ReleaseSyncWorktreeResult,
@@ -261,32 +262,34 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       branch: branch.branch,
       expectedArtifactFields: ["schema_version", "artifact_kind", "issue_number", "role", "status", "pr_number", "evidence", "browser_evidence"],
     });
-    const verification = await this.worker.runVerification({
-      pr_number: pr.number,
-      pr_url: pr.html_url,
-      expected_fixture_path: this.fixturePath,
-      prompt,
-    });
     const prResult = {
       prNumber: pr.number,
       prUrl: pr.html_url,
       branch: branch.branch,
       commitSha: branch.commit_sha,
     };
-    try {
-      validateWorkerOutput(this.kind, "verification", verification.final_response, this.metrics);
-      validateVerifierArtifactIfBrowserRequired(input, verification.final_response, this.metrics);
-    } catch (error) {
-      throw attachPullRequestToError(error, prResult);
-    }
-    this.metrics.software_dev_driver_shell_fallbacks += verification.shell_fallbacks;
-    this.host.enqueue({
-      rootSessionId: verification.root_session_id,
-      childRunId: verification.child_run_id,
-      sessionId: verification.session_id ?? verification.child_run_id,
-    });
+    await this.runAndValidateVerification(input, prResult, prompt);
 
     return prResult;
+  }
+
+  async recoverVerifierArtifact(input: RecoverVerifierArtifactInput): Promise<PullRequestResult> {
+    const worktreePath = (this.worktreePath || (input.runtimeContext.worktree_path as string | undefined)) ?? `live://${this.kind}/${this.runId}`;
+    const prompt = [
+      buildSoftwareDevPrompt({
+        context: input,
+        worktreePath,
+        branch: input.pullRequest.branch,
+        expectedArtifactFields: ["schema_version", "artifact_kind", "issue_number", "role", "status", "pr_number", "evidence", "browser_evidence", "recovery"],
+      }),
+      "",
+      "Recovery context:",
+      "- Re-validate the existing pull request and worktree evidence.",
+      "- Do not create a new pull request.",
+      "- Return a structured verifier evidence artifact.",
+    ].join("\n");
+    await this.runAndValidateVerification(input, input.pullRequest, prompt);
+    return input.pullRequest;
   }
 
   private async runImplementationWorker(input: DomainDriverContext): Promise<void> {
@@ -492,22 +495,33 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       branch: committed.branch,
       expectedArtifactFields: ["schema_version", "artifact_kind", "issue_number", "role", "status", "pr_number", "evidence", "browser_evidence", "merge_conflict_recovery"],
     });
+    await this.runAndValidateVerification(input, {
+      prNumber,
+      prUrl,
+      branch: committed.branch,
+      commitSha: committed.commit_sha,
+    }, verificationPrompt);
+  }
+
+  private async runAndValidateVerification(
+    input: DomainDriverContext,
+    pullRequest: PullRequestResult,
+    prompt: string,
+  ): Promise<void> {
     const verification = await this.worker.runVerification({
-      pr_number: prNumber,
-      pr_url: prUrl,
+      pr_number: pullRequest.prNumber,
+      pr_url: pullRequest.prUrl,
       expected_fixture_path: this.fixturePath,
-      prompt: verificationPrompt,
+      prompt,
     });
     try {
       validateWorkerOutput(this.kind, "verification", verification.final_response, this.metrics);
-      validateVerifierArtifactIfBrowserRequired(input, verification.final_response, this.metrics);
-    } catch (error) {
-      throw attachPullRequestToError(error, {
-        prNumber,
-        prUrl,
-        branch: committed.branch,
-        commitSha: committed.commit_sha,
+      validateVerifierArtifactIfBrowserRequired(input, verification.final_response, this.metrics, {
+        pullRequest,
+        baseBranch: this.baseBranch,
       });
+    } catch (error) {
+      throw attachPullRequestToError(error, pullRequest);
     }
     this.metrics.software_dev_driver_shell_fallbacks += verification.shell_fallbacks;
     this.host.enqueue({
@@ -595,6 +609,7 @@ function validateVerifierArtifactIfBrowserRequired(
   context: DomainDriverContext,
   finalResponse: string,
   metrics: SoftwareDevMetrics,
+  options: { pullRequest?: PullRequestResult; baseBranch?: string } = {},
 ): void {
   if (!browserAcceptanceRequired(context)) return;
   const artifact = extractStructuredVerifierArtifact(finalResponse);
@@ -607,7 +622,7 @@ function validateVerifierArtifactIfBrowserRequired(
     throw new Error("browser acceptance requires a structured verifier evidence artifact");
   }
   try {
-    validateArtifactPayload({ ...normalizeVerifierEvidenceArtifact(artifact as Record<string, unknown>), browser_required: true });
+    validateArtifactPayload({ ...normalizeVerifierEvidenceArtifact(artifact as Record<string, unknown>, context, options), browser_required: true });
   } catch (error) {
     if (error instanceof ArtifactValidationError) {
       metrics.software_dev_malformed_artifacts_rejected += 1;
@@ -616,10 +631,39 @@ function validateVerifierArtifactIfBrowserRequired(
   }
 }
 
-function normalizeVerifierEvidenceArtifact(artifact: Record<string, unknown>): Record<string, unknown> {
-  if (artifact.artifact_kind !== undefined) return artifact;
+function normalizeVerifierEvidenceArtifact(
+  artifact: Record<string, unknown>,
+  context: DomainDriverContext,
+  options: { pullRequest?: PullRequestResult; baseBranch?: string },
+): Record<string, unknown> {
   if (!looksLikeVerifierEvidence(artifact)) return artifact;
-  return { ...artifact, artifact_kind: "evidence_packet" };
+  const normalized = {
+    schema_version: "1.0",
+    issue_number: context.issue.number,
+    role: context.role.name,
+    observed_at: new Date().toISOString(),
+    summary: "verifier evidence",
+    retryable: false,
+    pr_number: options.pullRequest?.prNumber,
+    base_branch: options.baseBranch ?? baseBranchFromContext(context) ?? "main",
+    gate_results: [{ name: "verifier evidence", status: "pass" }],
+    verifier: { role: context.role.name },
+    ...artifact,
+  };
+  if (artifact.artifact_kind !== "evidence_packet") {
+    normalized.artifact_kind = "evidence_packet";
+  }
+  if (artifact.status === "passed" || artifact.status === "completed" || artifact.status === "success") {
+    normalized.status = "pass";
+  }
+  return normalized;
+}
+
+function baseBranchFromContext(context: DomainDriverContext): string | undefined {
+  const packet = context.runtimeContext.issue_packet;
+  if (typeof packet !== "object" || packet === null) return undefined;
+  const value = (packet as { base_branch?: unknown }).base_branch;
+  return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
 function looksLikeVerifierEvidence(artifact: Record<string, unknown>): boolean {

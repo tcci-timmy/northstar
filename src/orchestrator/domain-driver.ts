@@ -79,6 +79,10 @@ export interface ReleaseVerifiedItemInput extends DomainDriverContext {
   releaseMetadata?: Record<string, unknown>;
 }
 
+export interface RecoverVerifierArtifactInput extends DomainDriverContext {
+  pullRequest: PullRequestResult;
+}
+
 export interface RefreshCompletedBaseInput extends DomainDriverContext {
   mergeSha: string;
 }
@@ -87,6 +91,7 @@ export interface DomainDriver {
   prepareStage(input: DomainDriverContext): Promise<StagePreparation>;
   finalizeWorkerArtifact(input: FinalizeWorkerArtifactInput): Promise<PullRequestResult>;
   releaseVerifiedItem(input: ReleaseVerifiedItemInput): Promise<ReleaseResult>;
+  recoverVerifierArtifact?(input: RecoverVerifierArtifactInput): Promise<PullRequestResult>;
   reconcileExternalCompletion?(input: DomainDriverContext): Promise<ExternalCompletionResult | undefined>;
   refreshCompletedBase?(input: RefreshCompletedBaseInput): Promise<ReleaseSyncWorktreeResult | undefined>;
 }

@@ -399,6 +399,126 @@ test("software-dev driver normalizes browser verifier evidence missing canonical
   assert.equal(pr.prNumber, 17);
 });
 
+test("software-dev driver normalizes browser verifier evidence with legacy artifact kind alias", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-browser-alias",
+    github: new RecordingGitHub(),
+    worker: new BrowserAcceptanceWorker(true, { artifactKind: "northstar_worker_result" }),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const context = domainContext({
+    runtimeContext: { browser_required: true },
+  });
+  const prepared = await driver.prepareStage(context);
+  const pr = await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
+
+  assert.equal(pr.prNumber, 17);
+});
+
+test("software-dev driver normalizes browser verifier evidence with verifier_evidence artifact kind alias", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-browser-verifier-alias",
+    github: new RecordingGitHub(),
+    worker: new BrowserAcceptanceWorker(true, { artifactKind: "verifier_evidence" }),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const context = domainContext({
+    runtimeContext: { browser_required: true },
+  });
+  const prepared = await driver.prepareStage(context);
+  const pr = await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
+
+  assert.equal(pr.prNumber, 17);
+});
+
+test("software-dev driver normalizes browser verifier evidence with verification artifact kind alias", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-browser-verification-alias",
+    github: new RecordingGitHub(),
+    worker: new BrowserAcceptanceWorker(true, { artifactKind: "verification" }),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const context = domainContext({
+    runtimeContext: { browser_required: true },
+  });
+  const prepared = await driver.prepareStage(context);
+  const pr = await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
+
+  assert.equal(pr.prNumber, 17);
+});
+
+test("software-dev driver normalizes browser verifier evidence passed status alias", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-browser-status-alias",
+    github: new RecordingGitHub(),
+    worker: new BrowserAcceptanceWorker(true, { status: "passed" }),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const context = domainContext({
+    runtimeContext: { browser_required: true },
+  });
+  const prepared = await driver.prepareStage(context);
+  const pr = await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
+
+  assert.equal(pr.prNumber, 17);
+});
+
+test("software-dev driver normalizes browser verifier evidence completed status alias", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-browser-completed-status",
+    github: new RecordingGitHub(),
+    worker: new BrowserAcceptanceWorker(true, { status: "completed" }),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const context = domainContext({
+    runtimeContext: { browser_required: true },
+  });
+  const prepared = await driver.prepareStage(context);
+  const pr = await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
+
+  assert.equal(pr.prNumber, 17);
+});
+
+test("software-dev driver fills missing verifier evidence envelope fields from context and PR metadata", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-browser-envelope-fill",
+    github: new RecordingGitHub(),
+    worker: new BrowserAcceptanceWorker(true, { omitEnvelopeFields: true, omitPacketFields: true }),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const context = domainContext({
+    runtimeContext: { browser_required: true },
+  });
+  const prepared = await driver.prepareStage(context);
+  const pr = await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
+
+  assert.equal(pr.prNumber, 17);
+});
+
 test("software-dev driver requires browser evidence from runtime context text markers", async () => {
   const driver = new SoftwareDevDomainDriver({
     repo: "owner/repo",
@@ -707,28 +827,40 @@ class BrowserAcceptanceWorker extends RecordingWorker {
   private readonly includeBrowserEvidence: boolean;
   private readonly fenced: boolean;
   private readonly omitArtifactKind: boolean;
+  private readonly artifactKind: string;
+  private readonly status: string;
+  private readonly omitEnvelopeFields: boolean;
+  private readonly omitPacketFields: boolean;
 
-  constructor(includeBrowserEvidence: boolean, options: { fenced?: boolean; omitArtifactKind?: boolean } = {}) {
+  constructor(includeBrowserEvidence: boolean, options: { fenced?: boolean; omitArtifactKind?: boolean; artifactKind?: string; status?: string; omitEnvelopeFields?: boolean; omitPacketFields?: boolean } = {}) {
     super();
     this.includeBrowserEvidence = includeBrowserEvidence;
     this.fenced = options.fenced === true;
     this.omitArtifactKind = options.omitArtifactKind === true;
+    this.artifactKind = options.artifactKind ?? "evidence_packet";
+    this.status = options.status ?? "pass";
+    this.omitEnvelopeFields = options.omitEnvelopeFields === true;
+    this.omitPacketFields = options.omitPacketFields === true;
   }
 
   override async runVerification() {
     const artifact = {
       schema_version: "1.0",
-      ...(this.omitArtifactKind ? {} : { artifact_kind: "evidence_packet" }),
+      ...(this.omitArtifactKind ? {} : { artifact_kind: this.artifactKind }),
       issue_number: 7,
       role: "pr_verifier",
-      status: "pass",
-      observed_at: "2026-05-29T04:00:00.000Z",
-      summary: "verified",
-      retryable: false,
-      pr_number: 17,
-      base_branch: "main",
-      gate_results: [{ name: "npm test", status: "pass" }],
-      verifier: { session_id: "verifier-1" },
+      status: this.status,
+      ...(this.omitEnvelopeFields ? {} : {
+        observed_at: "2026-05-29T04:00:00.000Z",
+        summary: "verified",
+        retryable: false,
+      }),
+      ...(this.omitPacketFields ? {} : {
+        pr_number: 17,
+        base_branch: "main",
+        gate_results: [{ name: "npm test", status: "pass" }],
+        verifier: { session_id: "verifier-1" },
+      }),
       ...(this.includeBrowserEvidence
         ? { browser_evidence: { ran: true, tests_passed: 2, screenshots: ["evidence/browser.png"] } }
         : {}),

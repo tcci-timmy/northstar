@@ -794,12 +794,89 @@ test("reconcile preserves PR metadata when verifier artifact validation fails af
   }
 });
 
+test("reconcile recovers quarantined verifier artifact when domain validates existing PR evidence", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-quarantined-verifier-recovery-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const issueProgress: Array<{ issueNumber: number; lifecycleState: string; blockedBy?: string[] }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress(input) {
+      issueProgress.push({
+        issueNumber: input.issueNumber,
+        lifecycleState: input.lifecycleState,
+        blockedBy: input.blockedBy,
+      });
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:39", {
+      lifecycle_state: "quarantined",
+      runtime_context_json: {
+        issue_packet: {
+          issue_number: "39",
+          title: "Recovered browser evidence",
+          raw_text: "Browser evidence was valid but schema rejected it",
+          source_url: "https://github.test/owner/repo/issues/39",
+        },
+        pr: {
+          prNumber: 41,
+          prUrl: "https://github.test/owner/repo/pull/41",
+          branch: "northstar/issue-39",
+          commitSha: "head-39",
+        },
+        last_error: "ARTIFACT_UNKNOWN_KIND at artifact_kind: unknown artifact kind northstar_worker_result",
+        blocked_by: ["verifier_artifact"],
+      },
+    }));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new RecoveringVerifierArtifactDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    const result = await orchestrator.reconcileIssue({ issueId: "github:39" });
+    const snapshot = store.getIssue("github:39");
+    const history = store.listHistory("github:39");
+
+    assert.equal(result.next_action, "verifier_artifact_recovered");
+    assert.equal(snapshot.lifecycle_state, "verified");
+    assert.equal(snapshot.runtime_context_json.stage_cursor, "verification");
+    assert.deepEqual(snapshot.runtime_context_json.blocked_by, []);
+    assert.equal(snapshot.runtime_context_json.last_error, undefined);
+    assert.equal(history.some((entry) => entry.event_type === "verifier_artifact_recovered"), true);
+    assert.equal(issueProgress.at(-1)?.lifecycleState, "verified");
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "verified");
+    assert.equal(projectSyncs.at(-1)?.fields?.["PR URL"], "https://github.test/owner/repo/pull/41");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("run cycle projects ready issue blocked by quarantined dependency", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-dependency-terminal-block-projection-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
   const projectSyncs: Array<{ issueNumber: number; lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const issueProgress: Array<{ issueNumber: number; lifecycleState: string; blockedBy?: string[] }> = [];
   const observability: ProductionObservability = {
-    async trySyncIssueProgress() {
+    async trySyncIssueProgress(input) {
+      issueProgress.push({
+        issueNumber: input.issueNumber,
+        lifecycleState: input.lifecycleState,
+        blockedBy: input.blockedBy,
+      });
       return { status: "success", mutates_lifecycle: false };
     },
     async syncProjectFields(input) {
@@ -854,6 +931,7 @@ test("run cycle projects ready issue blocked by quarantined dependency", async (
     assert.equal(store.listHistory("github:40").some((entry) => entry.event_type === "dependency_blocked"), true);
     assert.equal(projectSyncs.find((sync) => sync.issueNumber === 40)?.fields?.Status, "Blocked");
     assert.equal(projectSyncs.find((sync) => sync.issueNumber === 40)?.fields?.["Blocked By"], "dependency:39:quarantined");
+    assert.deepEqual(issueProgress.find((sync) => sync.issueNumber === 40)?.blockedBy, ["dependency:39:quarantined"]);
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
@@ -1607,6 +1685,18 @@ class ArtifactValidationFailureWithPrDomainDriver extends FakeDomainDriver {
       commitSha: "head-41",
     };
     throw error;
+  }
+}
+
+class RecoveringVerifierArtifactDomainDriver extends FakeDomainDriver {
+  async recoverVerifierArtifact(input: DomainDriverContext) {
+    const pr = input.runtimeContext.pr as { prNumber: number; prUrl: string; branch: string; commitSha: string };
+    return {
+      prNumber: pr.prNumber,
+      prUrl: pr.prUrl,
+      branch: pr.branch,
+      commitSha: pr.commitSha,
+    };
   }
 }
 

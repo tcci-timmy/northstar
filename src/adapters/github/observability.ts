@@ -29,11 +29,12 @@ export class GitHubObservabilityAdapter {
   async syncIssueProgress(input: {
     issueNumber: number;
     lifecycleState: string;
+    blockedBy?: string[];
     comment: string;
     statusMarkdown: string;
     progressSignificance?: "transition" | "retryable_failure" | "routine";
   }): Promise<void> {
-    const label = stateLabel[input.lifecycleState] ?? `northstar:${input.lifecycleState}`;
+    const label = progressLabel(input.lifecycleState, input.blockedBy);
     await this.removeStaleLifecycleLabels(input.issueNumber, label);
     await this.request(`/issues/${input.issueNumber}/labels`, "POST", { labels: [label] });
     if (shouldCreateProgressComment(input.progressSignificance)) {
@@ -63,6 +64,7 @@ export class GitHubObservabilityAdapter {
   async trySyncIssueProgress(input: {
     issueNumber: number;
     lifecycleState: string;
+    blockedBy?: string[];
     comment: string;
     statusMarkdown: string;
   }) {
@@ -180,6 +182,7 @@ export class GitHubObservabilityAdapter {
 
 export const stateLabel: Record<string, string> = {
   ready: "northstar:ready",
+  blocked: "northstar:blocked",
   claimed: "northstar:claimed",
   running: "northstar:running",
   verifying: "northstar:verifying",
@@ -189,6 +192,10 @@ export const stateLabel: Record<string, string> = {
   quarantined: "northstar:quarantined",
   failed: "northstar:failed",
 };
+
+function progressLabel(lifecycleState: string, blockedBy: string[] | undefined): string {
+  return blockedBy && blockedBy.length > 0 ? stateLabel.blocked : stateLabel[lifecycleState] ?? `northstar:${lifecycleState}`;
+}
 
 export function replaceStatusMarker(body: string, markdown: string): string {
   const marker = `<!-- northstar-status -->\n${markdown}\n<!-- /northstar-status -->`;
@@ -249,6 +256,7 @@ function redactedProjectionPayload(
 function redactedIssueProgressPayload(input: {
   issueNumber: number;
   lifecycleState: string;
+  blockedBy?: string[];
   comment: string;
   statusMarkdown: string;
 }): Record<string, unknown> {

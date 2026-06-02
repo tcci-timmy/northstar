@@ -9,7 +9,7 @@ import { SqliteControlPlaneStore } from "../runtime/store.ts";
 import type { IssueSnapshot, RuntimeContext } from "../types/control-plane.ts";
 import type { HostAdapter } from "../types/host.ts";
 import { loadWorkflow, type RoleDefinition, type WorkflowDefinition } from "../types/workflow.ts";
-import type { DomainDriverContext, ReleaseSyncWorktreeResult } from "./domain-driver.ts";
+import type { DomainDriverContext, PullRequestResult, ReleaseSyncWorktreeResult } from "./domain-driver.ts";
 import type { DomainDriver } from "./domain-driver.ts";
 import { parseIssueDependencyMetadata } from "./dependencies.ts";
 import { dispatchStageRoot } from "./host-dispatch.ts";
@@ -219,6 +219,24 @@ export function createProductionOrchestrator(options: {
           progress: options.progress,
         });
         return { next_action: status === "success" || status === "skipped" ? "projection_repaired" : "none", issue: snapshot };
+      }
+      const verifierRecovery = await recoverQuarantinedVerifierArtifactIfAvailable({
+        snapshot,
+        store: options.store,
+        domain: options.domain,
+        workflow,
+        now: options.now(),
+        progress: options.progress,
+      });
+      if (verifierRecovery) {
+        await syncIssueProgress(options.observability, verifierRecovery.snapshot, options.now(), verifierRecovery.message);
+        await syncProjectProjection(options.observability, manual, options.store, verifierRecovery.snapshot, workflow, options.projectId, {
+          persistSyncedMarker: true,
+          persistRetryMarker: true,
+          now: options.now(),
+          progress: options.progress,
+        });
+        return { next_action: verifierRecovery.nextAction, issue: verifierRecovery.snapshot };
       }
       const externallyCompleted = options.externalCompletionEnabled === false
         ? undefined
@@ -636,6 +654,7 @@ export function createProductionOrchestrator(options: {
             now: options.now(),
             progress: options.progress,
           });
+          await syncIssueProgress(options.observability, updated?.snapshot ?? blockedSnapshot, options.now(), dependencyBlock.lastError);
         }
         const startableIssueIds = new Set(scheduled.startable.map((issue) => issue.issueId));
         for (const snapshot of active) {
@@ -668,6 +687,7 @@ export interface ProductionObservability {
   trySyncIssueProgress(input: {
     issueNumber: number;
     lifecycleState: string;
+    blockedBy?: string[];
     comment: string;
     statusMarkdown: string;
   }): Promise<{ status?: string; mutates_lifecycle?: boolean } | unknown>;
@@ -746,12 +766,15 @@ async function syncIssueProgress(
   if (!observability) return;
   const issueNumber = issueNumberFromSnapshot(snapshot);
   if (!Number.isInteger(issueNumber) || issueNumber <= 0) return;
+  const blockedBy = dependencyBlockedByForSnapshot(snapshot);
   await ignoreProjectionFailure(() => observability.trySyncIssueProgress({
     issueNumber,
     lifecycleState: snapshot.lifecycle_state,
+    blockedBy,
     comment: `Northstar ${snapshot.lifecycle_state}: ${message}`,
     statusMarkdown: [
       `- lifecycle: ${snapshot.lifecycle_state}`,
+      ...(blockedBy.length > 0 ? [`- blocked_by: ${blockedBy.join(", ")}`] : []),
       `- updated_at: ${now}`,
       `- issue_id: ${snapshot.issue_id}`,
     ].join("\n"),
@@ -773,9 +796,11 @@ async function syncIssueProgressRepair(
     const result = await observability.trySyncIssueProgress({
       issueNumber,
       lifecycleState: snapshot.lifecycle_state,
+      blockedBy: dependencyBlockedByForSnapshot(snapshot),
       comment: `Northstar ${snapshot.lifecycle_state}: retry-sync repaired issue progress`,
       statusMarkdown: [
         `- lifecycle: ${snapshot.lifecycle_state}`,
+        ...(dependencyBlockedByForSnapshot(snapshot).length > 0 ? [`- blocked_by: ${dependencyBlockedByForSnapshot(snapshot).join(", ")}`] : []),
         `- updated_at: ${now}`,
         `- issue_id: ${snapshot.issue_id}`,
       ].join("\n"),
@@ -904,6 +929,78 @@ async function reconcileExternalCompletionIfAvailable(input: {
     message: "Issue completed by external merged PR recovery",
   });
   return { snapshot: result.snapshot };
+}
+
+async function recoverQuarantinedVerifierArtifactIfAvailable(input: {
+  snapshot: IssueSnapshot;
+  store: SqliteControlPlaneStore;
+  domain: DomainDriver;
+  workflow: WorkflowDefinition;
+  now: string;
+  progress?: ProductionProgressReporter;
+}): Promise<{ snapshot: IssueSnapshot; nextAction: string; message: string } | undefined> {
+  if (input.snapshot.lifecycle_state !== "quarantined" || !input.domain.recoverVerifierArtifact) {
+    return undefined;
+  }
+  if (!dependencyFreeVerifierArtifactBlock(input.snapshot)) {
+    return undefined;
+  }
+  const pullRequest = pullRequestForSnapshot(input.snapshot);
+  if (!pullRequest) {
+    return undefined;
+  }
+
+  const stageName = verificationStageName(input.workflow) ?? currentStageName(input.snapshot, input.workflow);
+  const roleName = roleNameForStage(input.workflow, stageName);
+  let recovered: PullRequestResult;
+  try {
+    recovered = await input.domain.recoverVerifierArtifact({
+      ...domainContext({
+        snapshot: input.snapshot,
+        workflow: input.workflow,
+        stageName,
+        roleName,
+      }),
+      pullRequest,
+    });
+  } catch (error) {
+    if (!isVerifierArtifactRejection(error)) throw error;
+    const rejected = verifierArtifactRejectedResult({
+      snapshot: input.snapshot,
+      workflow: input.workflow,
+      error,
+      now: input.now,
+    });
+    input.store.appendHistoryBatchAndUpdateSnapshot(input.snapshot.issue_id, rejected.history, rejected.snapshot);
+    return {
+      snapshot: rejected.snapshot,
+      nextAction: "verifier_artifact_rejected",
+      message: errorMessage(error),
+    };
+  }
+
+  const result = applyRuntimeEvents(input.snapshot, input.workflow, [{
+    type: "verifier_artifact_recovered",
+    at: input.now,
+    pr_number: recovered.prNumber,
+    pr_url: recovered.prUrl,
+    branch: recovered.branch,
+    commit_sha: recovered.commitSha,
+    source: "quarantine_recovery",
+  }]);
+  input.store.appendHistoryBatchAndUpdateSnapshot(input.snapshot.issue_id, result.history, result.snapshot);
+  await emitProgress(input.progress, {
+    event: "verifier_artifact_recovered",
+    issue_id: result.snapshot.issue_id,
+    issue_number: issueNumberFromSnapshot(result.snapshot),
+    lifecycle_state: result.snapshot.lifecycle_state,
+    message: `Verifier artifact recovered for PR #${recovered.prNumber}`,
+  });
+  return {
+    snapshot: result.snapshot,
+    nextAction: "verifier_artifact_recovered",
+    message: `Verifier artifact recovered for PR #${recovered.prNumber}`,
+  };
 }
 
 function unexpectedExternalMergeDiagnostic(
@@ -1604,6 +1701,27 @@ function stringValue(value: unknown): string {
   return String(value);
 }
 
+function dependencyFreeVerifierArtifactBlock(snapshot: IssueSnapshot): boolean {
+  const blockedBy = snapshot.runtime_context_json.blocked_by;
+  if (!Array.isArray(blockedBy)) return false;
+  return blockedBy.map(String).includes("verifier_artifact");
+}
+
+function pullRequestForSnapshot(snapshot: IssueSnapshot): PullRequestResult | undefined {
+  const pr = snapshot.runtime_context_json.pr;
+  if (typeof pr !== "object" || pr === null) return undefined;
+  const record = pr as Record<string, unknown>;
+  const prNumber = record.prNumber;
+  const prUrl = record.prUrl;
+  const branch = record.branch;
+  const commitSha = record.commitSha ?? record.headCommit;
+  if (typeof prNumber !== "number" || !Number.isInteger(prNumber)) return undefined;
+  if (typeof prUrl !== "string" || prUrl.length === 0) return undefined;
+  if (typeof branch !== "string" || branch.length === 0) return undefined;
+  if (typeof commitSha !== "string" || commitSha.length === 0) return undefined;
+  return { prNumber, prUrl, branch, commitSha };
+}
+
 function prUrlForSnapshot(snapshot: IssueSnapshot): string {
   const pr = snapshot.runtime_context_json.pr;
   return typeof pr === "object" && pr !== null && "prUrl" in pr ? String((pr as { prUrl?: unknown }).prUrl ?? "") : "";
@@ -1689,6 +1807,10 @@ function roleNameForStage(workflow: WorkflowDefinition, stageName: string): stri
 
 function releaseStageName(workflow: WorkflowDefinition): string | undefined {
   return Object.entries(workflow.stages).find(([, stage]) => stage.lifecycle_state === "release_pending")?.[0];
+}
+
+function verificationStageName(workflow: WorkflowDefinition): string | undefined {
+  return Object.entries(workflow.stages).find(([, stage]) => stage.lifecycle_state === "verifying")?.[0];
 }
 
 function releaseRoleName(workflow: WorkflowDefinition): string {

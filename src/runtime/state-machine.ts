@@ -94,6 +94,15 @@ export type RuntimeEvent =
     }
   | { type: "effect_result"; effect_type: string; status: "failed"; last_error: string; next_retry_at: string }
   | { type: "resume_quarantined"; lease?: OwnerLease; host_liveness?: "live" | "missing" | "unknown" }
+  | {
+      type: "verifier_artifact_recovered";
+      at: string;
+      pr_number: number;
+      pr_url: string;
+      branch: string;
+      commit_sha: string;
+      source: "quarantine_recovery";
+    }
   | { type: "gate_result"; status: "pass" | "fail_retryable" | "fail_terminal"; at: string }
   | { type: "start_release"; at: string }
   | { type: "operator_quarantine"; reason: string };
@@ -276,6 +285,9 @@ function applyRuntimeEvent(
     case "resume_quarantined":
       resumeQuarantined(result, event);
       return;
+    case "verifier_artifact_recovered":
+      recordVerifierArtifactRecovered(result, workflow, event);
+      return;
     case "gate_result":
       applyGateResult(result, workflow, event);
       return;
@@ -373,15 +385,15 @@ function applyChildArtifact(
   if (shouldValidateChildArtifact(event)) {
     try {
       validateArtifactPayload({
-        schema_version: event.schema_version ?? "1.0",
-        artifact_kind: event.artifact_kind,
-        issue_number: artifactIssueNumber(result.snapshot),
-        role: event.role ?? childRun?.role,
-        status: artifactStatusFromChildEvent(event.status),
-        observed_at: event.observed_at ?? event.at,
-        summary: event.summary ?? "",
-        retryable: event.retryable ?? (event.status === "blocked" || event.status === "failed_retryable"),
         ...(event.payload ?? {}),
+        schema_version: event.schema_version ?? event.payload?.schema_version ?? "1.0",
+        artifact_kind: event.artifact_kind ?? event.payload?.artifact_kind,
+        issue_number: artifactIssueNumber(result.snapshot),
+        role: event.role ?? childRun?.role ?? event.payload?.role,
+        status: artifactStatusFromChildEvent(event.status),
+        observed_at: event.observed_at ?? event.payload?.observed_at ?? event.at,
+        summary: event.summary ?? event.payload?.summary ?? "",
+        retryable: event.retryable ?? (event.status === "blocked" || event.status === "failed_retryable"),
       }, workflow);
     } catch (error) {
       if (error instanceof ArtifactValidationError) {
@@ -414,6 +426,39 @@ function applyChildArtifact(
     child_run_id: event.child_run_id,
     status: event.status,
     artifact_history_id: event.artifact_history_id,
+  });
+}
+
+function recordVerifierArtifactRecovered(
+  result: StateMachineResult,
+  workflow: WorkflowDefinition,
+  event: Extract<RuntimeEvent, { type: "verifier_artifact_recovered" }>,
+): void {
+  if (result.snapshot.lifecycle_state !== "quarantined") {
+    addMessage(result, "verifier_recovery_requires_quarantined", "Verifier artifact recovery can only run from quarantined.");
+    return;
+  }
+
+  result.snapshot.lifecycle_state = "verified";
+  result.snapshot.runtime_context_json.stage_cursor = verificationStageName(workflow) ?? result.snapshot.runtime_context_json.stage_cursor;
+  delete result.snapshot.current_session_id;
+  delete result.snapshot.runtime_context_json.owner_lease;
+  delete result.snapshot.runtime_context_json.last_error;
+  result.snapshot.runtime_context_json.blocked_by = [];
+  result.snapshot.runtime_context_json.pr = {
+    ...(result.snapshot.runtime_context_json.pr ?? {}),
+    prNumber: event.pr_number,
+    prUrl: event.pr_url,
+    branch: event.branch,
+    commitSha: event.commit_sha,
+    headCommit: event.commit_sha,
+  };
+  appendHistory(result, "verifier_artifact_recovered", {
+    source: event.source,
+    pr_number: event.pr_number,
+    pr_url: event.pr_url,
+    branch: event.branch,
+    commit_sha: event.commit_sha,
   });
 }
 
@@ -757,6 +802,11 @@ function currentStage(snapshot: IssueSnapshot, workflow: WorkflowDefinition) {
 
 function firstStageName(workflow: WorkflowDefinition): string {
   return Object.keys(workflow.stages)[0];
+}
+
+function verificationStageName(workflow: WorkflowDefinition): string | undefined {
+  return Object.entries(workflow.stages)
+    .find(([, stage]) => stage.lifecycle_state === "verifying")?.[0];
 }
 
 function isReleaseRole(workflow: WorkflowDefinition, role: string): boolean {
