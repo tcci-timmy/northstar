@@ -131,10 +131,7 @@ function effectStatusKey(payload: Record<string, unknown>): string {
 }
 
 function projectionFailure(snapshot: IssueSnapshot): boolean {
-  return (snapshot.runtime_context_json.projection_sync ?? []).some((row) => {
-    const status = row.status;
-    return status === "failed" || status === "retryable";
-  });
+  return latestRetryableProjectionStatus(snapshot.runtime_context_json.projection_sync ?? []);
 }
 
 function latestHostAdapter(snapshot: IssueSnapshot): HostAdapterName | null {

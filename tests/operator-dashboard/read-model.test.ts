@@ -291,6 +291,56 @@ test("projection retry for one target remains retry-sync after success for anoth
   assert.equal(card?.nextRecommendedAction, "retry-sync");
 });
 
+test("projection failure clears when the same target later succeeds", () => {
+  const snapshot = newIssueSnapshot("github:projection-cleared", { lifecycle_state: "running" });
+  snapshot.runtime_context_json.projection_sync = [
+    {
+      projection_target: "github_project",
+      status: "retryable",
+      last_error: "rate limited",
+    },
+    {
+      projection_target: "github_project",
+      status: "success",
+    },
+  ];
+
+  const board = buildNorthstarBoard({
+    project,
+    issues: [snapshot],
+    historiesByIssueId: new Map(),
+    now: "2026-06-02T06:02:00.000Z",
+  });
+
+  const card = board.groups.find((group) => group.lifecycle === "running")?.cards[0];
+  assert.equal(card?.projectionFailure, false);
+});
+
+test("projection failure remains when another target succeeds after an unresolved retry", () => {
+  const snapshot = newIssueSnapshot("github:projection-unresolved", { lifecycle_state: "running" });
+  snapshot.runtime_context_json.projection_sync = [
+    {
+      projection_target: "github_project",
+      status: "failed",
+      last_error: "rate limited",
+    },
+    {
+      projection_target: "github_observability",
+      status: "success",
+    },
+  ];
+
+  const board = buildNorthstarBoard({
+    project,
+    issues: [snapshot],
+    historiesByIssueId: new Map(),
+    now: "2026-06-02T06:02:00.000Z",
+  });
+
+  const card = board.groups.find((group) => group.lifecycle === "running")?.cards[0];
+  assert.equal(card?.projectionFailure, true);
+});
+
 test("effect retry for one effect remains retry-sync after success for another effect", () => {
   const snapshot = newIssueSnapshot("github:effect-target", { lifecycle_state: "verified" });
   const history: HistoryEntry[] = [
