@@ -17,7 +17,7 @@ export function claimAndStartStage(input: {
   const stage = input.workflow.stages[input.stageName];
   if (!stage) throw new Error(`Unknown workflow stage ${input.stageName}`);
 
-  return applyRuntimeEvents(input.snapshot, input.workflow, [
+  const claimed = applyRuntimeEvents(input.snapshot, input.workflow, [
     {
       type: "claim_owner_lease",
       lease: createOwnerLease({
@@ -28,13 +28,23 @@ export function claimAndStartStage(input: {
         ttl_seconds: input.ttlSeconds,
       }),
     },
-    {
-      type: "start_stage",
-      child_run_id: input.childRunId,
-      session_id: input.sessionId,
-      at: input.now,
-    },
   ]);
+  if (claimed.operatorMessages.length > 0) {
+    return claimed;
+  }
+
+  const started = applyRuntimeEvents(claimed.snapshot, input.workflow, [{
+    type: "start_stage",
+    child_run_id: input.childRunId,
+    session_id: input.sessionId,
+    at: input.now,
+  }]);
+  return {
+    snapshot: started.snapshot,
+    history: [...claimed.history, ...started.history],
+    effects: [...claimed.effects, ...started.effects],
+    operatorMessages: [...claimed.operatorMessages, ...started.operatorMessages],
+  };
 }
 
 export function submitWorkerArtifact(input: {

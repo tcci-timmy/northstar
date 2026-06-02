@@ -40,6 +40,34 @@ test("repair clears ready stale session fence", () => {
   assert.equal(repaired.snapshot.current_session_id, undefined);
 });
 
+test("repair clears verified stale implementation lease and running child runs", () => {
+  const repaired = repairSnapshot(newIssueSnapshot("repair-verified-stale-lease", {
+    lifecycle_state: "verified",
+    current_session_id: "root-implementation",
+    owner_lease: lease,
+    stage_cursor: "verification",
+    child_runs: [{
+      child_run_id: "child-implementation",
+      lease_id: "lease-1",
+      root_session_id: "root-1",
+      role: "issue_worker",
+      status: "running",
+      session_id: "session-implementation",
+      started_at: now,
+      last_seen_at: now,
+    }],
+  }), now);
+
+  assert.equal(repaired.snapshot.lifecycle_state, "verified");
+  assert.equal(repaired.snapshot.current_session_id, undefined);
+  assert.equal(repaired.snapshot.runtime_context_json.owner_lease, undefined);
+  assert.equal(repaired.snapshot.runtime_context_json.child_runs?.[0]?.status, "succeeded");
+  assert.equal(
+    repaired.history.some((entry) => entry.payload.action === "clear_verified_stale_session_projection"),
+    true,
+  );
+});
+
 test("repair backfills child run root session binding from owner lease", () => {
   const repaired = repairSnapshot(newIssueSnapshot("repair-binding-1", {
     lifecycle_state: "running",

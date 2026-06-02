@@ -1514,6 +1514,45 @@ test("run cycle repairs expired active owner lease before worker reconciliation"
   }
 });
 
+test("start issue skips already active runtime without preparing duplicate worker", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-start-active-skip-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ issueNumber: number; lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(runningIssueSnapshot(62));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new ThrowingDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:20:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+    });
+
+    const snapshot = await orchestrator.startIssue({ issueId: "github:62" });
+    const history = store.listHistory("github:62");
+
+    assert.equal(snapshot.lifecycle_state, "running");
+    assert.equal(history.filter((entry) => entry.event_type === "child_run_started").length, 0);
+    assert.equal(projectSyncs.length, 0);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 class DeterministicHost implements HostAdapter {
   private root = 0;
   private child = 0;

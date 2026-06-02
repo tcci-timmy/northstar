@@ -139,3 +139,47 @@ test("submit confirmed release maps sync worktree result into runtime event audi
   });
   assert.equal(result.history.some((entry) => entry.event_type === "sync_worktree_refreshed"), true);
 });
+
+test("claim and start does not create duplicate child run when active lease already exists", () => {
+  const snapshot = newIssueSnapshot("github:duplicate", {
+    lifecycle_state: "running",
+    owner_lease: {
+      lease_id: "lease-existing",
+      root_session_id: "root-existing",
+      role: "issue_worker",
+      generation: 1,
+      heartbeat_seq: 0,
+      last_heartbeat_at: now,
+      expires_at: "2026-05-30T00:10:00.000Z",
+    },
+    stage_cursor: "implementation",
+    child_runs: [{
+      child_run_id: "child-existing",
+      lease_id: "lease-existing",
+      root_session_id: "root-existing",
+      role: "issue_worker",
+      status: "running",
+      session_id: "session-existing",
+      started_at: now,
+      last_seen_at: now,
+    }],
+  });
+
+  const result = claimAndStartStage({
+    snapshot,
+    workflow,
+    stageName: "implementation",
+    leaseId: "lease-new",
+    rootSessionId: "root-new",
+    childRunId: "child-new",
+    sessionId: "session-new",
+    now,
+    ttlSeconds: 600,
+  });
+
+  assert.equal(result.snapshot.lifecycle_state, "running");
+  assert.equal(result.snapshot.runtime_context_json.child_runs?.length, 1);
+  assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.child_run_id, "child-existing");
+  assert.equal(result.history.some((entry) => entry.event_type === "child_run_started"), false);
+  assert.equal(result.operatorMessages.some((message) => message.code === "duplicate_owner_lease"), true);
+});

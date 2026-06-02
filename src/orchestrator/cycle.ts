@@ -121,6 +121,9 @@ export function createProductionOrchestrator(options: {
         });
         return externallyCompleted.snapshot;
       }
+      if (snapshot.lifecycle_state !== "ready") {
+        return snapshot;
+      }
       const issueNumber = Number((snapshot.runtime_context_json.issue_packet as { issue_number?: string } | undefined)?.issue_number ?? "0");
       const stageName = firstStageName(workflow);
       const roleName = roleNameForStage(workflow, stageName);

@@ -14,6 +14,10 @@ export function repairSnapshot(snapshot: IssueSnapshot, now: string): { snapshot
     }
   }
 
+  if (clearVerifiedStaleSessionProjection(next)) {
+    history.push(adminAction("clear_verified_stale_session_projection"));
+  }
+
   const violations = inspectInvariantViolations(next, now);
   if (violations.length > 0 && activeLifecycleStates.includes(next.lifecycle_state)) {
     next.lifecycle_state = "quarantined";
@@ -30,6 +34,29 @@ export function repairSnapshot(snapshot: IssueSnapshot, now: string): { snapshot
   }
 
   return { snapshot: next, history };
+}
+
+function clearVerifiedStaleSessionProjection(snapshot: IssueSnapshot): boolean {
+  if (snapshot.lifecycle_state !== "verified") return false;
+
+  let changed = false;
+  if (snapshot.runtime_context_json.owner_lease) {
+    delete snapshot.runtime_context_json.owner_lease;
+    changed = true;
+  }
+  if (snapshot.current_session_id !== undefined && !snapshot.runtime_context_json.owner_lease) {
+    delete snapshot.current_session_id;
+    changed = true;
+  }
+
+  for (const childRun of snapshot.runtime_context_json.child_runs ?? []) {
+    if (childRun.status === "running" || childRun.status === "queued") {
+      childRun.status = "succeeded";
+      changed = true;
+    }
+  }
+
+  return changed;
 }
 
 function backfillChildRootSessionBindings(snapshot: IssueSnapshot, history: HistoryEntry[]): void {

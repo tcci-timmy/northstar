@@ -62,7 +62,7 @@ test("watch loop enforces one writer per project", async () => {
   assert.equal(result.skipped_reason, "writer_lock_unavailable");
 });
 
-test("watch loop heartbeats writer lease after each completed cycle", async () => {
+test("watch loop heartbeats writer lease before and after each completed cycle", async () => {
   const heartbeats: string[] = [];
   let tick = 0;
   const loop = createWatchLoop({
@@ -86,6 +86,37 @@ test("watch loop heartbeats writer lease after each completed cycle", async () =
   assert.deepEqual(heartbeats, [
     "2026-05-31T01:00:00.000Z",
     "2026-05-31T01:00:01.000Z",
+    "2026-05-31T01:00:02.000Z",
+    "2026-05-31T01:00:03.000Z",
+  ]);
+});
+
+test("watch loop heartbeats writer lease before starting a long cycle", async () => {
+  const heartbeats: string[] = [];
+  const loop = createWatchLoop({
+    intervalMs: 1,
+    maxCycles: 1,
+    acquireWriter: async () => ({
+      heartbeat: async (now) => {
+        heartbeats.push(now ?? "missing");
+      },
+      release: async () => undefined,
+    }),
+    runCycle: async () => {
+      assert.deepEqual(heartbeats, ["2026-05-31T01:30:00.000Z"]);
+      return { activeIssues: 1, effectsStarted: 0 };
+    },
+    sleep: async () => undefined,
+    shouldStop: () => false,
+    now: () => "2026-05-31T01:30:00.000Z",
+  });
+
+  const result = await loop.run();
+
+  assert.equal(result.cycles, 1);
+  assert.deepEqual(heartbeats, [
+    "2026-05-31T01:30:00.000Z",
+    "2026-05-31T01:30:00.000Z",
   ]);
 });
 
@@ -122,13 +153,17 @@ test("watch loop stops before a cycle when writer ownership is lost", async () =
 
 test("watch loop reports ownership loss when heartbeat fails after a completed cycle", async () => {
   let cycles = 0;
+  let heartbeats = 0;
   const loop = createWatchLoop({
     intervalMs: 1,
     maxCycles: 2,
     acquireWriter: async () => ({
       assertCurrentOwner: async () => undefined,
       heartbeat: async () => {
-        throw new Error("stale watch lock owner");
+        heartbeats += 1;
+        if (heartbeats > 1) {
+          throw new Error("stale watch lock owner");
+        }
       },
       release: async () => undefined,
     }),
