@@ -168,6 +168,19 @@ export function submitExternalMerge(input: {
   }]);
 }
 
+export function submitSyncWorktreeRefreshResult(input: {
+  snapshot: IssueSnapshot;
+  workflow: WorkflowDefinition;
+  syncWorktree: ReleaseSyncWorktreeResult;
+  now: string;
+}): StateMachineResult {
+  return applyRuntimeEvents(input.snapshot, input.workflow, [{
+    type: "sync_worktree_refresh_result",
+    at: input.now,
+    sync_worktree: syncWorktreeResultToEvent(input.syncWorktree),
+  }]);
+}
+
 function syncWorktreeResultToEvent(result: ReleaseSyncWorktreeResult) {
   return {
     status: result.status,

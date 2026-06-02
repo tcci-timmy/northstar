@@ -129,6 +129,149 @@ test("syncIssueFields discovers issue item, fields, options, updates fields, and
   assert.equal(requests.filter((request) => request.query.includes("ProjectFields")).length, 1);
 });
 
+test("syncIssueFields honors explicit Status override for completed recovery projection", async () => {
+  const requests: Array<{ query: string; variables: Record<string, unknown> }> = [];
+  const client = new GitHubProjectV2Client({
+    repo: "owner/repo",
+    projectId: "PVT_project_1",
+    token: "ghp_testtoken",
+    fetch: async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      requests.push(body);
+
+      if (body.query.includes("IssueProjectItem")) {
+        return jsonResponse({
+          data: {
+            repository: {
+              issue: {
+                projectItems: {
+                  nodes: [{ id: "PVTI_item_1", project: { id: "PVT_project_1" } }],
+                },
+              },
+            },
+          },
+        });
+      }
+
+      if (body.query.includes("ProjectFields")) {
+        return jsonResponse({
+          data: {
+            node: {
+              id: "PVT_project_1",
+              fields: {
+                nodes: [
+                  singleSelectField("F_lifecycle", "Northstar Lifecycle", ["completed"]),
+                  singleSelectField("F_status", "Status", ["Done", "Blocked"]),
+                  projectField("F_error", "Last Error", "TEXT"),
+                  projectField("F_blocked", "Blocked By", "TEXT"),
+                ],
+              },
+            },
+          },
+        });
+      }
+
+      if (body.query.includes("UpdateProjectField")) {
+        return jsonResponse({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: "PVTI_item_1" } } } });
+      }
+
+      throw new Error(`unexpected query ${body.query}`);
+    },
+  });
+
+  const metrics = await client.syncIssueFields({
+    issueNumber: 7,
+    lifecycle: "completed",
+    fields: {
+      Status: "Blocked",
+      "Last Error": "sync worktree refresh failed",
+      "Blocked By": "sync_worktree",
+    },
+  });
+
+  const updates = requests.filter((request) => request.query.includes("UpdateProjectField"));
+  assert.deepEqual(updates.map((request) => request.variables.fieldId), [
+    "F_lifecycle",
+    "F_status",
+    "F_error",
+    "F_blocked",
+  ]);
+  assert.deepEqual(updates[1]?.variables.value, { singleSelectOptionId: "F_status_Blocked" });
+  assert.equal(metrics.github_project_status_done, 0);
+  assert.equal(metrics.github_project_lifecycle_completed, 1);
+  assert.equal(metrics.github_project_status_mismatches, 0);
+});
+
+test("syncIssueFields projects empty recovery fields to clear stale Project errors", async () => {
+  const requests: Array<{ query: string; variables: Record<string, unknown> }> = [];
+  const client = new GitHubProjectV2Client({
+    repo: "owner/repo",
+    projectId: "PVT_project_1",
+    token: "ghp_testtoken",
+    fetch: async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      requests.push(body);
+
+      if (body.query.includes("IssueProjectItem")) {
+        return jsonResponse({
+          data: {
+            repository: {
+              issue: {
+                projectItems: {
+                  nodes: [{ id: "PVTI_item_1", project: { id: "PVT_project_1" } }],
+                },
+              },
+            },
+          },
+        });
+      }
+
+      if (body.query.includes("ProjectFields")) {
+        return jsonResponse({
+          data: {
+            node: {
+              id: "PVT_project_1",
+              fields: {
+                nodes: [
+                  singleSelectField("F_lifecycle", "Northstar Lifecycle", ["completed"]),
+                  singleSelectField("F_status", "Status", ["Done"]),
+                  projectField("F_error", "Last Error", "TEXT"),
+                  projectField("F_blocked", "Blocked By", "TEXT"),
+                ],
+              },
+            },
+          },
+        });
+      }
+
+      if (body.query.includes("UpdateProjectField")) {
+        return jsonResponse({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: "PVTI_item_1" } } } });
+      }
+
+      throw new Error(`unexpected query ${body.query}`);
+    },
+  });
+
+  await client.syncIssueFields({
+    issueNumber: 7,
+    lifecycle: "completed",
+    fields: {
+      "Last Error": "",
+      "Blocked By": "",
+    },
+  });
+
+  const updates = requests.filter((request) => request.query.includes("UpdateProjectField"));
+  assert.deepEqual(updates.map((request) => request.variables.fieldId), [
+    "F_lifecycle",
+    "F_status",
+    "F_error",
+    "F_blocked",
+  ]);
+  assert.deepEqual(updates[2]?.variables.value, { text: "" });
+  assert.deepEqual(updates[3]?.variables.value, { text: "" });
+});
+
 test("syncIssueFields adds issue to configured Project when item is missing", async () => {
   const requests: Array<{ query: string; variables: Record<string, unknown> }> = [];
   const client = new GitHubProjectV2Client({

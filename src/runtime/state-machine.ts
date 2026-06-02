@@ -22,6 +22,8 @@ type ReleaseSyncWorktreeEvent = {
   code?: string;
   last_error?: string;
   retryable?: boolean;
+  attempt_count?: number;
+  next_retry_at?: string;
 };
 
 export type RuntimeEvent =
@@ -45,6 +47,7 @@ export type RuntimeEvent =
     }
   | { type: "projection_result"; projection_target: string; status: "failed"; attempt?: number; last_error: string; next_retry_at: string; payload?: Record<string, unknown> }
   | { type: "release_result"; status: "success"; pr_merged: boolean; at: string; merge_sha?: string; sync_worktree?: ReleaseSyncWorktreeEvent }
+  | { type: "sync_worktree_refresh_result"; at: string; sync_worktree: ReleaseSyncWorktreeEvent }
   | {
       type: "external_merge_detected";
       at: string;
@@ -225,6 +228,9 @@ function applyRuntimeEvent(
       return;
     case "release_result":
       recordReleaseResult(result, event);
+      return;
+    case "sync_worktree_refresh_result":
+      recordSyncWorktreeRefresh(result, event.sync_worktree, event.at);
       return;
     case "external_merge_detected":
       recordExternalMergeDetected(result, event);
@@ -428,6 +434,17 @@ function numericRetryCount(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
+function numericValue(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function syncWorktreeRefresh(snapshot: IssueSnapshot): Record<string, unknown> | undefined {
+  const release = snapshot.runtime_context_json.release;
+  if (!release || typeof release !== "object" || Array.isArray(release)) return undefined;
+  const refresh = (release as Record<string, unknown>).sync_worktree_refresh;
+  return refresh && typeof refresh === "object" && !Array.isArray(refresh) ? refresh as Record<string, unknown> : undefined;
+}
+
 function recordProjectionFailure(
   result: StateMachineResult,
   event: Extract<RuntimeEvent, { type: "projection_result" }>,
@@ -477,7 +494,7 @@ function recordReleaseResult(
       pr_merged: true,
       ...(event.merge_sha ? { merge_sha: event.merge_sha } : {}),
     });
-    recordSyncWorktreeRefresh(result, event.sync_worktree);
+    recordSyncWorktreeRefresh(result, event.sync_worktree, event.at);
     return;
   }
 
@@ -515,28 +532,44 @@ function recordExternalMergeDetected(
     merge_sha: event.merge_sha,
     source: "external_merge",
   });
-  recordSyncWorktreeRefresh(result, event.sync_worktree);
+  recordSyncWorktreeRefresh(result, event.sync_worktree, event.at);
 }
 
 function recordSyncWorktreeRefresh(
   result: StateMachineResult,
   syncWorktree: ReleaseSyncWorktreeEvent | undefined,
+  now: string,
 ): void {
   if (!syncWorktree) return;
+  const previous = syncWorktreeRefresh(result.snapshot);
+  const attemptCount = syncWorktree.attempt_count ?? (syncWorktree.status === "failed"
+    ? numericValue(previous?.attempt_count) + 1
+    : numericValue(previous?.attempt_count));
+  const enriched = {
+    ...syncWorktree,
+    ...(attemptCount > 0 ? { attempt_count: attemptCount } : {}),
+    ...(syncWorktree.status === "failed" && syncWorktree.retryable !== false
+      ? { next_retry_at: syncWorktree.next_retry_at ?? addSeconds(now, 60) }
+      : {}),
+  };
   result.snapshot.runtime_context_json.release = {
     ...(result.snapshot.runtime_context_json.release ?? {}),
-    sync_worktree_refresh: syncWorktree,
+    sync_worktree_refresh: enriched,
   };
   if (syncWorktree.status === "failed") {
     result.snapshot.runtime_context_json.last_error = syncWorktree.last_error ?? "sync worktree refresh failed";
     result.snapshot.runtime_context_json.blocked_by = ["sync_worktree"];
   }
   if (syncWorktree.status === "synced") {
-    appendHistory(result, "sync_worktree_refreshed", syncWorktree);
+    if (Array.isArray(result.snapshot.runtime_context_json.blocked_by) && result.snapshot.runtime_context_json.blocked_by.includes("sync_worktree")) {
+      delete result.snapshot.runtime_context_json.blocked_by;
+      delete result.snapshot.runtime_context_json.last_error;
+    }
+    appendHistory(result, "sync_worktree_refreshed", enriched);
   } else if (syncWorktree.status === "failed") {
-    appendHistory(result, "sync_worktree_refresh_failed", syncWorktree);
+    appendHistory(result, "sync_worktree_refresh_failed", enriched);
   } else if (syncWorktree.status === "skipped") {
-    appendHistory(result, "sync_worktree_refresh_skipped", syncWorktree);
+    appendHistory(result, "sync_worktree_refresh_skipped", enriched);
   }
 }
 

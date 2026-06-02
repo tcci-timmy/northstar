@@ -9,11 +9,11 @@ import { SqliteControlPlaneStore } from "../runtime/store.ts";
 import type { IssueSnapshot, RuntimeContext } from "../types/control-plane.ts";
 import type { HostAdapter } from "../types/host.ts";
 import { loadWorkflow, type RoleDefinition, type WorkflowDefinition } from "../types/workflow.ts";
-import type { DomainDriverContext } from "./domain-driver.ts";
+import type { DomainDriverContext, ReleaseSyncWorktreeResult } from "./domain-driver.ts";
 import type { DomainDriver } from "./domain-driver.ts";
 import { parseIssueDependencyMetadata } from "./dependencies.ts";
 import { dispatchStageRoot } from "./host-dispatch.ts";
-import { claimAndStartRelease, claimAndStartStage, submitConfirmedRelease, submitExternalMerge, submitVerifierArtifact, submitWorkerArtifact } from "./issue-flow.ts";
+import { claimAndStartRelease, claimAndStartStage, submitConfirmedRelease, submitExternalMerge, submitSyncWorktreeRefreshResult, submitVerifierArtifact, submitWorkerArtifact } from "./issue-flow.ts";
 import { inspectIssueSnapshot } from "./inspect.ts";
 import { emptyManualCliMetrics } from "./metrics.ts";
 import { resolveProductionWorkflowPath } from "./workflow-path.ts";
@@ -527,8 +527,22 @@ export function createProductionOrchestrator(options: {
           });
         }
       }
+      const completedSyncRecovery = await reconcileCompletedSyncWorktreeRecovery({
+        snapshots: allIssues,
+        store: options.store,
+        domain: options.domain,
+        workflow,
+        now: options.now(),
+        observability: options.observability,
+        metrics: manual,
+        projectId: options.projectId,
+        progress: options.progress,
+      });
+      if (completedSyncRecovery.reconciled) {
+        allIssues = options.store.listAllIssuesForTests();
+      }
       const historyRows = active.reduce((total, snapshot) => total + options.store.listRecentHistory(snapshot.issue_id, 20).length, 0);
-      let progressed = false;
+      let progressed = completedSyncRecovery.reconciled || completedSyncRecovery.blockedDispatch;
 
       for (const snapshot of active) {
         const externallyCompleted = options.externalCompletionEnabled === false
@@ -916,6 +930,99 @@ async function reconcileClosedReadyIssuesBeforeScheduling(input: {
   return reconciled;
 }
 
+async function reconcileCompletedSyncWorktreeRecovery(input: {
+  snapshots: IssueSnapshot[];
+  store: SqliteControlPlaneStore;
+  domain: DomainDriver;
+  workflow: WorkflowDefinition;
+  now: string;
+  observability?: ProductionObservability;
+  metrics: ReturnType<typeof emptyManualCliMetrics>;
+  projectId?: string;
+  progress?: ProductionProgressReporter;
+}): Promise<{ reconciled: boolean; blockedDispatch: boolean }> {
+  let reconciled = false;
+  let blockedDispatch = false;
+  for (const snapshot of input.snapshots) {
+    const refresh = syncWorktreeRefreshForSnapshot(snapshot);
+    if (!pendingCompletedSyncWorktreeRecovery(snapshot, refresh)) continue;
+    blockedDispatch = true;
+    if (!input.domain.refreshCompletedBase || !syncWorktreeRecoveryDue(refresh, input.now)) {
+      await syncProjectProjection(input.observability, input.metrics, input.store, snapshot, input.workflow, input.projectId, {
+        persistSyncedMarker: true,
+        persistRetryMarker: true,
+        now: input.now,
+        progress: input.progress,
+      });
+      continue;
+    }
+
+    const result = submitSyncWorktreeRefreshResult({
+      snapshot,
+      workflow: input.workflow,
+      syncWorktree: await refreshCompletedBaseForRecovery(input.domain, snapshot, input.workflow, refresh),
+      now: input.now,
+    });
+    result.history.unshift({
+      event_type: "sync_worktree_refresh_retry_started",
+      payload: {
+        expected_commit: stringValue(refresh.expected_commit),
+        attempt_count: numericMetric(refresh.attempt_count, 0) + 1,
+      },
+    });
+    input.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, result.history, result.snapshot);
+    await syncProjectProjection(input.observability, input.metrics, input.store, result.snapshot, input.workflow, input.projectId, {
+      persistSyncedMarker: true,
+      persistRetryMarker: true,
+      now: input.now,
+      progress: input.progress,
+    });
+    reconciled = true;
+  }
+  return { reconciled, blockedDispatch };
+}
+
+async function refreshCompletedBaseForRecovery(
+  domain: DomainDriver,
+  snapshot: IssueSnapshot,
+  workflow: WorkflowDefinition,
+  refresh: Record<string, unknown>,
+): Promise<ReleaseSyncWorktreeResult> {
+  const expectedCommit = stringValue(refresh.expected_commit);
+  if (!expectedCommit) {
+    return {
+      status: "failed",
+      code: "SYNC_WORKTREE_EXPECTED_COMMIT_MISSING",
+      lastError: "sync worktree recovery is missing expected merge SHA",
+      retryable: true,
+    };
+  }
+  try {
+    const stageName = releaseStageName(workflow) ?? currentStageName(snapshot, workflow);
+    const result = await domain.refreshCompletedBase?.({
+      ...domainContext({
+        snapshot,
+        workflow,
+        stageName,
+        roleName: roleNameForStage(workflow, stageName),
+      }),
+      mergeSha: expectedCommit,
+    });
+    return result ?? {
+      status: "skipped",
+      expectedCommit,
+    };
+  } catch (error) {
+    return {
+      status: "failed",
+      expectedCommit,
+      code: errorCode(error) ?? "SYNC_WORKTREE_REFRESH_FAILED",
+      lastError: errorMessage(error),
+      retryable: true,
+    };
+  }
+}
+
 async function reconcileExternalIssueClosedIfAvailable(input: {
   snapshot: IssueSnapshot;
   store: SqliteControlPlaneStore;
@@ -1041,7 +1148,7 @@ function projectFieldsForSnapshot(snapshot: IssueSnapshot, workflow: WorkflowDef
   const { status } = projectStatusForLifecycle(lifecycle);
   return {
     "Northstar Lifecycle": lifecycle,
-    Status: status,
+    Status: projectStatusForSnapshot(snapshot, status),
     "PR URL": prUrlForSnapshot(snapshot),
     "Merge SHA": mergeShaForSnapshot(snapshot),
     "Current Stage": projectCurrentStageForSnapshot(snapshot, workflow),
@@ -1049,6 +1156,13 @@ function projectFieldsForSnapshot(snapshot: IssueSnapshot, workflow: WorkflowDef
     "Retry Count": retryCountForSnapshot(snapshot),
     "Blocked By": blockedByForSnapshot(snapshot),
   };
+}
+
+function projectStatusForSnapshot(snapshot: IssueSnapshot, lifecycleStatus: string): string {
+  if (pendingCompletedSyncWorktreeRecovery(snapshot, syncWorktreeRefreshForSnapshot(snapshot))) {
+    return "Blocked";
+  }
+  return lifecycleStatus;
 }
 
 function recoverableDispatchBlockedResult(input: {
@@ -1197,7 +1311,7 @@ function persistProjectProjectionMarker(
       lifecycle: snapshot.lifecycle_state,
       status,
       project_status: fields.Status,
-      idempotency_key: terminalProjectProjectionKey(snapshot),
+      idempotency_key: terminalProjectProjectionKey(snapshot, fields.Status),
     },
   });
 }
@@ -1242,8 +1356,30 @@ function terminalProjectProjectionNeeded(store: SqliteControlPlaneStore, snapsho
   return Date.parse(String(retry.payload.next_retry_at)) <= Date.parse(now);
 }
 
-function terminalProjectProjectionKey(snapshot: IssueSnapshot): string {
-  return `project_projection:${snapshot.issue_id}:${snapshot.lifecycle_state}`;
+function terminalProjectProjectionKey(snapshot: IssueSnapshot, projectStatus?: unknown): string {
+  const statusSuffix = projectStatus === undefined || projectStatus === null || projectStatus === ""
+    ? ""
+    : `:${String(projectStatus)}`;
+  return `project_projection:${snapshot.issue_id}:${snapshot.lifecycle_state}${statusSuffix}`;
+}
+
+function pendingCompletedSyncWorktreeRecovery(snapshot: IssueSnapshot, refresh: Record<string, unknown> | undefined): refresh is Record<string, unknown> {
+  return snapshot.lifecycle_state === "completed" &&
+    refresh?.status === "failed" &&
+    refresh.retryable !== false &&
+    stringValue(refresh.expected_commit) !== "";
+}
+
+function syncWorktreeRecoveryDue(refresh: Record<string, unknown>, now: string): boolean {
+  const nextRetryAt = stringValue(refresh.next_retry_at);
+  return !nextRetryAt || Date.parse(nextRetryAt) <= Date.parse(now);
+}
+
+function syncWorktreeRefreshForSnapshot(snapshot: IssueSnapshot): Record<string, unknown> | undefined {
+  const release = snapshot.runtime_context_json.release;
+  if (!release || typeof release !== "object" || Array.isArray(release)) return undefined;
+  const refresh = (release as Record<string, unknown>).sync_worktree_refresh;
+  return refresh && typeof refresh === "object" && !Array.isArray(refresh) ? refresh as Record<string, unknown> : undefined;
 }
 
 function projectionFailureFromRecord(record: Record<string, unknown>): Extract<RuntimeEvent, { type: "projection_result" }> {
@@ -1260,6 +1396,11 @@ function projectionFailureFromRecord(record: Record<string, unknown>): Extract<R
 
 function numericMetric(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function stringValue(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  return String(value);
 }
 
 function prUrlForSnapshot(snapshot: IssueSnapshot): string {
@@ -1343,6 +1484,10 @@ function roleNameForStage(workflow: WorkflowDefinition, stageName: string): stri
   const stage = workflow.stages[stageName];
   if (!stage) throw new Error(`Unknown workflow stage ${stageName}`);
   return stage.role;
+}
+
+function releaseStageName(workflow: WorkflowDefinition): string | undefined {
+  return Object.entries(workflow.stages).find(([, stage]) => stage.lifecycle_state === "release_pending")?.[0];
 }
 
 function releaseRoleName(workflow: WorkflowDefinition): string {

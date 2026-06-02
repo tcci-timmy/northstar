@@ -408,9 +408,76 @@ test("production orchestrator records post-release sync worktree refresh failure
     assert.equal(history.some((entry) => entry.event_type === "release_completed"), true);
     assert.equal(history.some((entry) => entry.event_type === "sync_worktree_refresh_failed"), true);
     assert.equal(projectSyncs.at(-1)?.lifecycleState, "completed");
-    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Done");
+    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Blocked");
     assert.equal(projectSyncs.at(-1)?.fields?.["Last Error"], "sync worktree HEAD stale-main does not match merged main merge-57");
     assert.equal(projectSyncs.at(-1)?.fields?.["Blocked By"], "sync_worktree");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("production run cycle retries completed sync worktree refresh and repairs Project status", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-completed-sync-retry-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const domain = new ReleaseSyncWorktreeRetryDomainDriver();
+  let now = "2026-05-31T00:00:00.000Z";
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain,
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => now,
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 58,
+      title: "Release sync worktree retry",
+      body: "release sync worktree failure must retry after completion",
+      sourceUrl: "https://github.test/owner/repo/issues/58",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.startIssue({ issueId: "github:58" });
+    await orchestrator.reconcileIssue({ issueId: "github:58" });
+    await orchestrator.releaseIssue({ issueId: "github:58", autoRelease: true });
+    now = "2026-05-31T00:01:00.000Z";
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+
+    const stored = store.getIssue("github:58");
+    const fullHistory = store.listHistory("github:58");
+    const history = fullHistory.map((entry) => entry.event_type);
+    const projectMarkers = fullHistory
+      .filter((entry) => entry.event_type === "project_projection_synced")
+      .map((entry) => entry.payload.project_status);
+
+    assert.equal(stored.lifecycle_state, "completed");
+    assert.equal(stored.runtime_context_json.release?.sync_worktree_refresh?.status, "synced");
+    assert.equal(stored.runtime_context_json.release?.sync_worktree_refresh?.head_commit, "merge-58");
+    assert.equal(stored.runtime_context_json.last_error, undefined);
+    assert.equal(stored.runtime_context_json.blocked_by, undefined);
+    assert.equal(domain.syncRefreshes, 1);
+    assert.equal(history.includes("sync_worktree_refresh_retry_started"), true);
+    assert.equal(history.includes("sync_worktree_refreshed"), true);
+    assert.equal(projectMarkers.includes("Blocked"), true);
+    assert.equal(projectMarkers.at(-1), "Done");
+    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Done");
+    assert.equal(projectSyncs.at(-1)?.fields?.["Last Error"], "");
+    assert.equal(projectSyncs.at(-1)?.fields?.["Blocked By"], "");
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
@@ -1322,6 +1389,36 @@ class ReleaseSyncWorktreeFailureDomainDriver extends FakeDomainDriver {
         lastError: "sync worktree HEAD stale-main does not match merged main merge-57",
         retryable: true,
       },
+    };
+  }
+}
+
+class ReleaseSyncWorktreeRetryDomainDriver extends FakeDomainDriver {
+  syncRefreshes = 0;
+
+  override async releaseVerifiedItem() {
+    return {
+      confirmed: true,
+      mergeSha: "merge-58",
+      syncWorktree: {
+        status: "failed" as const,
+        path: "/repo/.northstar/runtime/sync-worktrees/main",
+        headCommit: "stale-main",
+        expectedCommit: "merge-58",
+        code: "SYNC_WORKTREE_HEAD_MISMATCH",
+        lastError: "sync worktree HEAD stale-main does not match merged main merge-58",
+        retryable: true,
+      },
+    };
+  }
+
+  async refreshCompletedBase() {
+    this.syncRefreshes += 1;
+    return {
+      status: "synced" as const,
+      path: "/repo/.northstar/runtime/sync-worktrees/main",
+      headCommit: "merge-58",
+      expectedCommit: "merge-58",
     };
   }
 }

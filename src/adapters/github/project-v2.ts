@@ -89,16 +89,17 @@ export class GitHubProjectV2Client {
 
     if (normalized.lifecycle) {
       const { lifecycle, status } = projectStatusForLifecycle(normalized.lifecycle);
+      const projectedStatus = normalized.status ?? status;
       updates.push({ fieldName: "Northstar Lifecycle", value: lifecycle, kind: "single_select" });
-      updates.push({ fieldName: "Status", value: status, kind: "single_select" });
+      updates.push({ fieldName: "Status", value: projectedStatus, kind: "single_select" });
     }
 
     pushProvided(updates, "PR URL", normalized.prUrl);
     pushProvided(updates, "Merge SHA", normalized.mergeSha);
     pushProvided(updates, "Current Stage", normalized.currentStage);
-    pushProvided(updates, "Last Error", normalized.lastError);
+    pushProvided(updates, "Last Error", normalized.lastError, { allowEmpty: true });
     pushProvided(updates, "Retry Count", normalized.retryCount);
-    pushProvided(updates, "Blocked By", normalized.blockedBy);
+    pushProvided(updates, "Blocked By", normalized.blockedBy, { allowEmpty: true });
 
     for (const update of updates) {
       const field = fieldForUpdate(fields.fieldsByName, update.fieldName);
@@ -108,14 +109,15 @@ export class GitHubProjectV2Client {
       await this.updateField(itemId, field, update.value, update.kind);
     }
 
-    const expectedStatus = normalized.lifecycle ? projectStatusForLifecycle(normalized.lifecycle).status : undefined;
+    const lifecycleStatus = normalized.lifecycle ? projectStatusForLifecycle(normalized.lifecycle).status : undefined;
+    const expectedStatus = normalized.status ?? lifecycleStatus;
     return {
       github_project_items_synced: 1,
       github_project_status_done: expectedStatus === "Done" ? 1 : 0,
       github_project_lifecycle_completed: normalized.lifecycle === "completed" ? 1 : 0,
       github_project_pr_urls_synced: normalized.prUrl === undefined ? 0 : 1,
       github_project_merge_shas_synced: normalized.mergeSha === undefined ? 0 : 1,
-      github_project_status_mismatches: normalized.status && expectedStatus && normalized.status !== expectedStatus ? 1 : 0,
+      github_project_status_mismatches: normalized.status && lifecycleStatus && normalized.status !== expectedStatus ? 1 : 0,
     };
   }
 
@@ -392,15 +394,24 @@ function normalizeInput(input: GitHubProjectV2SyncInput) {
     prUrl: stringFrom(input.prUrl ?? pick(fields, "pr_url", "prUrl", "PR URL", "PR")),
     mergeSha: stringFrom(input.mergeSha ?? pick(fields, "merge_sha", "mergeSha", "Merge SHA")),
     currentStage: stringFrom(input.currentStage ?? pick(fields, "current_stage", "currentStage", "Current Stage")),
-    lastError: stringFrom(input.lastError ?? pick(fields, "last_error", "lastError", "Last Error")),
+    lastError: stringFromAllowEmpty(input.lastError ?? pickIncludingEmpty(fields, "last_error", "lastError", "Last Error")),
     retryCount: input.retryCount ?? pick(fields, "retry_count", "retryCount", "Retry Count"),
-    blockedBy: stringFrom(input.blockedBy ?? pick(fields, "blocked_by", "blockedBy", "Blocked By")),
+    blockedBy: stringFromAllowEmpty(input.blockedBy ?? pickIncludingEmpty(fields, "blocked_by", "blockedBy", "Blocked By")),
   };
 }
 
 function pick(fields: Record<string, unknown>, ...keys: string[]): unknown {
   for (const key of keys) {
     if (fields[key] !== undefined && fields[key] !== null && fields[key] !== "") {
+      return fields[key];
+    }
+  }
+  return undefined;
+}
+
+function pickIncludingEmpty(fields: Record<string, unknown>, ...keys: string[]): unknown {
+  for (const key of keys) {
+    if (fields[key] !== undefined && fields[key] !== null) {
       return fields[key];
     }
   }
@@ -414,12 +425,20 @@ function stringFrom(value: unknown): string | undefined {
   return String(value);
 }
 
+function stringFromAllowEmpty(value: unknown): string | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  return String(value);
+}
+
 function pushProvided(
   updates: Array<{ fieldName: string; value: unknown; kind: "single_select" | "scalar" }>,
   fieldName: string,
   value: unknown,
+  options: { allowEmpty?: boolean } = {},
 ): void {
-  if (value !== undefined && value !== null && value !== "") {
+  if (value !== undefined && value !== null && (options.allowEmpty || value !== "")) {
     updates.push({ fieldName, value, kind: "scalar" });
   }
 }
