@@ -49,6 +49,135 @@ test("software-dev prompt has deterministic default when template is omitted", (
   assert.match(prompt, /Use build, unit, coverage, or Playwright commands that terminate/);
 });
 
+test("software-dev prompt includes canonical verifier artifact schema and allowed values", () => {
+  const prompt = buildSoftwareDevPrompt({
+    context: { ...domainContext({}), stage: { name: "verification" } },
+    worktreePath: "/tmp/northstar/worktrees/issue-7",
+    branch: "northstar/7-verifier-contract",
+    expectedArtifactFields: ["schema_version", "artifact_kind", "issue_number", "role", "status", "pr_number", "evidence", "browser_evidence"],
+    artifactMetadata: { prNumber: 17, baseBranch: "main" },
+  });
+
+  assert.match(prompt, /Final response contract:/);
+  assert.match(prompt, /Return exactly one JSON object as the final response/);
+  assert.match(prompt, /"artifact_kind": "evidence_packet"/);
+  assert.match(prompt, /Expected artifact fields: .*gate_results.*verifier.*browser_required.*browser_evidence/);
+  assert.match(prompt, /Allowed status values: pass, blocked, failed_retryable, failed_terminal/);
+  assert.match(prompt, /"browser_required": true/);
+  assert.match(prompt, /"issue_number": 7/);
+  assert.match(prompt, /"pr_number": 17/);
+  assert.match(prompt, /"tests_passed": 1/);
+  assert.match(prompt, /Do not set required numeric fields to null or strings/);
+  assert.doesNotMatch(prompt, /ready_to_release|verification artifact kind alias/i);
+});
+
+test("software-dev prompt includes canonical issue worker artifact schema and allowed values", () => {
+  const prompt = buildSoftwareDevPrompt({
+    context: domainContext({}),
+    worktreePath: "/tmp/northstar/worktrees/issue-7",
+    branch: "northstar/7-worker-contract",
+    expectedArtifactFields: ["branch", "commit_sha", "changed_files"],
+  });
+
+  assert.match(prompt, /Final response contract:/);
+  assert.match(prompt, /Return exactly one JSON object as the final response/);
+  assert.match(prompt, /"artifact_kind": "worker_result"/);
+  assert.match(prompt, /Expected artifact fields: .*commands_run.*test_summary.*self_check_summary/);
+  assert.match(prompt, /"issue_number": 7/);
+  assert.match(prompt, /"branch": "northstar\/7-worker-contract"/);
+  assert.match(prompt, /Allowed status values: success, blocked, failed_retryable, failed_terminal/);
+  assert.match(prompt, /"changed_files": \[/);
+  assert.match(prompt, /"commands_run": \[/);
+  assert.match(prompt, /"self_check_summary": "implementation verified"/);
+});
+
+test("software-dev prompt includes canonical release artifact schema and allowed values", () => {
+  const prompt = buildSoftwareDevPrompt({
+    context: { ...domainContext({}), stage: { name: "release" } },
+    worktreePath: "/tmp/northstar/worktrees/issue-7",
+    branch: "northstar/7-release-contract",
+    expectedArtifactFields: ["schema_version", "artifact_kind", "issue_number", "role", "status", "pr_number", "merge_status", "merged_sha"],
+    artifactMetadata: { prNumber: 55 },
+  });
+
+  assert.match(prompt, /Final response contract:/);
+  assert.match(prompt, /Return exactly one JSON object as the final response/);
+  assert.match(prompt, /"artifact_kind": "release_result"/);
+  assert.match(prompt, /Expected artifact fields: .*merge_status.*merged_sha/);
+  assert.match(prompt, /"issue_number": 7/);
+  assert.match(prompt, /"pr_number": 55/);
+  assert.match(prompt, /Allowed status values: success, blocked, failed_retryable, failed_terminal/);
+  assert.match(prompt, /"merge_status": "merged"/);
+  assert.match(prompt, /"merged_sha": "0000000000000000000000000000000000000000"/);
+});
+
+test("software-dev prompt includes sanitized retry context from runtime state", () => {
+  const prompt = buildSoftwareDevPrompt({
+    context: domainContext({
+      runtimeContext: {
+        last_error: "ARTIFACT_FIELD_TYPE at pr_number: token sk-1234567890abcdef",
+        retry_count: 2,
+        blocked_by: ["github:39"],
+        pr: {
+          prNumber: 41,
+          prUrl: "https://github.test/pull/41",
+          branch: "northstar/issue-39-browser-evidence",
+          commitSha: "head-sha-41",
+        },
+      },
+    }),
+    worktreePath: "/tmp/northstar/worktrees/issue-39",
+    branch: "northstar/issue-39-browser-evidence",
+    expectedArtifactFields: ["branch", "commit_sha", "changed_files"],
+  });
+
+  assert.match(prompt, /Retry\/recovery context:/);
+  assert.match(prompt, /Previous failure: ARTIFACT_FIELD_TYPE at pr_number: token \[REDACTED\]/);
+  assert.match(prompt, /Retry count: 2/);
+  assert.match(prompt, /Blocked by: github:39/);
+  assert.match(prompt, /Existing PR: #41 https:\/\/github\.test\/pull\/41/);
+  assert.doesNotMatch(prompt, /sk-1234567890abcdef/);
+});
+
+test("software-dev verifier recovery prompt includes prior rejection reason and PR metadata", async () => {
+  const worker = new RecordingWorker();
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-verifier-retry",
+    github: new RecordingGitHub(),
+    worker,
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  await driver.recoverVerifierArtifact({
+    ...domainContext({
+      runtimeContext: {
+        last_error: "ARTIFACT_MISSING_FIELD at artifact_kind",
+        retry_count: 1,
+      },
+    }),
+    stage: { name: "verification" },
+    role: {
+      name: "pr_verifier",
+      definition: domainContext({}).role.definition,
+    },
+    pullRequest: {
+      prNumber: 41,
+      prUrl: "https://github.test/pull/41",
+      branch: "northstar/issue-39-browser-evidence",
+      commitSha: "head-sha-41",
+    },
+  });
+
+  assert.match(worker.verificationPrompt, /Retry\/recovery context:/);
+  assert.match(worker.verificationPrompt, /Previous failure: ARTIFACT_MISSING_FIELD at artifact_kind/);
+  assert.match(worker.verificationPrompt, /Retry count: 1/);
+  assert.match(worker.verificationPrompt, /Existing PR: #41 https:\/\/github\.test\/pull\/41/);
+  assert.match(worker.verificationPrompt, /Return a structured verifier evidence artifact/);
+});
+
 test("software-dev driver prepares before dispatch and runs implementation during artifact finalization", async () => {
   const host = new QueuedHostSessionBridge();
   const metrics = emptyMetrics();
@@ -359,7 +488,7 @@ test("software-dev driver accepts browser verifier evidence from runtime context
   assert.equal(pr.prNumber, 17);
 });
 
-test("software-dev driver accepts browser verifier evidence from fenced json", async () => {
+test("software-dev driver rejects fenced verifier json because final response must be canonical json", async () => {
   const driver = new SoftwareDevDomainDriver({
     repo: "owner/repo",
     kind: "codex",
@@ -374,12 +503,14 @@ test("software-dev driver accepts browser verifier evidence from fenced json", a
     runtimeContext: { browser_required: true },
   });
   const prepared = await driver.prepareStage(context);
-  const pr = await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
 
-  assert.equal(pr.prNumber, 17);
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] }),
+    /browser acceptance requires a structured verifier evidence artifact/,
+  );
 });
 
-test("software-dev driver normalizes browser verifier evidence missing canonical artifact fields", async () => {
+test("software-dev driver rejects verifier evidence missing canonical artifact fields", async () => {
   const driver = new SoftwareDevDomainDriver({
     repo: "owner/repo",
     kind: "codex",
@@ -394,12 +525,14 @@ test("software-dev driver normalizes browser verifier evidence missing canonical
     runtimeContext: { browser_required: true },
   });
   const prepared = await driver.prepareStage(context);
-  const pr = await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
 
-  assert.equal(pr.prNumber, 17);
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] }),
+    /ARTIFACT_MISSING_FIELD at artifact_kind/,
+  );
 });
 
-test("software-dev driver normalizes browser verifier evidence with legacy artifact kind alias", async () => {
+test("software-dev driver rejects verifier evidence with legacy artifact kind alias", async () => {
   const driver = new SoftwareDevDomainDriver({
     repo: "owner/repo",
     kind: "codex",
@@ -414,12 +547,14 @@ test("software-dev driver normalizes browser verifier evidence with legacy artif
     runtimeContext: { browser_required: true },
   });
   const prepared = await driver.prepareStage(context);
-  const pr = await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
 
-  assert.equal(pr.prNumber, 17);
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] }),
+    /ARTIFACT_UNKNOWN_KIND at artifact_kind/,
+  );
 });
 
-test("software-dev driver normalizes browser verifier evidence with verifier_evidence artifact kind alias", async () => {
+test("software-dev driver rejects verifier evidence with verifier_evidence artifact kind alias", async () => {
   const driver = new SoftwareDevDomainDriver({
     repo: "owner/repo",
     kind: "codex",
@@ -434,12 +569,14 @@ test("software-dev driver normalizes browser verifier evidence with verifier_evi
     runtimeContext: { browser_required: true },
   });
   const prepared = await driver.prepareStage(context);
-  const pr = await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
 
-  assert.equal(pr.prNumber, 17);
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] }),
+    /ARTIFACT_UNKNOWN_KIND at artifact_kind/,
+  );
 });
 
-test("software-dev driver normalizes browser verifier evidence with verification artifact kind alias", async () => {
+test("software-dev driver rejects verifier evidence with verification artifact kind alias", async () => {
   const driver = new SoftwareDevDomainDriver({
     repo: "owner/repo",
     kind: "codex",
@@ -454,12 +591,14 @@ test("software-dev driver normalizes browser verifier evidence with verification
     runtimeContext: { browser_required: true },
   });
   const prepared = await driver.prepareStage(context);
-  const pr = await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
 
-  assert.equal(pr.prNumber, 17);
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] }),
+    /ARTIFACT_UNKNOWN_KIND at artifact_kind/,
+  );
 });
 
-test("software-dev driver normalizes browser verifier evidence passed status alias", async () => {
+test("software-dev driver rejects verifier evidence passed status alias", async () => {
   const driver = new SoftwareDevDomainDriver({
     repo: "owner/repo",
     kind: "codex",
@@ -474,12 +613,14 @@ test("software-dev driver normalizes browser verifier evidence passed status ali
     runtimeContext: { browser_required: true },
   });
   const prepared = await driver.prepareStage(context);
-  const pr = await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
 
-  assert.equal(pr.prNumber, 17);
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] }),
+    /ARTIFACT_FIELD_TYPE at status/,
+  );
 });
 
-test("software-dev driver normalizes browser verifier evidence completed status alias", async () => {
+test("software-dev driver rejects verifier evidence completed status alias", async () => {
   const driver = new SoftwareDevDomainDriver({
     repo: "owner/repo",
     kind: "codex",
@@ -494,12 +635,14 @@ test("software-dev driver normalizes browser verifier evidence completed status 
     runtimeContext: { browser_required: true },
   });
   const prepared = await driver.prepareStage(context);
-  const pr = await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
 
-  assert.equal(pr.prNumber, 17);
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] }),
+    /ARTIFACT_FIELD_TYPE at status/,
+  );
 });
 
-test("software-dev driver coerces verifier evidence PR number string to canonical number", async () => {
+test("software-dev driver rejects verifier evidence PR number string", async () => {
   const driver = new SoftwareDevDomainDriver({
     repo: "owner/repo",
     kind: "codex",
@@ -514,12 +657,14 @@ test("software-dev driver coerces verifier evidence PR number string to canonica
     runtimeContext: { browser_required: true },
   });
   const prepared = await driver.prepareStage(context);
-  const pr = await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
 
-  assert.equal(pr.prNumber, 17);
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] }),
+    /ARTIFACT_FIELD_TYPE at pr_number/,
+  );
 });
 
-test("software-dev driver fills missing verifier evidence envelope fields from context and PR metadata", async () => {
+test("software-dev driver rejects verifier evidence missing envelope fields", async () => {
   const driver = new SoftwareDevDomainDriver({
     repo: "owner/repo",
     kind: "codex",
@@ -534,9 +679,67 @@ test("software-dev driver fills missing verifier evidence envelope fields from c
     runtimeContext: { browser_required: true },
   });
   const prepared = await driver.prepareStage(context);
-  const pr = await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
 
-  assert.equal(pr.prNumber, 17);
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] }),
+    /ARTIFACT_MISSING_FIELD at observed_at/,
+  );
+});
+
+test("software-dev driver rejects prose-prefixed browser verifier evidence json", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-browser-prose-json",
+    github: new RecordingGitHub(),
+    worker: new BrowserAcceptanceWorker(true, {
+      artifactKind: "northstar-browser-acceptance",
+      status: "ready_to_release",
+      schemaVersion: 1,
+      prNumber: null,
+      prosePrefix: "已完成。這個分支已補齊 browser-based 驗證。\n\n",
+      nestedBrowserEvidence: true,
+    }),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const context = domainContext({
+    runtimeContext: { browser_required: true },
+  });
+  const prepared = await driver.prepareStage(context);
+
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] }),
+    /browser acceptance requires a structured verifier evidence artifact/,
+  );
+});
+
+test("software-dev driver rejects browser evidence split across evidence result and screenshot packet", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-browser-split-evidence",
+    github: new RecordingGitHub(),
+    worker: new BrowserAcceptanceWorker(true, {
+      artifactKind: "verification",
+      status: "passed",
+      prNumber: null,
+      resultBrowserEvidence: true,
+    }),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const context = domainContext({
+    runtimeContext: { browser_required: true },
+  });
+  const prepared = await driver.prepareStage(context);
+
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] }),
+    /ARTIFACT_UNKNOWN_KIND at artifact_kind/,
+  );
 });
 
 test("software-dev driver requires browser evidence from runtime context text markers", async () => {
@@ -651,6 +854,39 @@ test("software-dev release recovers merge conflict and reuses existing PR", asyn
   assert.equal(calls.filter((call) => call === "createOrReusePullRequest").length, 1);
   assert.equal(calls.filter((call) => call.startsWith("commit-push:northstar/issue-7-template-issue")).length, 2);
   assert.equal(calls.filter((call) => call === "verification-worker").length, 2);
+});
+
+test("software-dev merge conflict recovery prompt includes conflict cause and attempt budget", async () => {
+  const metrics = emptyMetrics();
+  const github = new MergeConflictThenSuccessGitHub();
+  const worker = new RecordingWorker(github.calls);
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-conflict-context",
+    github,
+    worker,
+    host: new QueuedHostSessionBridge(),
+    metrics,
+    worktree: {
+      prepareIssueWorktree: async () => ({ path: "/repo/.northstar/runtime/worktrees/issue-7-template-issue", branch: "northstar/issue-7-template-issue" }),
+      commitAndPush: async () => ({ commit_sha: "recovery-sha" }),
+    },
+  });
+
+  const prep = await driver.prepareStage(domainContext({
+    runtimeContext: {
+      retry_count: 3,
+      last_error: "previous verifier failure",
+    },
+  }));
+  const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prep.branch, changedFiles: ["fixture.json"] });
+  await driver.releaseVerifiedItem({ ...domainContext({}), releaseMetadata: { prNumber: pr.prNumber } });
+
+  assert.match(worker.implementationPrompt, /Retry\/recovery context:/);
+  assert.match(worker.implementationPrompt, /Recovery reason: PR_MERGE_CONFLICT: Merge conflict/);
+  assert.match(worker.implementationPrompt, /Recovery attempt: 1 of 2/);
+  assert.match(worker.implementationPrompt, /Existing PR: #17/);
 });
 
 test("software-dev merge conflict recovery initializes missing conflict metrics", async () => {
@@ -905,6 +1141,7 @@ function emptyMetricsWithoutConflictCounters() {
 
 class RecordingWorker {
   implementationPrompt = "";
+  verificationPrompt = "";
   private readonly calls?: string[];
 
   constructor(calls?: string[]) {
@@ -923,8 +1160,9 @@ class RecordingWorker {
     };
   }
 
-  async runVerification() {
+  async runVerification(input: { prompt: string }) {
     this.calls?.push("verification-worker");
+    this.verificationPrompt = input.prompt;
     return {
       root_session_id: "root-verification-1",
       child_run_id: "child-verification-1",
@@ -941,25 +1179,34 @@ class BrowserAcceptanceWorker extends RecordingWorker {
   private readonly omitArtifactKind: boolean;
   private readonly artifactKind: string;
   private readonly status: string;
+  private readonly schemaVersion: unknown;
   private readonly omitEnvelopeFields: boolean;
   private readonly omitPacketFields: boolean;
   private readonly prNumber: unknown;
+  private readonly prosePrefix: string;
+  private readonly nestedBrowserEvidence: boolean;
+  private readonly resultBrowserEvidence: boolean;
 
-  constructor(includeBrowserEvidence: boolean, options: { fenced?: boolean; omitArtifactKind?: boolean; artifactKind?: string; status?: string; omitEnvelopeFields?: boolean; omitPacketFields?: boolean; prNumber?: unknown } = {}) {
+  constructor(includeBrowserEvidence: boolean, options: { fenced?: boolean; omitArtifactKind?: boolean; artifactKind?: string; status?: string; schemaVersion?: unknown; omitEnvelopeFields?: boolean; omitPacketFields?: boolean; prNumber?: unknown; prosePrefix?: string; nestedBrowserEvidence?: boolean; resultBrowserEvidence?: boolean } = {}) {
     super();
     this.includeBrowserEvidence = includeBrowserEvidence;
     this.fenced = options.fenced === true;
     this.omitArtifactKind = options.omitArtifactKind === true;
     this.artifactKind = options.artifactKind ?? "evidence_packet";
     this.status = options.status ?? "pass";
+    this.schemaVersion = options.schemaVersion ?? "1.0";
     this.omitEnvelopeFields = options.omitEnvelopeFields === true;
     this.omitPacketFields = options.omitPacketFields === true;
     this.prNumber = options.prNumber ?? 17;
+    this.prosePrefix = options.prosePrefix ?? "";
+    this.nestedBrowserEvidence = options.nestedBrowserEvidence === true;
+    this.resultBrowserEvidence = options.resultBrowserEvidence === true;
   }
 
   override async runVerification() {
+    const browserEvidence = { ran: true, tests_passed: 2, screenshots: ["evidence/browser.png"] };
     const artifact = {
-      schema_version: "1.0",
+      schema_version: this.schemaVersion,
       ...(this.omitArtifactKind ? {} : { artifact_kind: this.artifactKind }),
       issue_number: 7,
       role: "pr_verifier",
@@ -976,16 +1223,33 @@ class BrowserAcceptanceWorker extends RecordingWorker {
         verifier: { session_id: "verifier-1" },
       }),
       ...(this.includeBrowserEvidence
-        ? { browser_evidence: { ran: true, tests_passed: 2, screenshots: ["evidence/browser.png"] } }
+        ? this.resultBrowserEvidence
+          ? {
+            evidence: {
+              result: {
+                browser_required: true,
+                tests_passed: 62,
+                dom_assertions: 62,
+              },
+            },
+            browser_evidence: {
+              screenshot: "/tmp/northstar-browser.png",
+              status: "captured",
+            },
+          }
+          : this.nestedBrowserEvidence
+          ? { evidence: { browser_required: true, browser_evidence: browserEvidence }, browser_evidence: browserEvidence }
+          : { browser_evidence: browserEvidence }
         : {}),
     };
+    const json = JSON.stringify(artifact);
     return {
       root_session_id: "root-verification-1",
       child_run_id: "child-verification-1",
       session_id: "session-verification-1",
       final_response: this.fenced
-        ? `Browser verification completed.\n\n\`\`\`json\n${JSON.stringify(artifact)}\n\`\`\``
-        : JSON.stringify(artifact),
+        ? `Browser verification completed.\n\n\`\`\`json\n${json}\n\`\`\``
+        : `${this.prosePrefix}${json}`,
       shell_fallbacks: 0 as const,
     };
   }

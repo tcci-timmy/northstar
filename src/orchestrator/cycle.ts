@@ -5,7 +5,7 @@ import type { RuntimeConfig } from "../config/schema.ts";
 import { issuePacketId, type IssuePacket } from "../intake/types.ts";
 import { ArtifactValidationError } from "../runtime/artifacts.ts";
 import { repairSnapshot } from "../runtime/repair.ts";
-import { applyRuntimeEvents, type RuntimeEvent } from "../runtime/state-machine.ts";
+import { activeLifecycleStates, applyRuntimeEvents, type RuntimeEvent } from "../runtime/state-machine.ts";
 import { SqliteControlPlaneStore } from "../runtime/store.ts";
 import type { IssueSnapshot, RuntimeContext } from "../types/control-plane.ts";
 import type { HostAdapter } from "../types/host.ts";
@@ -33,6 +33,7 @@ export function createProductionOrchestrator(options: {
   workflowPath: string;
   now: () => string;
   leaseTimeoutSeconds: number;
+  heartbeatIntervalSeconds?: number;
   roleOverrides: Record<string, Record<string, unknown>>;
   observability?: ProductionObservability;
   projectId?: string;
@@ -274,7 +275,16 @@ export function createProductionOrchestrator(options: {
 
       let pr;
       try {
-        pr = await options.domain.finalizeWorkerArtifact({
+        pr = await withOwnerLeaseHeartbeat({
+          store: options.store,
+          host: options.host,
+          workflow,
+          issueId: input.issueId,
+          leaseId: snapshot.runtime_context_json.owner_lease?.lease_id,
+          now: options.now,
+          ttlSeconds: options.leaseTimeoutSeconds,
+          intervalSeconds: options.heartbeatIntervalSeconds,
+        }, () => options.domain.finalizeWorkerArtifact({
           ...domainContext({
             snapshot,
             workflow,
@@ -283,7 +293,7 @@ export function createProductionOrchestrator(options: {
           }),
           branch: String(snapshot.runtime_context_json.branch ?? `northstar/${input.issueId}`),
           changedFiles: ["northstar-orchestrator-smoke.txt"],
-        });
+        }));
       } catch (error) {
         if (!isVerifierArtifactRejection(error)) throw error;
         const externallyCompletedAfterFailure = options.externalCompletionEnabled === false
@@ -426,15 +436,30 @@ export function createProductionOrchestrator(options: {
 
     async releaseIssue(input: { issueId: string; autoRelease: boolean }) {
       let snapshot = options.store.getIssue(input.issueId);
-      const pr = snapshot.runtime_context_json.pr as { prNumber: number } | undefined;
-      if (!pr) throw new Error(`Issue ${input.issueId} does not have PR metadata`);
+      const prRecord = snapshot.runtime_context_json.pr as
+        | { prNumber?: unknown; prUrl?: unknown; branch?: unknown; commitSha?: unknown; headCommit?: unknown }
+        | undefined;
+      const prNumber = typeof prRecord?.prNumber === "number" && Number.isInteger(prRecord.prNumber) ? prRecord.prNumber : undefined;
+      if (prNumber === undefined) throw new Error(`Issue ${input.issueId} does not have PR metadata`);
+      const currentPr = {
+        prNumber,
+        prUrl: typeof prRecord?.prUrl === "string" ? prRecord.prUrl : "",
+        branch: typeof prRecord?.branch === "string" ? prRecord.branch : `northstar/${prNumber}`,
+        commitSha: typeof prRecord?.commitSha === "string" && prRecord.commitSha.length > 0
+          ? prRecord.commitSha
+          : typeof prRecord?.headCommit === "string" && prRecord.headCommit.length > 0
+            ? prRecord.headCommit
+            : "",
+      };
+      const releaseStage = releaseStageName(workflow);
+      const releaseRole = releaseRoleName(workflow);
 
       let result;
       if (snapshot.lifecycle_state !== "release_pending") {
         result = claimAndStartRelease({
           snapshot,
           workflow,
-          roleName: releaseRoleName(workflow),
+          roleName: releaseRole,
           leaseId: `lease-release-${input.issueId}`,
           rootSessionId: `root-release-${input.issueId}`,
           now: options.now(),
@@ -450,15 +475,71 @@ export function createProductionOrchestrator(options: {
         manual.manual_cli_releases_started += 1;
       }
 
-      const release = await options.domain.releaseVerifiedItem({
-        ...domainContext({
+      let release;
+      try {
+        release = await withOwnerLeaseHeartbeat({
+          store: options.store,
+          host: options.host,
+          workflow,
+          issueId: input.issueId,
+          leaseId: snapshot.runtime_context_json.owner_lease?.lease_id,
+          now: options.now,
+          ttlSeconds: options.leaseTimeoutSeconds,
+          intervalSeconds: options.heartbeatIntervalSeconds,
+        }, () => options.domain.releaseVerifiedItem({
+          ...domainContext({
+            snapshot,
+            workflow,
+            stageName: "release",
+            roleName: releaseRole,
+          }),
+          releaseMetadata: currentPr,
+        }));
+      } catch (error) {
+        if (!isVerifierArtifactRejection(error)) throw error;
+        const rejected = verifierArtifactRejectedResult({
           snapshot,
           workflow,
-          stageName: "release",
-          roleName: releaseRoleName(workflow),
-        }),
-        releaseMetadata: pr,
-      });
+          error,
+          now: options.now(),
+        });
+        options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, rejected.history, rejected.snapshot);
+        await syncIssueProgress(options.observability, rejected.snapshot, options.now(), errorMessage(error));
+        await syncProjectProjection(options.observability, manual, options.store, rejected.snapshot, workflow, options.projectId, {
+          persistSyncedMarker: true,
+          persistRetryMarker: true,
+          now: options.now(),
+          progress: options.progress,
+        });
+        return { next_action: "verifier_artifact_rejected", issue: rejected.snapshot };
+      }
+
+      let refreshedPullRequest: PullRequestResult | undefined;
+      try {
+        refreshedPullRequest = await refreshPullRequestMetadataFromDomain({
+          snapshot,
+          domain: options.domain,
+          workflow,
+          stageName: releaseStage ?? currentStageName(snapshot, workflow),
+          roleName: releaseRole,
+        });
+      } catch (_error) {
+        refreshedPullRequest = undefined;
+      }
+      if (refreshedPullRequest &&
+        (refreshedPullRequest.prUrl !== currentPr.prUrl || refreshedPullRequest.commitSha !== currentPr.commitSha || refreshedPullRequest.branch !== currentPr.branch)) {
+        const refreshed = submitPullRequestRecorded({
+          snapshot,
+          workflow,
+          prNumber: refreshedPullRequest.prNumber,
+          prUrl: refreshedPullRequest.prUrl,
+          branch: refreshedPullRequest.branch,
+          commitSha: refreshedPullRequest.commitSha,
+          now: options.now(),
+        });
+        snapshot = refreshed.snapshot;
+        options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, refreshed.history, snapshot);
+      }
       result = submitConfirmedRelease({
         snapshot,
         workflow,
@@ -626,16 +707,24 @@ export function createProductionOrchestrator(options: {
           progressed = true;
           continue;
         }
-        if (
-          (snapshot.lifecycle_state === "running" || snapshot.lifecycle_state === "verifying") &&
-          snapshot.runtime_context_json.child_runs?.some((run) => run.role === roleNameForStage(workflow, currentStageName(snapshot, workflow)))
-        ) {
-          await this.reconcileIssue({ issueId: snapshot.issue_id });
-          progressed = true;
-        } else if ((snapshot.lifecycle_state === "verified" || snapshot.lifecycle_state === "release_pending") && input.autoRelease) {
+      }
+
+      const activeEffects = active
+        .filter((snapshot) =>
+          ((snapshot.lifecycle_state === "running" || snapshot.lifecycle_state === "verifying") &&
+            snapshot.runtime_context_json.child_runs?.some((run) => run.role === roleNameForStage(workflow, currentStageName(snapshot, workflow)))) ||
+          ((snapshot.lifecycle_state === "verified" || snapshot.lifecycle_state === "release_pending") && input.autoRelease)
+        )
+        .slice(0, Math.max(0, input.maxStarts));
+      if (activeEffects.length > 0) {
+        await Promise.all(activeEffects.map(async (snapshot) => {
+          if (snapshot.lifecycle_state === "running" || snapshot.lifecycle_state === "verifying") {
+            await this.reconcileIssue({ issueId: snapshot.issue_id });
+            return;
+          }
           await this.releaseIssue({ issueId: snapshot.issue_id, autoRelease: true });
-          progressed = true;
-        }
+        }));
+        progressed = true;
       }
 
       let started = 0;
@@ -743,6 +832,70 @@ export interface ProductionProgressEvent {
 
 export type ProductionProgressReporter = (event: ProductionProgressEvent) => void | Promise<void>;
 
+async function withOwnerLeaseHeartbeat<T>(
+  input: {
+    store: SqliteControlPlaneStore;
+    host: HostAdapter;
+    workflow: WorkflowDefinition;
+    issueId: string;
+    leaseId: string | undefined;
+    now: () => string;
+    ttlSeconds: number;
+    intervalSeconds?: number;
+  },
+  task: () => Promise<T>,
+): Promise<T> {
+  const intervalMs = Math.max(1, Math.floor((input.intervalSeconds ?? 30) * 1000));
+  let heartbeatInFlight = false;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const heartbeatFailure = new Promise<never>((_, reject) => {
+    timer = setInterval(() => {
+      if (heartbeatInFlight) return;
+      heartbeatInFlight = true;
+      void recordActiveOwnerHeartbeats(input)
+        .catch((error) => {
+          if (timer) clearInterval(timer);
+          reject(error);
+        })
+        .finally(() => {
+          heartbeatInFlight = false;
+        });
+    }, intervalMs);
+  });
+
+  try {
+    return await Promise.race([task(), heartbeatFailure]);
+  } finally {
+    if (timer) clearInterval(timer);
+  }
+}
+
+async function recordActiveOwnerHeartbeats(input: {
+  store: SqliteControlPlaneStore;
+  host: HostAdapter;
+  workflow: WorkflowDefinition;
+  now: () => string;
+  ttlSeconds: number;
+}): Promise<void> {
+  for (const snapshot of input.store.listAllIssuesForTests()) {
+    if (!activeLifecycleStates.includes(snapshot.lifecycle_state)) continue;
+    const lease = snapshot.runtime_context_json.owner_lease;
+    if (!lease) continue;
+
+    const result = applyRuntimeEvents(snapshot, input.workflow, [{
+      type: "heartbeat",
+      lease_id: lease.lease_id,
+      at: input.now(),
+      ttl_seconds: input.ttlSeconds,
+    }]);
+    if (result.operatorMessages.length > 0) {
+      throw new Error(`Owner lease heartbeat rejected for ${snapshot.issue_id}: ${result.operatorMessages.map((message) => message.code).join(", ")}`);
+    }
+    input.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, result.history, result.snapshot);
+    input.host.recordHeartbeat(lease.lease_id);
+  }
+}
+
 export function createProductionOrchestratorFromConfig(input: {
   config: RuntimeConfig;
   store?: SqliteControlPlaneStore;
@@ -764,6 +917,7 @@ export function createProductionOrchestratorFromConfig(input: {
     }),
     now: input.now ?? (() => new Date().toISOString()),
     leaseTimeoutSeconds: input.config.runtime.leaseTimeoutSeconds,
+    heartbeatIntervalSeconds: input.config.runtime.heartbeatIntervalSeconds,
     roleOverrides: input.config.workflowOverrides?.roles ?? {},
     observability: input.observability,
     projectId: input.config.github.project?.projectId,
@@ -1765,6 +1919,38 @@ function pullRequestForSnapshot(snapshot: IssueSnapshot): PullRequestResult | un
   if (typeof branch !== "string" || branch.length === 0) return undefined;
   if (typeof commitSha !== "string" || commitSha.length === 0) return undefined;
   return { prNumber, prUrl, branch, commitSha };
+}
+
+async function refreshPullRequestMetadataFromDomain(input: {
+  snapshot: IssueSnapshot;
+  domain: DomainDriver;
+  workflow: WorkflowDefinition;
+  stageName: string;
+  roleName: string;
+}): Promise<PullRequestResult | undefined> {
+  if (!input.domain.reconcileExternalCompletion) return undefined;
+
+  const completion = await input.domain.reconcileExternalCompletion(domainContext({
+    snapshot: input.snapshot,
+    workflow: input.workflow,
+    stageName: input.stageName,
+    roleName: input.roleName,
+  }));
+  if (!completion?.completed || completion.prNumber === undefined || completion.prUrl === undefined || completion.branch === undefined) {
+    return undefined;
+  }
+
+  if (typeof completion.commitSha !== "string" || completion.commitSha.length === 0) return undefined;
+  if (typeof completion.prNumber !== "number" || !Number.isInteger(completion.prNumber)) return undefined;
+  if (typeof completion.prUrl !== "string" || completion.prUrl.length === 0) return undefined;
+  if (typeof completion.branch !== "string" || completion.branch.length === 0) return undefined;
+
+  return {
+    prNumber: completion.prNumber,
+    prUrl: completion.prUrl,
+    branch: completion.branch,
+    commitSha: completion.commitSha,
+  };
 }
 
 function prUrlForSnapshot(snapshot: IssueSnapshot): string {

@@ -1,4 +1,4 @@
-const tokenPattern = /\b(?:ghp|gho|github_pat|sk|xoxb|xoxp)_[A-Za-z0-9_=-]{16,}\b|Bearer\s+[A-Za-z0-9_./+=-]{20,}/g;
+const tokenPattern = /\b(?:(?:ghp|gho|github_pat|sk|xoxb|xoxp)_[A-Za-z0-9_=-]{16,}|sk-[A-Za-z0-9_-]{16,})\b|Bearer\s+[A-Za-z0-9_./+=-]{20,}/g;
 const rawLogFields = new Set(["raw_transcript", "raw_browser_trace", "terminal_log", "full_log"]);
 
 export function redactSecrets<T>(value: T): T {

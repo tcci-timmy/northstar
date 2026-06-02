@@ -9,6 +9,8 @@ import type {
   DomainDriverContext,
   FinalizeWorkerArtifactInput,
   PullRequestResult,
+  RecoverVerifierArtifactInput,
+  RefreshCompletedBaseInput,
   ReleaseResult,
   ReleaseSyncWorktreeResult,
   ReleaseVerifiedItemInput,
@@ -59,6 +61,7 @@ export interface SoftwareDevVerificationInput extends SoftwareDevWorkerRoleConte
   pr_number: number;
   pr_url: string;
   expected_fixture_path: string;
+  worktree_path?: string;
   prompt: string;
 }
 
@@ -70,6 +73,8 @@ export interface SoftwareDevWorkerResult {
   shell_fallbacks: 0;
   capability_report?: HostCapabilityReport;
 }
+
+export type VerifierArtifactErrorWithPullRequest = Error & { pullRequest?: PullRequestResult };
 
 export interface SoftwareDevGitHubGateway {
   createFixtureBranch(input: {
@@ -147,6 +152,7 @@ export class QueuedHostSessionBridge implements HostAdapter {
     sessionId: string;
     capabilityReport?: HostCapabilityReport;
   } | undefined;
+  private generated = 0;
 
   enqueue(run: {
     rootSessionId: string;
@@ -159,7 +165,15 @@ export class QueuedHostSessionBridge implements HostAdapter {
 
   startRootSession(_request: StartRootSessionRequest): { root_session_id: string } {
     this.pending = this.queue.shift();
-    if (!this.pending) throw new Error("Live host queue is empty; SDK worker did not produce a root session");
+    if (!this.pending) {
+      this.generated += 1;
+      const rootSessionId = `planned-root-${this.generated}`;
+      this.pending = {
+        rootSessionId,
+        childRunId: `${rootSessionId}:child`,
+        sessionId: rootSessionId,
+      };
+    }
     return { root_session_id: this.pending.rootSessionId };
   }
 
@@ -251,37 +265,11 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       : { path: `live://${this.kind}/${this.runId}`, branch: `${this.runId}-issue-${input.issue.number}` };
     this.branch = worktree.branch;
     this.worktreePath = worktree.path;
-    const prompt = buildSoftwareDevPrompt({
-      context: input,
-      worktreePath: this.worktreePath,
-      branch: this.branch,
-      expectedArtifactFields: ["branch", "commit_sha", "changed_files"],
-    });
-    const implementation = await this.worker.runImplementation({
-      role_name: input.role.name,
-      role: input.role.definition,
-      timeout_ms: input.role.definition.timeout_seconds * 1000,
-      issue_number: input.issue.number,
-      issue_url: input.issue.sourceUrl,
-      repo: this.repo,
-      branch: this.branch,
-      worktree_path: this.worktreePath,
-      fixture_path: this.fixturePath,
-      fixture_content: this.fixtureContent,
-      prompt,
-    });
-    validateWorkerOutput(this.kind, "implementation", implementation.final_response, this.metrics);
-    this.metrics.software_dev_driver_shell_fallbacks += implementation.shell_fallbacks;
-    this.host.enqueue({
-      rootSessionId: implementation.root_session_id,
-      childRunId: implementation.child_run_id,
-      sessionId: implementation.session_id ?? implementation.child_run_id,
-      capabilityReport: implementation.capability_report,
-    });
     return { worktreePath: this.worktreePath, branch: this.branch };
   }
 
   async finalizeWorkerArtifact(input: FinalizeWorkerArtifactInput): Promise<PullRequestResult> {
+    await this.runImplementationWorker(input);
     const branch = this.worktree ? await this.commitPreparedWorktree(input) : await this.ensureFixtureBranch(input);
     const pullRequestInput = {
       title: `${this.runId} issue ${input.issue.number}`,
@@ -298,33 +286,75 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       context: { ...input, stage: { name: "verification" } },
       worktreePath: (this.worktreePath || (input.runtimeContext.worktree_path as string | undefined)) ?? `live://${this.kind}/${this.runId}`,
       branch: branch.branch,
-      expectedArtifactFields: ["pr_number", "evidence", "status"],
+      expectedArtifactFields: ["schema_version", "artifact_kind", "issue_number", "role", "status", "pr_number", "evidence", "browser_evidence"],
+      artifactMetadata: { prNumber: pr.number, baseBranch: this.baseBranch },
     });
-    const verification = await this.worker.runVerification({
-      role_name: input.role.name,
-      role: input.role.definition,
-      timeout_ms: input.role.definition.timeout_seconds * 1000,
-      pr_number: pr.number,
-      pr_url: pr.html_url,
-      expected_fixture_path: this.fixturePath,
-      prompt,
-    });
-    validateWorkerOutput(this.kind, "verification", verification.final_response, this.metrics);
-    validateVerifierArtifactIfBrowserRequired(input, verification.final_response, this.metrics);
-    this.metrics.software_dev_driver_shell_fallbacks += verification.shell_fallbacks;
-    this.host.enqueue({
-      rootSessionId: verification.root_session_id,
-      childRunId: verification.child_run_id,
-      sessionId: verification.session_id ?? verification.child_run_id,
-      capabilityReport: verification.capability_report,
-    });
-
-    return {
+    const prResult = {
       prNumber: pr.number,
       prUrl: pr.html_url,
       branch: branch.branch,
       commitSha: branch.commit_sha,
     };
+    await this.runAndValidateVerification(input, prResult, prompt);
+
+    return prResult;
+  }
+
+  async recoverVerifierArtifact(input: RecoverVerifierArtifactInput): Promise<PullRequestResult> {
+    const worktreePath = (this.worktreePath || (input.runtimeContext.worktree_path as string | undefined)) ?? `live://${this.kind}/${this.runId}`;
+    const prompt = [
+      buildSoftwareDevPrompt({
+        context: input,
+        worktreePath,
+        branch: input.pullRequest.branch,
+        expectedArtifactFields: ["schema_version", "artifact_kind", "issue_number", "role", "status", "pr_number", "evidence", "browser_evidence", "recovery"],
+        artifactMetadata: {
+          prNumber: input.pullRequest.prNumber,
+          prUrl: input.pullRequest.prUrl,
+          branch: input.pullRequest.branch,
+          commitSha: input.pullRequest.commitSha,
+          baseBranch: this.baseBranch,
+        },
+      }),
+      "",
+      "Recovery context:",
+      "- Re-validate the existing pull request and worktree evidence.",
+      "- Do not create a new pull request.",
+      "- Return a structured verifier evidence artifact.",
+    ].join("\n");
+    await this.runAndValidateVerification(input, input.pullRequest, prompt);
+    return input.pullRequest;
+  }
+
+  private async runImplementationWorker(input: DomainDriverContext): Promise<void> {
+    const branch = this.branch || String(input.runtimeContext.branch ?? `${this.runId}-issue-${input.issue.number}`);
+    const worktreePath = this.worktreePath || (typeof input.runtimeContext.worktree_path === "string" ? input.runtimeContext.worktree_path : undefined);
+    const prompt = buildSoftwareDevPrompt({
+      context: input,
+      worktreePath: worktreePath ?? `live://${this.kind}/${this.runId}`,
+      branch,
+      expectedArtifactFields: ["branch", "commit_sha", "changed_files"],
+      artifactMetadata: { baseBranch: this.baseBranch },
+    });
+    const implementation = await this.worker.runImplementation({
+      ...softwareDevWorkerRoleContext(input),
+      issue_number: input.issue.number,
+      issue_url: input.issue.sourceUrl,
+      repo: this.repo,
+      branch,
+      worktree_path: worktreePath,
+      fixture_path: this.fixturePath,
+      fixture_content: this.fixtureContent,
+      prompt,
+    });
+    validateWorkerOutput(this.kind, "implementation", implementation.final_response, this.metrics);
+    this.metrics.software_dev_driver_shell_fallbacks += implementation.shell_fallbacks;
+    this.host.enqueue({
+      rootSessionId: implementation.root_session_id,
+      childRunId: implementation.child_run_id,
+      sessionId: implementation.session_id ?? implementation.child_run_id,
+      capabilityReport: implementation.capability_report,
+    });
   }
 
   private async commitPreparedWorktree(input: FinalizeWorkerArtifactInput): Promise<{ branch: string; commit_sha: string }> {
@@ -379,7 +409,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
         }
         recoveryAttempts += 1;
         incrementMetric(this.metrics, "merge_conflict_recovery_attempts");
-        await this.recoverMergeConflict(input, prNumber);
+        await this.recoverMergeConflict(input, prNumber, error, recoveryAttempts, maxRecoveryAttempts);
         continue;
       }
 
@@ -399,6 +429,10 @@ export class SoftwareDevDomainDriver implements DomainDriver {
         mergeSha: merge.sha,
       };
     }
+  }
+
+  async refreshCompletedBase(input: RefreshCompletedBaseInput): Promise<ReleaseSyncWorktreeResult> {
+    return await this.syncBaseWorktreeAfterMerge(input.mergeSha);
   }
 
   private async syncBaseWorktreeAfterMerge(expectedCommit: string): Promise<ReleaseSyncWorktreeResult> {
@@ -458,7 +492,13 @@ export class SoftwareDevDomainDriver implements DomainDriver {
     };
   }
 
-  private async recoverMergeConflict(input: ReleaseVerifiedItemInput, prNumber: number): Promise<void> {
+  private async recoverMergeConflict(
+    input: ReleaseVerifiedItemInput,
+    prNumber: number,
+    cause: unknown,
+    recoveryAttempt: number,
+    maxRecoveryAttempts: number,
+  ): Promise<void> {
     const branch = this.branch || String(input.releaseMetadata?.branch ?? "");
     const worktreePath = (this.worktreePath || (input.runtimeContext.worktree_path as string | undefined)) ?? `live://${this.kind}/${this.runId}`;
     const prompt = [
@@ -467,6 +507,13 @@ export class SoftwareDevDomainDriver implements DomainDriver {
         worktreePath,
         branch,
         expectedArtifactFields: ["branch", "commit_sha", "changed_files", "merge_conflict_recovery"],
+        artifactMetadata: {
+          baseBranch: this.baseBranch,
+          prNumber,
+          recoveryReason: retryableCauseSummary(cause),
+          recoveryAttempt,
+          maxRecoveryAttempts,
+        },
       }),
       "",
       "Recovery context:",
@@ -476,9 +523,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       "- Do not create a second PR.",
     ].join("\n");
     const implementation = await this.worker.runImplementation({
-      role_name: input.role.name,
-      role: input.role.definition,
-      timeout_ms: input.role.definition.timeout_seconds * 1000,
+      ...softwareDevWorkerRoleContext(input),
       issue_number: input.issue.number,
       issue_url: input.issue.sourceUrl,
       repo: this.repo,
@@ -505,19 +550,45 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       context: { ...input, stage: { name: "verification" } },
       worktreePath,
       branch: committed.branch,
-      expectedArtifactFields: ["pr_number", "evidence", "status", "merge_conflict_recovery"],
+      expectedArtifactFields: ["schema_version", "artifact_kind", "issue_number", "role", "status", "pr_number", "evidence", "browser_evidence", "merge_conflict_recovery"],
+      artifactMetadata: {
+        prNumber,
+        baseBranch: this.baseBranch,
+        recoveryReason: retryableCauseSummary(cause),
+        recoveryAttempt,
+        maxRecoveryAttempts,
+      },
     });
+    await this.runAndValidateVerification(input, {
+      prNumber,
+      prUrl,
+      branch: committed.branch,
+      commitSha: committed.commit_sha,
+    }, verificationPrompt);
+  }
+
+  private async runAndValidateVerification(
+    input: DomainDriverContext,
+    pullRequest: PullRequestResult,
+    prompt: string,
+  ): Promise<void> {
     const verification = await this.worker.runVerification({
-      role_name: input.role.name,
-      role: input.role.definition,
-      timeout_ms: input.role.definition.timeout_seconds * 1000,
-      pr_number: prNumber,
-      pr_url: prUrl,
+      ...softwareDevWorkerRoleContext(input),
+      pr_number: pullRequest.prNumber,
+      pr_url: pullRequest.prUrl,
       expected_fixture_path: this.fixturePath,
-      prompt: verificationPrompt,
+      worktree_path: (this.worktreePath || (input.runtimeContext.worktree_path as string | undefined)) ?? undefined,
+      prompt,
     });
-    validateWorkerOutput(this.kind, "verification", verification.final_response, this.metrics);
-    validateVerifierArtifactIfBrowserRequired(input, verification.final_response, this.metrics);
+    try {
+      validateWorkerOutput(this.kind, "verification", verification.final_response, this.metrics);
+      validateVerifierArtifactIfBrowserRequired(input, verification.final_response, this.metrics, {
+        pullRequest,
+        baseBranch: this.baseBranch,
+      });
+    } catch (error) {
+      throw attachPullRequestToError(error, pullRequest);
+    }
     this.metrics.software_dev_driver_shell_fallbacks += verification.shell_fallbacks;
     this.host.enqueue({
       rootSessionId: verification.root_session_id,
@@ -553,6 +624,17 @@ export function buildSoftwareDevPrompt(input: {
   worktreePath: string;
   branch: string;
   expectedArtifactFields: string[];
+  artifactMetadata?: {
+    prNumber?: number;
+    prUrl?: string;
+    branch?: string;
+    commitSha?: string;
+    baseBranch?: string;
+    mergeSha?: string;
+    recoveryReason?: string;
+    recoveryAttempt?: number;
+    maxRecoveryAttempts?: number;
+  };
 }): string {
   const template = typeof input.context.role.definition.prompt_template === "string"
     ? input.context.role.definition.prompt_template
@@ -566,6 +648,8 @@ export function buildSoftwareDevPrompt(input: {
       "Expected artifact fields: {{expected_artifact_fields}}",
     ].join("\n");
 
+  const expectedArtifactFields = canonicalArtifactFields(input.expectedArtifactFields);
+  const retryContext = retryContextInstructions(input);
   const rendered = template
     .replaceAll("{{issue_title}}", input.context.issue.title)
     .replaceAll("{{issue_body}}", input.context.issue.body)
@@ -573,16 +657,311 @@ export function buildSoftwareDevPrompt(input: {
     .replaceAll("{{role_name}}", input.context.role.name)
     .replaceAll("{{worktree_path}}", input.worktreePath)
     .replaceAll("{{branch}}", input.branch)
-    .replaceAll("{{expected_artifact_fields}}", input.expectedArtifactFields.join(", "));
+    .replaceAll("{{expected_artifact_fields}}", expectedArtifactFields.join(", "));
   return [
     rendered,
+    "",
+    ...retryContext,
+    ...(retryContext.length > 0 ? [""] : []),
+    ...artifactContractInstructions(input.expectedArtifactFields, input),
     "",
     "Production execution constraints:",
     "- Do not leave long-running foreground commands running. Do not run `npm run dev` as a foreground command.",
     "- Use build, unit, coverage, or Playwright commands that terminate.",
     "- If a dev server is required for browser tests, rely on the Playwright webServer config or start and stop it within the same command.",
+    "- Do not merge pull requests from this worker stage.",
+    "- Do not close GitHub issues from this worker stage.",
+    "- Do not change GitHub Project terminal fields from this worker stage.",
+    "- Only Northstar's release stage may merge PRs or close issues. Treat acceptance criteria mentioning merged PRs or closed issues as release-stage responsibilities.",
     "- Before final response, stop any server process you started and summarize the terminating verification commands you ran.",
   ].join("\n");
+}
+
+function softwareDevWorkerRoleContext(role: DomainDriverContext["role"]): SoftwareDevWorkerRoleContext {
+  return {
+    role_name: role.name,
+    role: role.definition,
+    timeout_ms: role.definition.timeout_seconds * 1000,
+  };
+}
+
+function canonicalArtifactFields(expectedArtifactFields: string[]): string[] {
+  if (expectedArtifactFields.includes("browser_evidence")) {
+    return [
+      "schema_version",
+      "artifact_kind",
+      "issue_number",
+      "role",
+      "status",
+      "observed_at",
+      "summary",
+      "retryable",
+      "pr_number",
+      "base_branch",
+      "gate_results",
+      "verifier",
+      "browser_required",
+      "browser_evidence",
+    ];
+  }
+  if (expectedArtifactFields.includes("changed_files")) {
+    return [
+      "schema_version",
+      "artifact_kind",
+      "issue_number",
+      "role",
+      "status",
+      "observed_at",
+      "summary",
+      "retryable",
+      "branch",
+      "base_branch",
+      "commit_sha",
+      "changed_files",
+      "commands_run",
+      "test_summary",
+      "self_check_summary",
+    ];
+  }
+  if (expectedArtifactFields.includes("merge_status") || expectedArtifactFields.includes("merged_sha")) {
+    return [
+      "schema_version",
+      "artifact_kind",
+      "issue_number",
+      "role",
+      "status",
+      "observed_at",
+      "summary",
+      "retryable",
+      "pr_number",
+      "merge_status",
+      "merged_sha",
+    ];
+  }
+  return expectedArtifactFields;
+}
+
+function retryContextInstructions(input: {
+  context: DomainDriverContext;
+  artifactMetadata?: {
+    prNumber?: number;
+    prUrl?: string;
+    branch?: string;
+    commitSha?: string;
+    recoveryReason?: string;
+    recoveryAttempt?: number;
+    maxRecoveryAttempts?: number;
+  };
+}): string[] {
+  const lines: string[] = [];
+  const recoveryReason = sanitizedString(input.artifactMetadata?.recoveryReason);
+  if (recoveryReason) lines.push(`- Recovery reason: ${recoveryReason}`);
+
+  const lastError = sanitizedString(input.context.runtimeContext.last_error);
+  if (lastError) lines.push(`- Previous failure: ${lastError}`);
+
+  const retryCount = numericRuntimeValue(input.context.runtimeContext.retry_count);
+  if (retryCount !== undefined) lines.push(`- Retry count: ${retryCount}`);
+
+  if (
+    input.artifactMetadata?.recoveryAttempt !== undefined
+    && input.artifactMetadata?.maxRecoveryAttempts !== undefined
+  ) {
+    lines.push(`- Recovery attempt: ${input.artifactMetadata.recoveryAttempt} of ${input.artifactMetadata.maxRecoveryAttempts}`);
+  }
+
+  const blockedBy = blockedBySummary(input.context.runtimeContext.blocked_by);
+  if (blockedBy) lines.push(`- Blocked by: ${blockedBy}`);
+
+  const pr = pullRequestPromptContext(input.context.runtimeContext, input.artifactMetadata);
+  if (pr) {
+    lines.push(`- Existing PR: #${pr.prNumber}${pr.prUrl ? ` ${pr.prUrl}` : ""}`);
+    if (pr.branch) lines.push(`- Existing PR branch: ${pr.branch}`);
+    if (pr.commitSha) lines.push(`- Existing PR head commit: ${pr.commitSha}`);
+  }
+
+  return lines.length > 0 ? ["Retry/recovery context:", ...lines] : [];
+}
+
+function sanitizedString(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return redactSecrets(value).trim();
+}
+
+function numericRuntimeValue(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function blockedBySummary(value: unknown): string {
+  if (Array.isArray(value)) return value.map(String).filter((item) => item.length > 0).join(", ");
+  return sanitizedString(value);
+}
+
+function pullRequestPromptContext(
+  runtimeContext: DomainDriverContext["runtimeContext"],
+  metadata?: {
+    prNumber?: number;
+    prUrl?: string;
+    branch?: string;
+    commitSha?: string;
+  },
+): { prNumber: number; prUrl?: string; branch?: string; commitSha?: string } | undefined {
+  const runtimePr = runtimeContext.pr;
+  const runtimeRecord = typeof runtimePr === "object" && runtimePr !== null && !Array.isArray(runtimePr)
+    ? runtimePr as Record<string, unknown>
+    : {};
+  const prNumber = metadata?.prNumber ?? numberField(runtimeRecord.prNumber);
+  if (!prNumber) return undefined;
+  return {
+    prNumber,
+    prUrl: metadata?.prUrl ?? stringField(runtimeRecord.prUrl),
+    branch: metadata?.branch ?? stringField(runtimeRecord.branch),
+    commitSha: metadata?.commitSha ?? stringField(runtimeRecord.commitSha ?? runtimeRecord.headCommit),
+  };
+}
+
+function numberField(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+function stringField(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? redactSecrets(value) : undefined;
+}
+
+function artifactContractInstructions(expectedArtifactFields: string[], input: {
+  context: DomainDriverContext;
+  branch: string;
+  artifactMetadata?: {
+    prNumber?: number;
+    prUrl?: string;
+    branch?: string;
+    commitSha?: string;
+    baseBranch?: string;
+    mergeSha?: string;
+    recoveryReason?: string;
+    recoveryAttempt?: number;
+    maxRecoveryAttempts?: number;
+  };
+}): string[] {
+  const issueNumber = input.context.issue.number;
+  const baseBranch = input.artifactMetadata?.baseBranch ?? baseBranchFromRuntimeContext(input.context.runtimeContext) ?? "main";
+  const prNumber = input.artifactMetadata?.prNumber ?? prNumberFromRuntimeContext(input.context.runtimeContext) ?? 1;
+  const mergeSha = input.artifactMetadata?.mergeSha ?? "0000000000000000000000000000000000000000";
+  if (expectedArtifactFields.includes("browser_evidence")) {
+    return [
+      "Final response contract:",
+      "- Return exactly one JSON object as the final response.",
+      "- Do not wrap the JSON in Markdown fences, prose, links, or file paths.",
+      "- Use only the canonical field names and allowed values shown below.",
+      "- Set artifact_kind to evidence_packet. Do not use artifact kind aliases.",
+      "- Allowed status values: pass, blocked, failed_retryable, failed_terminal.",
+      "- For status blocked or failed_retryable, set retryable to true. For pass or failed_terminal, set retryable to false.",
+      "- Do not set required numeric fields to null or strings.",
+      "- If browser acceptance is required, browser_evidence.ran must be true and browser_evidence.tests_passed must be a positive number.",
+      "Canonical verifier artifact JSON example:",
+      JSON.stringify({
+        schema_version: "1.0",
+        artifact_kind: "evidence_packet",
+        issue_number: issueNumber,
+        role: "pr_verifier",
+        status: "pass",
+        observed_at: "2026-06-02T00:00:00.000Z",
+        summary: "verification passed",
+        retryable: false,
+        pr_number: prNumber,
+        base_branch: baseBranch,
+        gate_results: [{ name: "npm test", status: "pass" }],
+        verifier: { role: "pr_verifier" },
+        browser_required: true,
+        browser_evidence: {
+          ran: true,
+          tests_passed: 1,
+          screenshots: ["evidence/browser.png"],
+        },
+      }, null, 2),
+    ];
+  }
+  if (expectedArtifactFields.includes("changed_files")) {
+    return [
+      "Final response contract:",
+      "- Return exactly one JSON object as the final response.",
+      "- Do not wrap the JSON in Markdown fences, prose, links, or file paths.",
+      "- Use only the canonical field names and allowed values shown below.",
+      "- Set artifact_kind to worker_result. Do not use artifact kind aliases.",
+      "- Allowed status values: success, blocked, failed_retryable, failed_terminal.",
+      "- For status blocked or failed_retryable, set retryable to true. For success or failed_terminal, set retryable to false.",
+      "- Do not set required numeric fields to null or strings.",
+      "Canonical implementation artifact JSON example:",
+      JSON.stringify({
+        schema_version: "1.0",
+        artifact_kind: "worker_result",
+        issue_number: issueNumber,
+        role: "issue_worker",
+        status: "success",
+        observed_at: "2026-06-02T00:00:00.000Z",
+        summary: "implementation complete",
+        retryable: false,
+        branch: input.branch,
+        base_branch: baseBranch,
+        commit_sha: "0000000000000000000000000000000000000000",
+        changed_files: ["src/example.ts"],
+        commands_run: [{ command: "npm test", status: "passed" }],
+        test_summary: { passed: true },
+        self_check_summary: "implementation verified",
+      }, null, 2),
+    ];
+  }
+  if (expectedArtifactFields.includes("merge_status") || expectedArtifactFields.includes("merged_sha")) {
+    return [
+      "Final response contract:",
+      "- Return exactly one JSON object as the final response.",
+      "- Do not wrap the JSON in Markdown fences, prose, links, or file paths.",
+      "- Use only the canonical field names and allowed values shown below.",
+      "- Set artifact_kind to release_result. Do not use artifact kind aliases.",
+      "- Allowed status values: success, blocked, failed_retryable, failed_terminal.",
+      "- For status blocked or failed_retryable, set retryable to true. For success or failed_terminal, set retryable to false.",
+      "- Do not set required numeric fields to null or strings.",
+      "- For status success, merge_status must be merged and merged_sha must be the merge commit SHA.",
+      "Canonical release artifact JSON example:",
+      JSON.stringify({
+        schema_version: "1.0",
+        artifact_kind: "release_result",
+        issue_number: issueNumber,
+        role: "release_worker",
+        status: "success",
+        observed_at: "2026-06-02T00:00:00.000Z",
+        summary: "release merged",
+        retryable: false,
+        pr_number: prNumber,
+        merge_status: "merged",
+        merged_sha: mergeSha,
+      }, null, 2),
+    ];
+  }
+  return [
+    "Final response contract:",
+    "- Return exactly one JSON object as the final response.",
+    "- Do not wrap the JSON in Markdown fences, prose, links, or file paths.",
+    `- Required fields: ${expectedArtifactFields.join(", ")}.`,
+  ];
+}
+
+function baseBranchFromRuntimeContext(runtimeContext: DomainDriverContext["runtimeContext"]): string | undefined {
+  const packet = runtimeContext.issue_packet;
+  if (typeof packet === "object" && packet !== null && !Array.isArray(packet)) {
+    const value = (packet as { base_branch?: unknown }).base_branch;
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  return undefined;
+}
+
+function prNumberFromRuntimeContext(runtimeContext: DomainDriverContext["runtimeContext"]): number | undefined {
+  const pr = runtimeContext.pr;
+  if (typeof pr === "object" && pr !== null && !Array.isArray(pr)) {
+    const value = (pr as { prNumber?: unknown }).prNumber;
+    if (typeof value === "number" && Number.isInteger(value) && value > 0) return value;
+  }
+  return undefined;
 }
 
 export function validateWorkerOutput(kind: string, role: string, finalResponse: string, metrics: SoftwareDevMetrics): void {
@@ -601,14 +980,13 @@ function validateVerifierArtifactIfBrowserRequired(
   context: DomainDriverContext,
   finalResponse: string,
   metrics: SoftwareDevMetrics,
+  options: { pullRequest?: PullRequestResult; baseBranch?: string } = {},
 ): void {
   if (!browserAcceptanceRequired(context)) return;
-  let artifact: unknown;
-  try {
-    artifact = JSON.parse(finalResponse);
-  } catch (error) {
+  const artifact = extractStructuredVerifierArtifact(finalResponse);
+  if (artifact === undefined) {
     metrics.software_dev_malformed_artifacts_rejected += 1;
-    throw new Error("browser acceptance requires a structured verifier evidence artifact", { cause: error });
+    throw new Error("browser acceptance requires a structured verifier evidence artifact");
   }
   if (typeof artifact !== "object" || artifact === null || Array.isArray(artifact)) {
     metrics.software_dev_malformed_artifacts_rejected += 1;
@@ -621,6 +999,33 @@ function validateVerifierArtifactIfBrowserRequired(
       metrics.software_dev_malformed_artifacts_rejected += 1;
     }
     throw error;
+  }
+}
+
+function attachPullRequestToError(error: unknown, pullRequest: PullRequestResult): VerifierArtifactErrorWithPullRequest {
+  if (error instanceof Error) {
+    (error as VerifierArtifactErrorWithPullRequest).pullRequest = pullRequest;
+    return error as VerifierArtifactErrorWithPullRequest;
+  }
+  const wrapped = new Error(String(error)) as VerifierArtifactErrorWithPullRequest;
+  wrapped.pullRequest = pullRequest;
+  return wrapped;
+}
+
+function extractStructuredVerifierArtifact(finalResponse: string): unknown {
+  const trimmed = finalResponse.trim();
+  if (trimmed.length === 0) return undefined;
+  const direct = parseJsonObject(trimmed);
+  if (direct !== undefined) return direct;
+
+  return undefined;
+}
+
+function parseJsonObject(value: string): unknown {
+  try {
+    return JSON.parse(value);
+  } catch {
+    return undefined;
   }
 }
 

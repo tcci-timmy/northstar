@@ -9,12 +9,14 @@ import {
 test("redacts token-shaped strings, authorization fields, and nested arrays", () => {
   const redacted = redactSecrets({
     message: "Bearer abcdefghijklmnopqrstuvwxyz",
+    openai: "sk-1234567890abcdef",
     nested: [{ github_token: "ghp_abcdefghijklmnop1234" }],
     safe: 42,
   });
 
   assert.deepEqual(redacted, {
     message: "[REDACTED]",
+    openai: "[REDACTED]",
     nested: [{ github_token: "[REDACTED]" }],
     safe: 42,
   });

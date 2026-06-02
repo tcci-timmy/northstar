@@ -172,6 +172,7 @@ export class GitHubSoftwareDevGateway implements SoftwareDevGitHubGateway {
 function classifyMergeError(status: number, text: string): PullRequestMergeErrorCode {
   if (status === 409) return "PR_MERGE_CONFLICT";
   if (status === 403) return "PR_MERGE_PERMISSION_DENIED";
+  if (status === 405 && /conflict|dirty|merge conflict|cannot be automatically merged/i.test(text)) return "PR_MERGE_CONFLICT";
   if (status === 405 && /not mergeable|mergeable state/i.test(text)) return "PR_NOT_MERGEABLE_YET";
   return "PR_MERGE_UNKNOWN_FAILURE";
 }
