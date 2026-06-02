@@ -1033,7 +1033,7 @@ test("run cycle projects ready issue blocked by quarantined dependency", async (
     assert.equal(store.listHistory("github:40").some((entry) => entry.event_type === "dependency_blocked"), true);
     assert.equal(projectSyncs.find((sync) => sync.issueNumber === 40)?.fields?.Status, "Blocked");
     assert.equal(projectSyncs.find((sync) => sync.issueNumber === 40)?.fields?.["Blocked By"], "sync_worktree, dependency:39:quarantined");
-    assert.deepEqual(issueProgress.find((sync) => sync.issueNumber === 40)?.blockedBy, ["dependency:39:quarantined"]);
+    assert.deepEqual(issueProgress.find((sync) => sync.issueNumber === 40)?.blockedBy, ["sync_worktree", "dependency:39:quarantined"]);
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });

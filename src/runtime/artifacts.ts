@@ -6,6 +6,7 @@ export type ArtifactKind = "worker_result" | "evidence_packet" | "release_result
 export type ArtifactStatus = "success" | "pass" | "blocked" | "failed_retryable" | "failed_terminal";
 
 export type ArtifactValidationErrorCode =
+  | "ARTIFACT_BINDING_MISMATCH"
   | "ARTIFACT_UNKNOWN_KIND"
   | "ARTIFACT_MISSING_FIELD"
   | "ARTIFACT_FIELD_TYPE"

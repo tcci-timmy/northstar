@@ -399,39 +399,44 @@ function applyChildArtifact(
   const childRun = childRuns.find((run) => run.child_run_id === event.child_run_id);
   if (shouldValidateChildArtifact(event)) {
     try {
+      validateExplicitChildArtifactBinding(event.payload ?? {}, {
+        issue_number: artifactIssueNumber(result.snapshot),
+        role: event.role ?? childRun?.role,
+        status: artifactStatusFromChildEvent(event),
+      });
       validateArtifactPayload({
         ...(event.payload ?? {}),
         schema_version: event.schema_version ?? event.payload?.schema_version ?? "1.0",
         artifact_kind: event.artifact_kind ?? event.payload?.artifact_kind,
         issue_number: artifactIssueNumber(result.snapshot),
         role: event.role ?? childRun?.role ?? event.payload?.role,
-        status: artifactStatusFromChildEvent(event.status),
+        status: artifactStatusFromChildEvent(event),
         observed_at: event.observed_at ?? event.payload?.observed_at ?? event.at,
         summary: event.summary ?? event.payload?.summary ?? "",
         retryable: event.retryable ?? (event.status === "blocked" || event.status === "failed_retryable"),
       }, workflow);
-      } catch (error) {
-        if (error instanceof ArtifactValidationError) {
-          result.history.push(artifactRejectionHistory(result.snapshot.issue_id, {
-            artifact_kind: event.artifact_kind ?? event.payload?.artifact_kind,
-            role: event.role ?? childRun?.role,
-            reason: error.code,
-            path: error.path,
-          }));
-          if (childRun) {
-            childRun.status = "failed_retryable";
-            childRun.last_seen_at = event.at;
-            childRun.artifact_history_id = event.artifact_history_id;
-          }
-          const stage = currentStage(result.snapshot, workflow);
-          const target = childTarget(stage, "failed_retryable");
-          if (target) {
-            applyTransitionTargetWithRetryBudget(result, workflow, stage, target, "failed_retryable");
-          }
-          return;
+    } catch (error) {
+      if (error instanceof ArtifactValidationError) {
+        result.history.push(artifactRejectionHistory(result.snapshot.issue_id, {
+          artifact_kind: event.artifact_kind ?? event.payload?.artifact_kind,
+          role: event.role ?? childRun?.role,
+          reason: error.code,
+          path: error.path,
+        }));
+        if (childRun) {
+          childRun.status = "failed_retryable";
+          childRun.last_seen_at = event.at;
+          childRun.artifact_history_id = event.artifact_history_id;
         }
-        throw error;
+        const stage = currentStage(result.snapshot, workflow);
+        const target = childTarget(stage, "failed_retryable");
+        if (target) {
+          applyTransitionTargetWithRetryBudget(result, workflow, stage, target, "failed_retryable");
+        }
+        return;
       }
+      throw error;
+    }
   }
 
   if (!childRun) {
@@ -457,6 +462,33 @@ function applyChildArtifact(
     ...(event.role === undefined ? {} : { role: event.role }),
     ...(event.summary === undefined ? {} : { summary: event.summary }),
   });
+}
+
+function validateExplicitChildArtifactBinding(
+  payload: Record<string, unknown>,
+  expected: { issue_number: number; role?: string; status: string },
+): void {
+  if ("issue_number" in payload && payload.issue_number !== expected.issue_number) {
+    throw new ArtifactValidationError(
+      "ARTIFACT_BINDING_MISMATCH",
+      "issue_number",
+      `issue_number must match runtime issue ${expected.issue_number}`,
+    );
+  }
+  if ("role" in payload && expected.role !== undefined && payload.role !== expected.role) {
+    throw new ArtifactValidationError(
+      "ARTIFACT_BINDING_MISMATCH",
+      "role",
+      `role must match runtime child role ${expected.role}`,
+    );
+  }
+  if ("status" in payload && payload.status !== expected.status) {
+    throw new ArtifactValidationError(
+      "ARTIFACT_BINDING_MISMATCH",
+      "status",
+      `status must match runtime child status ${expected.status}`,
+    );
+  }
 }
 
 function recordVerifierArtifactRecovered(
@@ -922,11 +954,15 @@ function childStatusFromArtifact(status: string) {
   return "failed";
 }
 
-function artifactStatusFromChildEvent(status: string) {
-  if (status === "succeeded") {
-    return "success";
+function artifactStatusFromChildEvent(event: Extract<RuntimeEvent, { type: "child_artifact" }>) {
+  if (event.status !== "succeeded") {
+    return event.status;
   }
-  return status;
+  const artifactKind = event.artifact_kind ?? event.payload?.artifact_kind;
+  if (artifactKind === "evidence_packet") {
+    return "pass";
+  }
+  return "success";
 }
 
 function shouldValidateChildArtifact(event: Extract<RuntimeEvent, { type: "child_artifact" }>): boolean {

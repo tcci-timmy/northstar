@@ -429,6 +429,67 @@ test("child artifact validation keeps runtime envelope fields canonical over wor
   assert.equal(result.history.some((entry) => entry.event_type === "child_artifact_received"), true);
 });
 
+test("child artifact validation rejects explicit payload issue mismatch", () => {
+  const result = applyRuntimeEvents(
+    newIssueSnapshot("github:42", {
+      lifecycle_state: "running",
+      stage_cursor: "implementation",
+      runtime_context_json: {
+        issue_packet: {
+          issue_number: "42",
+          title: "Reject mismatched artifact",
+          raw_text: "Acceptance: validate artifact binding",
+          source_url: "https://github.test/owner/repo/issues/42",
+        },
+        child_runs: [{
+          child_run_id: "child-42",
+          lease_id: "lease-42",
+          root_session_id: "root-42",
+          role: "issue_worker",
+          status: "running",
+          session_id: "session-42",
+          started_at: now,
+          last_seen_at: now,
+        }],
+      },
+    }),
+    workflow,
+    [{
+      type: "child_artifact",
+      child_run_id: "child-42",
+      role: "issue_worker",
+      artifact_kind: "worker_result",
+      status: "succeeded",
+      artifact_history_id: 1042,
+      at: now,
+      observed_at: now,
+      summary: "worker finished",
+      payload: {
+        schema_version: "1.0",
+        artifact_kind: "worker_result",
+        issue_number: 99,
+        role: "issue_worker",
+        status: "success",
+        observed_at: now,
+        summary: "wrong issue",
+        retryable: false,
+        branch: "northstar/issue-42",
+        base_branch: "main",
+        commit_sha: "head-42",
+        changed_files: ["README.md"],
+        commands_run: [{ command: "npm test", status: "passed" }],
+        test_summary: { status: "passed" },
+        self_check_summary: "npm test passed",
+      },
+    }],
+  );
+
+  assert.equal(result.snapshot.lifecycle_state, "running");
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
+  assert.equal(result.history.some((entry) => entry.event_type === "artifact_rejected"), true);
+  assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.status, "failed_retryable");
+});
+
 test("active lifecycle states are stable", () => {
   assert.deepEqual(activeLifecycleStates, ["claimed", "running", "verifying", "release_pending"]);
 });

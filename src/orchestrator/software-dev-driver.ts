@@ -282,6 +282,11 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       commit_sha: branch.commit_sha || implementationArtifact.commit_sha,
     };
     validateArtifactPayload(workerArtifact);
+    validateArtifactBinding(workerArtifact, this.metrics, {
+      issueNumber: input.issue.number,
+      baseBranch: this.baseBranch,
+      branch: branch.branch,
+    });
     const pullRequestInput = {
       title: `${this.runId} issue ${input.issue.number}`,
       head: branch.branch,
@@ -366,6 +371,10 @@ export class SoftwareDevDomainDriver implements DomainDriver {
     const artifact = parseCanonicalArtifact(implementation.final_response, this.metrics, {
       role: "implementation",
       expectedKind: "worker_result",
+    });
+    validateArtifactBinding(artifact, this.metrics, {
+      issueNumber: input.issue.number,
+      baseBranch: this.baseBranch,
     });
     this.metrics.software_dev_driver_shell_fallbacks += implementation.shell_fallbacks;
     this.host.enqueue({
@@ -557,6 +566,14 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       prompt,
     });
     validateWorkerOutput(this.kind, "implementation", implementation.final_response, this.metrics);
+    const artifact = parseCanonicalArtifact(implementation.final_response, this.metrics, {
+      role: "implementation",
+      expectedKind: "worker_result",
+    });
+    validateArtifactBinding(artifact, this.metrics, {
+      issueNumber: input.issue.number,
+      baseBranch: this.baseBranch,
+    });
     this.metrics.software_dev_driver_shell_fallbacks += implementation.shell_fallbacks;
     this.host.enqueue({
       rootSessionId: implementation.root_session_id,
@@ -615,10 +632,12 @@ export class SoftwareDevDomainDriver implements DomainDriver {
         role: "verification",
         expectedKind: "evidence_packet",
       });
-      validateVerifierArtifactIfBrowserRequired(input, artifact, this.metrics, {
-        pullRequest,
+      validateArtifactBinding(artifact, this.metrics, {
+        issueNumber: input.issue.number,
+        prNumber: pullRequest.prNumber,
         baseBranch: this.baseBranch,
       });
+      validateVerifierArtifactIfBrowserRequired(input, artifact, this.metrics);
       this.metrics.software_dev_driver_shell_fallbacks += verification.shell_fallbacks;
       this.host.enqueue({
         rootSessionId: verification.root_session_id,
@@ -1014,7 +1033,6 @@ function validateVerifierArtifactIfBrowserRequired(
   context: DomainDriverContext,
   artifact: Record<string, unknown>,
   metrics: SoftwareDevMetrics,
-  options: { pullRequest?: PullRequestResult; baseBranch?: string } = {},
 ): void {
   if (!browserAcceptanceRequired(context)) return;
   try {
@@ -1025,6 +1043,60 @@ function validateVerifierArtifactIfBrowserRequired(
     }
     throw error;
   }
+}
+
+function validateArtifactBinding(
+  artifact: Record<string, unknown>,
+  metrics: SoftwareDevMetrics,
+  expected: {
+    issueNumber?: number;
+    prNumber?: number;
+    baseBranch?: string;
+    branch?: string;
+  },
+): void {
+  if (expected.issueNumber !== undefined) {
+    requireNumberBinding(artifact, metrics, "issue_number", expected.issueNumber);
+  }
+  if (expected.prNumber !== undefined) {
+    requireNumberBinding(artifact, metrics, "pr_number", expected.prNumber);
+  }
+  if (expected.baseBranch !== undefined) {
+    requireStringBinding(artifact, metrics, "base_branch", expected.baseBranch);
+  }
+  if (expected.branch !== undefined) {
+    requireStringBinding(artifact, metrics, "branch", expected.branch);
+  }
+}
+
+function requireNumberBinding(
+  artifact: Record<string, unknown>,
+  metrics: SoftwareDevMetrics,
+  path: string,
+  expected: number,
+): void {
+  if (artifact[path] === expected) return;
+  metrics.software_dev_malformed_artifacts_rejected += 1;
+  throw new ArtifactValidationError(
+    "ARTIFACT_BINDING_MISMATCH",
+    path,
+    `${path} must match current execution context value ${expected}`,
+  );
+}
+
+function requireStringBinding(
+  artifact: Record<string, unknown>,
+  metrics: SoftwareDevMetrics,
+  path: string,
+  expected: string,
+): void {
+  if (artifact[path] === expected) return;
+  metrics.software_dev_malformed_artifacts_rejected += 1;
+  throw new ArtifactValidationError(
+    "ARTIFACT_BINDING_MISMATCH",
+    path,
+    `${path} must match current execution context value ${expected}`,
+  );
 }
 
 function parseCanonicalArtifact(

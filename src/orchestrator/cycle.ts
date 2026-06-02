@@ -1036,7 +1036,7 @@ async function syncIssueProgress(
   if (!observability) return;
   const issueNumber = issueNumberFromSnapshot(snapshot);
   if (!Number.isInteger(issueNumber) || issueNumber <= 0) return;
-  const blockedBy = dependencyBlockedByForSnapshot(snapshot);
+  const blockedBy = blockedByListForSnapshot(snapshot);
   await ignoreProjectionFailure(() => observability.trySyncIssueProgress({
     issueNumber,
     lifecycleState: snapshot.lifecycle_state,
@@ -1062,15 +1062,16 @@ async function syncIssueProgressRepair(
   if (!observability) return "skipped";
   const issueNumber = issueNumberFromSnapshot(snapshot);
   if (!Number.isInteger(issueNumber) || issueNumber <= 0) return "skipped";
+  const blockedBy = blockedByListForSnapshot(snapshot);
   try {
     const result = await observability.trySyncIssueProgress({
       issueNumber,
       lifecycleState: snapshot.lifecycle_state,
-      blockedBy: dependencyBlockedByForSnapshot(snapshot),
+      blockedBy,
       comment: `Northstar ${snapshot.lifecycle_state}: retry-sync repaired issue progress`,
       statusMarkdown: [
         `- lifecycle: ${snapshot.lifecycle_state}`,
-        ...(dependencyBlockedByForSnapshot(snapshot).length > 0 ? [`- blocked_by: ${dependencyBlockedByForSnapshot(snapshot).join(", ")}`] : []),
+        ...(blockedBy.length > 0 ? [`- blocked_by: ${blockedBy.join(", ")}`] : []),
         `- updated_at: ${now}`,
         `- issue_id: ${snapshot.issue_id}`,
       ].join("\n"),
@@ -2282,6 +2283,12 @@ function dependencyBlockedByForSnapshot(snapshot: IssueSnapshot): string[] {
   return blockedBy.map(String).filter((value) => value.startsWith("dependency:"));
 }
 
+function blockedByListForSnapshot(snapshot: IssueSnapshot): string[] {
+  const blockedBy = snapshot.runtime_context_json.blocked_by;
+  if (!Array.isArray(blockedBy)) return [];
+  return blockedBy.map(String).filter((value) => value.length > 0);
+}
+
 function addBlockedBy(value: unknown, blocker: string): string[] {
   const existing = Array.isArray(value) ? value.map(String) : [];
   return [...new Set([...existing, blocker])];
@@ -2432,8 +2439,9 @@ function retryCountForSnapshot(snapshot: IssueSnapshot): number {
 }
 
 function blockedByForSnapshot(snapshot: IssueSnapshot): string {
+  const blockedBy = blockedByListForSnapshot(snapshot);
+  if (blockedBy.length > 0) return blockedBy.join(", ");
   const value = snapshot.runtime_context_json.blocked_by;
-  if (Array.isArray(value)) return value.map(String).join(", ");
   return value === undefined || value === null ? "" : String(value);
 }
 

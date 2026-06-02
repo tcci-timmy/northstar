@@ -319,6 +319,27 @@ test("software-dev driver returns canonical worker and verifier artifacts from w
   assert.equal(pr.verifierArtifact?.pr_number, 17);
 });
 
+test("software-dev driver rejects implementation artifact for a different issue", async () => {
+  const metrics = emptyMetrics();
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-test",
+    github: new RecordingGitHub(),
+    worker: new MismatchedIssueImplementationWorker(),
+    host: new QueuedHostSessionBridge(),
+    metrics,
+  });
+
+  const prepared = await driver.prepareStage(domainContext({}));
+
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prepared.branch, changedFiles: ["fixture.json"] }),
+    /ARTIFACT_BINDING_MISMATCH at issue_number/,
+  );
+  assert.equal(metrics.software_dev_malformed_artifacts_rejected, 1);
+});
+
 test("software-dev driver rejects non-json implementation artifact output", async () => {
   const metrics = emptyMetrics();
   const driver = new SoftwareDevDomainDriver({
@@ -734,6 +755,30 @@ test("software-dev driver rejects verifier evidence PR number string", async () 
   );
 });
 
+test("software-dev driver rejects verifier evidence for a different PR", async () => {
+  const metrics = emptyMetrics();
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-browser-pr-number-mismatch",
+    github: new RecordingGitHub(),
+    worker: new BrowserAcceptanceWorker(true, { prNumber: 99 }),
+    host: new QueuedHostSessionBridge(),
+    metrics,
+  });
+
+  const context = domainContext({
+    runtimeContext: { browser_required: true },
+  });
+  const prepared = await driver.prepareStage(context);
+
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] }),
+    /ARTIFACT_BINDING_MISMATCH at pr_number/,
+  );
+  assert.equal(metrics.software_dev_malformed_artifacts_rejected, 1);
+});
+
 test("software-dev driver rejects verifier evidence missing envelope fields", async () => {
   const driver = new SoftwareDevDomainDriver({
     repo: "owner/repo",
@@ -928,6 +973,35 @@ test("software-dev release recovers merge conflict and reuses existing PR", asyn
   assert.equal(calls.filter((call) => call === "createOrReusePullRequest").length, 1);
   assert.equal(calls.filter((call) => call.startsWith("commit-push:northstar/issue-7-template-issue")).length, 2);
   assert.equal(calls.filter((call) => call === "verification-worker").length, 2);
+});
+
+test("software-dev merge conflict recovery rejects non-json implementation artifact", async () => {
+  const metrics = emptyMetrics();
+  const github = new MergeConflictThenSuccessGitHub();
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-conflict-artifact",
+    github,
+    worker: new NonJsonConflictRecoveryWorker(),
+    host: new QueuedHostSessionBridge(),
+    metrics,
+    worktree: {
+      prepareIssueWorktree: async () => ({ path: "/repo/.northstar/runtime/worktrees/issue-7-template-issue", branch: "northstar/issue-7-template-issue" }),
+      commitAndPush: async () => ({ commit_sha: "recovery-sha" }),
+    },
+  });
+
+  const prep = await driver.prepareStage(domainContext({}));
+  const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prep.branch, changedFiles: ["fixture.json"] });
+
+  await assert.rejects(
+    () => driver.releaseVerifiedItem({ ...domainContext({}), releaseMetadata: pr }),
+    /implementation worker must return a canonical JSON artifact/,
+  );
+  assert.equal(metrics.merge_conflicts_detected, 1);
+  assert.equal(metrics.merge_conflict_recovery_attempts, 1);
+  assert.equal(metrics.software_dev_malformed_artifacts_rejected, 1);
 });
 
 test("software-dev merge conflict recovery prompt includes conflict cause and attempt budget", async () => {
@@ -1287,7 +1361,7 @@ class RecordingWorker {
     };
   }
 
-  async runVerification(input: { prompt: string }) {
+  async runVerification(input: { prompt: string; pr_number?: number }) {
     this.calls?.push("verification-worker");
     this.verificationPrompt = input.prompt;
     return {
@@ -1303,7 +1377,7 @@ class RecordingWorker {
         observed_at: "2026-05-29T04:00:00.000Z",
         summary: "verification passed",
         retryable: false,
-        pr_number: 17,
+        pr_number: input.pr_number ?? 17,
         base_branch: "main",
         gate_results: [{ name: "npm test", status: "pass" }],
         verifier: { session_id: "verifier-1" },
@@ -1320,6 +1394,34 @@ class NonJsonImplementationWorker extends RecordingWorker {
       child_run_id: "child-implementation-1",
       session_id: "session-implementation-1",
       final_response: "implementation complete",
+      shell_fallbacks: 0 as const,
+    };
+  }
+}
+
+class MismatchedIssueImplementationWorker extends RecordingWorker {
+  override async runImplementation() {
+    const result = await super.runImplementation({ prompt: "" });
+    const artifact = JSON.parse(result.final_response) as Record<string, unknown>;
+    artifact.issue_number = 99;
+    return {
+      ...result,
+      final_response: JSON.stringify(artifact),
+    };
+  }
+}
+
+class NonJsonConflictRecoveryWorker extends RecordingWorker {
+  private implementationCalls = 0;
+
+  override async runImplementation(input: { prompt: string }) {
+    this.implementationCalls += 1;
+    if (this.implementationCalls === 1) return await super.runImplementation(input);
+    return {
+      root_session_id: "root-conflict-recovery",
+      child_run_id: "child-conflict-recovery",
+      session_id: "session-conflict-recovery",
+      final_response: "conflict fixed",
       shell_fallbacks: 0 as const,
     };
   }
