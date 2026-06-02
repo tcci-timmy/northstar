@@ -55,3 +55,4 @@ import "./orchestrator/worktree-cleanup.test.ts";
 import "./operator-dashboard/read-model.test.ts";
 import "./operator-dashboard/wizard.test.ts";
 import "./operator-dashboard/local-api.test.ts";
+import "./operator-dashboard/pi-web-extension.test.ts";
