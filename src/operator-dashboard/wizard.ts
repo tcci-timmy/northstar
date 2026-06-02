@@ -47,17 +47,18 @@ export function buildInitialWizardState(context: WizardContext): NorthstarWizard
 
 export function generateWizardCommandPlan(input: GenerateWizardCommandPlanInput): NorthstarCommandPlan {
   const mode = stringOption(input.options, "mode") ?? defaultModeForPhase(input.phase);
-  const planId = `${input.phase}:${mode}`;
+  const planId = commandPlanIdForInput(input, mode);
 
   if (input.phase === "setup") {
     return {
       id: planId,
       phase: "setup",
-      description: "Run Northstar doctor against the selected configuration.",
+      description: "Run Northstar setup doctor and review config, GitHub label, and Project viewer plans.",
       argv: ["node", "skills/northstar/scripts/doctor.mjs", "--config", input.configPath],
       expectedEffects: [
-        "Validate the runtime configuration before setup mutations.",
-        "Host adapter choices remain codex, opencode, and pi while preserving the selected dashboard option.",
+        "Read local, platform, git, GitHub, credential, CLI, and SDK availability.",
+        "No config, GitHub label, or GitHub Project mutation without separate confirmation.",
+        "Host adapter choices remain codex, opencode, and pi while preserving the selected adapter.",
       ],
       risk: "medium",
       requiresConfirmation: true,
@@ -69,9 +70,9 @@ export function generateWizardCommandPlan(input: GenerateWizardCommandPlanInput)
       return {
         id: planId,
         phase: "execute",
-        description: "Run one Northstar watch cycle.",
+        description: "Start Northstar watch mode for ready issues.",
         argv: ["node", "--run", "northstar", "--", "watch", "--config", input.configPath, "--max-cycles", "1", "--log-json"],
-        expectedEffects: [`Dispatch eligible Northstar workers through the configured host adapter ${input.hostAdapter}.`],
+        expectedEffects: [`Dispatch ready issues through the configured host adapter ${input.hostAdapter}.`],
         risk: "medium",
         requiresConfirmation: true,
       };
@@ -142,6 +143,15 @@ export function reduceWizardAction(state: NorthstarWizardState, request: WizardA
   }
 
   const phase = request.phase ?? state.currentPhase;
+  const mode = stringOption(request.options, "mode") ?? defaultModeForPhase(phase);
+  if (phase === "execute" && mode !== "watch" && stringOption({ issueId: request.issueId }, "issueId") === undefined) {
+    return {
+      ...state,
+      currentPhase: phase,
+      phases: updatePhaseBlockedWithBlocker(state.phases, phase, "GitHub issue id is required before generating an execute command plan."),
+    };
+  }
+
   const plan = generateWizardCommandPlan({
     phase,
     configPath: selectedString(state, "configPath"),
@@ -149,32 +159,33 @@ export function reduceWizardAction(state: NorthstarWizardState, request: WizardA
     issueId: request.issueId,
     options: request.options,
   });
-  const gates = plan.requiresConfirmation ? [confirmationGateForPlan(plan)] : [];
 
   if (phase === "plan" && stringOption(request.options, "mode") === "create_issues" && !selectedBoolean(state, "planIssuesCliAvailable")) {
+    const blockedPlan: NorthstarCommandPlan = { ...plan, argv: [] };
     const blockedGate: NorthstarConfirmationGate = {
-      id: `${plan.id}:blocked`,
+      id: "plan:create-issues:blocked",
       phase: "plan",
       title: "Plan issue creation blocked",
       reason: "The production northstar plan-issues CLI is not available; create_issues cannot mutate GitHub issues.",
-      commandPlanIds: [plan.id],
+      commandPlanIds: [blockedPlan.id],
       status: "open",
     };
     return {
       ...state,
       currentPhase: phase,
       phases: updatePhaseStatus(state.phases, phase, "blocked"),
-      commandPlans: [plan, ...state.commandPlans],
-      confirmationGates: [blockedGate, ...gates, ...state.confirmationGates],
+      commandPlans: upsertById(state.commandPlans, blockedPlan),
+      confirmationGates: upsertById(state.confirmationGates, blockedGate),
     };
   }
 
+  const gates = plan.requiresConfirmation ? [confirmationGateForPlan(plan)] : [];
   return {
     ...state,
     currentPhase: phase,
     phases: plan.requiresConfirmation ? updatePhaseStatus(state.phases, phase, "waiting_for_confirmation") : state.phases.map((item) => ({ ...item })),
-    commandPlans: [plan, ...state.commandPlans],
-    confirmationGates: [...gates, ...state.confirmationGates],
+    commandPlans: upsertById(state.commandPlans, plan),
+    confirmationGates: upsertManyById(state.confirmationGates, gates),
   };
 }
 
@@ -276,6 +287,31 @@ function updatePhaseStatus(
   });
 }
 
+function updatePhaseBlockedWithBlocker(
+  phases: NorthstarWizardPhaseState[],
+  phase: NorthstarWizardPhase,
+  blocker: string,
+): NorthstarWizardPhaseState[] {
+  return phases.map((item) => {
+    if (item.phase !== phase) {
+      return { ...item };
+    }
+    return {
+      ...item,
+      status: "blocked",
+      blockers: item.blockers.includes(blocker) ? item.blockers : [blocker, ...item.blockers],
+    };
+  });
+}
+
+function upsertById<T extends { id: string }>(items: T[], next: T): T[] {
+  return [next, ...items.filter((item) => item.id !== next.id)];
+}
+
+function upsertManyById<T extends { id: string }>(items: T[], nextItems: T[]): T[] {
+  return nextItems.reduce((current, item) => upsertById(current, item), items);
+}
+
 function confirmationGateForPlan(plan: NorthstarCommandPlan): NorthstarConfirmationGate {
   return {
     id: `${plan.id}:confirmation`,
@@ -285,6 +321,22 @@ function confirmationGateForPlan(plan: NorthstarCommandPlan): NorthstarConfirmat
     commandPlanIds: [plan.id],
     status: "open",
   };
+}
+
+function commandPlanIdForInput(input: GenerateWizardCommandPlanInput, mode: string): string {
+  if (input.phase === "setup") {
+    return "setup:doctor";
+  }
+  if (input.phase === "execute" && mode === "watch") {
+    return "execute:watch";
+  }
+  if (input.phase === "execute") {
+    return `execute:start:${issueNumberFromIssueId(input.issueId)}`;
+  }
+  if (input.phase === "plan" && mode === "create_issues") {
+    return "plan:create-issues";
+  }
+  return `${input.phase}:${mode}`;
 }
 
 function issueNumberFromIssueId(issueId: string | undefined): string {

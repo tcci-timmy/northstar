@@ -32,11 +32,47 @@ test("wizard setup plan preserves codex opencode and pi host adapter choices", (
     options: { selectedHostAdapter: "opencode" },
   });
 
+  assert.equal(plan.id, "setup:doctor");
   assert.equal(plan.phase, "setup");
   assert.equal(plan.risk, "medium");
   assert.equal(plan.requiresConfirmation, true);
   assert.deepEqual(plan.argv, ["node", "skills/northstar/scripts/doctor.mjs", "--config", "/repo/.northstar.yaml"]);
+  assert.equal(plan.description, "Run Northstar setup doctor and review config, GitHub label, and Project viewer plans.");
+  assert.match(plan.expectedEffects.join("\n"), /Read local, platform, git, GitHub, credential, CLI, and SDK availability/);
+  assert.match(plan.expectedEffects.join("\n"), /No config, GitHub label, or GitHub Project mutation without separate confirmation/);
   assert.match(plan.expectedEffects.join("\n"), /Host adapter choices remain codex, opencode, and pi/);
+});
+
+test("wizard command plan ids match implementation plan ids", () => {
+  const setup = generateWizardCommandPlan({
+    phase: "setup",
+    configPath: "/repo/.northstar.yaml",
+    hostAdapter: "codex",
+  });
+  const watch = generateWizardCommandPlan({
+    phase: "execute",
+    configPath: "/repo/.northstar.yaml",
+    hostAdapter: "opencode",
+    options: { mode: "watch" },
+  });
+  const singleIssue = generateWizardCommandPlan({
+    phase: "execute",
+    configPath: "/repo/.northstar.yaml",
+    hostAdapter: "pi",
+    issueId: "github:42",
+    options: { mode: "single_issue" },
+  });
+  const createIssues = generateWizardCommandPlan({
+    phase: "plan",
+    configPath: "/repo/.northstar.yaml",
+    hostAdapter: "codex",
+    options: { mode: "create_issues" },
+  });
+
+  assert.equal(setup.id, "setup:doctor");
+  assert.equal(watch.id, "execute:watch");
+  assert.equal(singleIssue.id, "execute:start:42");
+  assert.equal(createIssues.id, "plan:create-issues");
 });
 
 test("wizard create issues plan is blocked when production plan-issues cli is absent", () => {
@@ -59,8 +95,13 @@ test("wizard create issues plan is blocked when production plan-issues cli is ab
 
   assert.equal(next.phases.find((phase) => phase.phase === "plan")?.status, "blocked");
   assert.match(next.confirmationGates[0].reason, /production northstar plan-issues CLI is not available/);
+  assert.equal(next.confirmationGates[0].id, "plan:create-issues:blocked");
+  assert.equal(next.commandPlans[0].id, "plan:create-issues");
+  assert.deepEqual(next.commandPlans[0].argv, []);
   assert.equal(next.commandPlans[0].requiresConfirmation, true);
   assert.equal(next.commandPlans[0].risk, "high");
+  const normalGate = next.confirmationGates.find((gate) => gate.id === "plan:create-issues:confirmation");
+  assert.equal(normalGate, undefined);
 });
 
 test("wizard execute plan requires confirmation before dispatching workers", () => {
@@ -72,8 +113,71 @@ test("wizard execute plan requires confirmation before dispatching workers", () 
     options: { mode: "single_issue" },
   });
 
+  assert.equal(plan.id, "execute:start:42");
   assert.deepEqual(plan.argv, ["node", "--run", "northstar", "--", "start", "--config", "/repo/.northstar.yaml", "--issue", "42"]);
   assert.equal(plan.risk, "medium");
   assert.equal(plan.requiresConfirmation, true);
   assert.match(plan.expectedEffects.join("\n"), /Dispatch one Northstar worker through the configured host adapter pi/);
+});
+
+test("wizard watch plan describes ready issue dispatch through selected adapter", () => {
+  const plan = generateWizardCommandPlan({
+    phase: "execute",
+    configPath: "/repo/.northstar.yaml",
+    hostAdapter: "opencode",
+    options: { mode: "watch" },
+  });
+
+  assert.equal(plan.id, "execute:watch");
+  assert.equal(plan.description, "Start Northstar watch mode for ready issues.");
+  assert.deepEqual(plan.expectedEffects, ["Dispatch ready issues through the configured host adapter opencode."]);
+});
+
+test("wizard replaces duplicate setup command plans and gates by id", () => {
+  const state = buildInitialWizardState({
+    projectId: "northstar-test",
+    configPath: "/repo/.northstar.yaml",
+    hasConfig: false,
+    hostAdapter: "codex",
+    issueCount: 0,
+    activeIssueCount: 0,
+    hasRetryableFailures: false,
+    planIssuesCliAvailable: true,
+  });
+
+  const once = reduceWizardAction(state, {
+    action: "generate_command_plan",
+    phase: "setup",
+  });
+  const twice = reduceWizardAction(once, {
+    action: "generate_command_plan",
+    phase: "setup",
+  });
+
+  assert.equal(twice.commandPlans.filter((plan) => plan.id === "setup:doctor").length, 1);
+  assert.equal(twice.confirmationGates.filter((gate) => gate.id === "setup:doctor:confirmation").length, 1);
+});
+
+test("wizard reducer blocks execute single issue command generation when issue id is missing", () => {
+  const state = buildInitialWizardState({
+    projectId: "northstar-test",
+    configPath: "/repo/.northstar.yaml",
+    hasConfig: true,
+    hostAdapter: "codex",
+    issueCount: 1,
+    activeIssueCount: 0,
+    hasRetryableFailures: false,
+    planIssuesCliAvailable: true,
+  });
+
+  const next = reduceWizardAction(state, {
+    action: "generate_command_plan",
+    phase: "execute",
+    options: { mode: "single_issue" },
+  });
+
+  const execute = next.phases.find((phase) => phase.phase === "execute");
+  assert.equal(execute?.status, "blocked");
+  assert.match(execute?.blockers.join("\n") ?? "", /GitHub issue id is required/);
+  assert.deepEqual(next.commandPlans, []);
 });
