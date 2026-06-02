@@ -1,3 +1,4 @@
+import type { HostAdapterName } from "../config/schema.ts";
 import type { HistoryEntry, IssueSnapshot, LifecycleState } from "../types/control-plane.ts";
 
 export const northstarWizardPhases = ["plan", "setup", "execute", "monitor", "recovery", "report"] as const;
@@ -16,7 +17,7 @@ export interface NorthstarProjectSummary {
   name: string;
   root: string;
   repo: string;
-  hostAdapter: "codex" | "opencode" | "pi";
+  hostAdapter: HostAdapterName;
   configPath: string;
   runtimeDbPath: string;
 }
@@ -37,7 +38,7 @@ export interface NorthstarBoardCard {
   title: string;
   lifecycle: LifecycleState;
   currentStage: string | null;
-  latestHostAdapter: "codex" | "opencode" | "pi" | null;
+  latestHostAdapter: HostAdapterName | null;
   dependencyCount: number;
   blocked: boolean;
   prUrl: string | null;
@@ -71,7 +72,7 @@ export interface NorthstarRunEvent {
 }
 
 export interface NorthstarSessionLink {
-  host: "pi" | "codex" | "opencode";
+  host: HostAdapterName;
   rootSessionId: string;
   childRunId: string;
   sessionId: string;

@@ -64,7 +64,12 @@ export class SqliteControlPlaneStore {
       FROM issues
       ORDER BY
         CASE
-          WHEN id LIKE 'github:%' THEN CAST(SUBSTR(id, 8) AS INTEGER)
+          WHEN id LIKE 'github:%' AND SUBSTR(id, 8) GLOB '[0-9]*' AND SUBSTR(id, 8) NOT GLOB '*[^0-9]*' THEN 0
+          ELSE 1
+        END,
+        CASE
+          WHEN id LIKE 'github:%' AND SUBSTR(id, 8) GLOB '[0-9]*' AND SUBSTR(id, 8) NOT GLOB '*[^0-9]*'
+            THEN CAST(SUBSTR(id, 8) AS INTEGER)
           ELSE NULL
         END,
         id

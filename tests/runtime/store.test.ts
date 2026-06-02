@@ -194,11 +194,14 @@ test("dashboard issue listing returns every snapshot in stable issue order", asy
   const { store, cleanup } = await createTempStore();
   try {
     store.createIssue(newIssueSnapshot("github:2", { lifecycle_state: "running" }));
-    store.createIssue(newIssueSnapshot("github:1", { lifecycle_state: "ready" }));
+    store.createIssue(newIssueSnapshot("github:10", { lifecycle_state: "ready" }));
+    store.createIssue(newIssueSnapshot("github:abc", { lifecycle_state: "ready" }));
+    store.createIssue(newIssueSnapshot("github:1abc", { lifecycle_state: "ready" }));
+    store.createIssue(newIssueSnapshot("local:a", { lifecycle_state: "ready" }));
 
     assert.deepEqual(
       store.listIssues().map((issue) => issue.issue_id),
-      ["github:1", "github:2"],
+      ["github:2", "github:10", "github:1abc", "github:abc", "local:a"],
     );
   } finally {
     store.close();
