@@ -1039,10 +1039,23 @@ async function repairRuntimeInvariantsBeforeScheduling(input: {
 }): Promise<boolean> {
   let repaired = false;
   for (const snapshot of input.snapshots) {
-    const result = repairSnapshot(snapshot, input.now);
+    const result = repairSnapshot(snapshot, input.now, input.workflow);
     if (result.history.length === 0) continue;
 
     input.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, result.history, result.snapshot);
+    if (input.progress) {
+      const actions = result.history
+        .filter((entry) => entry.event_type === "admin_action")
+        .map((entry) => entry.payload.action)
+        .filter((action) => typeof action === "string");
+      await input.progress({
+        event: "runtime_invariant_repair",
+        issue_id: snapshot.issue_id,
+        issue_number: issueNumberFromSnapshot(snapshot),
+        lifecycle_state: result.snapshot.lifecycle_state,
+        status: actions.join(","),
+      });
+    }
     repaired = true;
     await syncIssueProgress(input.observability, result.snapshot, input.now, "Runtime invariant repair applied");
     await syncProjectProjection(input.observability, input.metrics, input.store, result.snapshot, input.workflow, input.projectId, {

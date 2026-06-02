@@ -1578,6 +1578,54 @@ test("run cycle repairs expired active owner lease before worker reconciliation"
   }
 });
 
+test("run cycle repairs running issue missing expected child run", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-missing-child-run-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ issueNumber: number; lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    const snapshot = runningIssueSnapshot(60);
+    snapshot.runtime_context_json.child_runs = [];
+    store.createIssue(snapshot);
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new ThrowingDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:20:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+    });
+
+    const cycle = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    const repaired = store.getIssue("github:60");
+    const history = store.listHistory("github:60");
+
+    assert.equal(repaired.lifecycle_state, "quarantined");
+    assert.equal(repaired.runtime_context_json.owner_lease, undefined);
+    assert.equal(repaired.current_session_id, undefined);
+    assert.equal(cycle.effectsStarted, 0);
+    assert.equal(history.some((entry) =>
+      entry.event_type === "admin_action" &&
+      entry.payload.action === "quarantine_active_issue_missing_child_run"
+    ), true);
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "quarantined");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("production orchestrator heartbeats all active owner leases while worker reconciliation is in flight", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-watch-worker-heartbeat-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));

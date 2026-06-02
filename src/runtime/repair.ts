@@ -1,7 +1,12 @@
 import type { HistoryEntry, IssueSnapshot } from "../types/control-plane.ts";
 import { activeLifecycleStates, inspectInvariantViolations, normalizeTerminalRuntime } from "./state-machine.ts";
+import type { WorkflowDefinition } from "../types/workflow.ts";
 
-export function repairSnapshot(snapshot: IssueSnapshot, now: string): { snapshot: IssueSnapshot; history: HistoryEntry[] } {
+export function repairSnapshot(
+  snapshot: IssueSnapshot,
+  now: string,
+  workflow?: WorkflowDefinition,
+): { snapshot: IssueSnapshot; history: HistoryEntry[] } {
   const next = structuredClone(snapshot) as IssueSnapshot;
   const history: HistoryEntry[] = [];
 
@@ -16,6 +21,14 @@ export function repairSnapshot(snapshot: IssueSnapshot, now: string): { snapshot
 
   if (clearVerifiedStaleSessionProjection(next)) {
     history.push(adminAction("clear_verified_stale_session_projection"));
+  }
+
+  if (hasMissingExpectedActiveChildRun(next, workflow)) {
+    next.lifecycle_state = "quarantined";
+    normalizeTerminalRuntime(next);
+    delete next.current_session_id;
+    delete next.runtime_context_json.owner_lease;
+    history.push(adminAction("quarantine_active_issue_missing_child_run"));
   }
 
   const violations = inspectInvariantViolations(next, now);
@@ -34,6 +47,35 @@ export function repairSnapshot(snapshot: IssueSnapshot, now: string): { snapshot
   }
 
   return { snapshot: next, history };
+}
+
+function hasMissingExpectedActiveChildRun(
+  snapshot: IssueSnapshot,
+  workflow?: WorkflowDefinition,
+): boolean {
+  if (!["running", "verifying"].includes(snapshot.lifecycle_state)) {
+    return false;
+  }
+
+  const childRuns = snapshot.runtime_context_json.child_runs ?? [];
+  if (!workflow) {
+    return childRuns.length === 0;
+  }
+
+  const stageName = stageNameForSnapshot(snapshot, workflow);
+  const expectedRole = roleNameForStage(workflow, stageName);
+  if (!expectedRole) return true;
+  const expectedRun = childRuns.find((run) => run.role === expectedRole);
+  return expectedRun === undefined || (expectedRun.status !== "running" && expectedRun.status !== "queued");
+}
+
+function stageNameForSnapshot(snapshot: IssueSnapshot, workflow: WorkflowDefinition): string {
+  return snapshot.runtime_context_json.stage_cursor ?? Object.keys(workflow.stages)[0];
+}
+
+function roleNameForStage(workflow: WorkflowDefinition, stageName: string): string | undefined {
+  const stage = workflow.stages[stageName];
+  return stage?.role;
 }
 
 function clearVerifiedStaleSessionProjection(snapshot: IssueSnapshot): boolean {

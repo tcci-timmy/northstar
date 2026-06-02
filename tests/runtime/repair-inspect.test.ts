@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { inspectSnapshot } from "../../src/runtime/inspect.ts";
 import { repairSnapshot } from "../../src/runtime/repair.ts";
 import { createOwnerLease, newIssueSnapshot } from "../../src/runtime/state-machine.ts";
+import { loadWorkflow } from "../../src/types/workflow.ts";
 
 const now = "2026-05-29T03:00:00.000Z";
 const lease = createOwnerLease({
@@ -12,6 +13,7 @@ const lease = createOwnerLease({
   now,
   ttl_seconds: 180,
 });
+const workflow = loadWorkflow("tests/fixtures/workflows/issue-to-pr-release.yaml");
 
 test("repair quarantines active issue without valid owner lease", () => {
   const repaired = repairSnapshot(newIssueSnapshot("repair-1", { lifecycle_state: "running" }), now);
@@ -131,6 +133,49 @@ test("vocab1 issue 64 style release/local-sync failure preserves completed", () 
   }), now);
 
   assert.equal(repaired.snapshot.lifecycle_state, "completed");
+});
+
+test("repair quarantines running issue missing expected child run", () => {
+  const repaired = repairSnapshot(newIssueSnapshot("repair-missing-child-1", {
+    lifecycle_state: "running",
+    current_session_id: "root-missing",
+    owner_lease: { ...lease, lease_id: "lease-missing", root_session_id: "root-missing" },
+    stage_cursor: "implementation",
+    child_runs: [],
+  }), now, workflow);
+
+  assert.equal(repaired.snapshot.lifecycle_state, "quarantined");
+  assert.equal(repaired.snapshot.runtime_context_json.owner_lease, undefined);
+  assert.equal(repaired.snapshot.current_session_id, undefined);
+  assert.equal(
+    repaired.history.some((entry) => entry.payload.action === "quarantine_active_issue_missing_child_run"),
+    true,
+  );
+});
+
+test("repair quarantines running issue with wrong stage child", () => {
+  const repaired = repairSnapshot(newIssueSnapshot("repair-missing-child-2", {
+    lifecycle_state: "running",
+    current_session_id: "root-impl",
+    owner_lease: { ...lease, lease_id: "lease-wrong", root_session_id: "root-impl" },
+    stage_cursor: "implementation",
+    child_runs: [{
+      child_run_id: "child-verifier",
+      lease_id: "lease-wrong",
+      root_session_id: "root-impl",
+      role: "pr_verifier",
+      status: "running",
+      session_id: "session-verifier",
+      started_at: now,
+      last_seen_at: now,
+    }],
+  }), now, workflow);
+
+  assert.equal(repaired.snapshot.lifecycle_state, "quarantined");
+  assert.equal(
+    repaired.history.some((entry) => entry.payload.action === "quarantine_active_issue_missing_child_run"),
+    true,
+  );
 });
 
 test("inspect separates lifecycle, lease, child runs, and projection sync", () => {
