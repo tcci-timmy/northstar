@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { inspectSnapshot } from "../../src/runtime/inspect.ts";
-import { repairSnapshot } from "../../src/runtime/repair.ts";
+import { releaseActiveRuntimeOwnership, repairSnapshot } from "../../src/runtime/repair.ts";
 import { createOwnerLease, newIssueSnapshot } from "../../src/runtime/state-machine.ts";
 import { loadWorkflow } from "../../src/types/workflow.ts";
 
@@ -21,6 +21,23 @@ test("repair releases active issue without valid owner lease back to ready", () 
   assert.equal(repaired.snapshot.lifecycle_state, "ready");
   assert.equal(repaired.history[0].event_type, "admin_action");
   assert.equal(repaired.history[0].payload.action, "release_active_runtime_ownership");
+});
+
+test("runtime ownership release removes only host liveness blocker", () => {
+  const released = releaseActiveRuntimeOwnership(newIssueSnapshot("repair-host-blocker-1", {
+    lifecycle_state: "running",
+    current_session_id: "root-1",
+    owner_lease: lease,
+    runtime_context_json: {
+      blocked_by: ["host_liveness", "dependency:39:quarantined"],
+      last_error: "host liveness lost",
+    },
+  }), workflow, {
+    now,
+    reasonCode: "host_liveness_lost",
+  });
+
+  assert.deepEqual(released.snapshot.runtime_context_json.blocked_by, ["dependency:39:quarantined"]);
 });
 
 test("repair clears terminal stale session projections", () => {

@@ -10,11 +10,11 @@ import { SqliteControlPlaneStore } from "../runtime/store.ts";
 import type { HistoryEntry, IssueSnapshot, RuntimeContext } from "../types/control-plane.ts";
 import type { HostAdapter } from "../types/host.ts";
 import { loadWorkflow, type RoleDefinition, type WorkflowDefinition } from "../types/workflow.ts";
-import type { DomainDriverContext, PullRequestResult, ReleaseSyncWorktreeResult } from "./domain-driver.ts";
+import type { DomainDriverContext, PullRequestResult, ReleaseResult, ReleaseSyncWorktreeResult } from "./domain-driver.ts";
 import type { DomainDriver } from "./domain-driver.ts";
 import { parseIssueDependencyMetadata } from "./dependencies.ts";
 import { dispatchStageRoot } from "./host-dispatch.ts";
-import { claimAndStartRelease, claimAndStartStage, submitConfirmedRelease, submitExternalMerge, submitPullRequestRecorded, submitSyncWorktreeRefreshResult, submitVerifierArtifact, submitWorkerArtifact } from "./issue-flow.ts";
+import { claimAndStartRelease, claimAndStartStage, submitChildArtifactPayload, submitConfirmedRelease, submitExternalMerge, submitPullRequestRecorded, submitSyncWorktreeRefreshResult, submitVerifierArtifact, submitWorkerArtifact } from "./issue-flow.ts";
 import { inspectIssueSnapshot } from "./inspect.ts";
 import { emptyManualCliMetrics } from "./metrics.ts";
 import { resolveProductionWorkflowPath } from "./workflow-path.ts";
@@ -369,18 +369,27 @@ export function createProductionOrchestrator(options: {
       snapshot = result.snapshot;
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, snapshot);
 
-      result = submitWorkerArtifact({
-        snapshot,
-        workflow,
-        childRunId: implementationChild.child_run_id,
-        artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
-        roleName: implementationRoleName,
-        artifactKind: implementationRole.artifact ?? "worker_result",
-        branch: pr.branch,
-        commitSha: pr.commitSha,
-        changedFiles: ["northstar-orchestrator-smoke.txt"],
-        now: options.now(),
-      });
+      result = pr.workerArtifact
+        ? submitChildArtifactPayload({
+            snapshot,
+            workflow,
+            childRunId: implementationChild.child_run_id,
+            artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
+            artifact: pr.workerArtifact,
+            now: options.now(),
+          })
+        : submitWorkerArtifact({
+            snapshot,
+            workflow,
+            childRunId: implementationChild.child_run_id,
+            artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
+            roleName: implementationRoleName,
+            artifactKind: implementationRole.artifact ?? "worker_result",
+            branch: pr.branch,
+            commitSha: pr.commitSha,
+            changedFiles: ["northstar-orchestrator-smoke.txt"],
+            now: options.now(),
+          });
       snapshot = result.snapshot;
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, snapshot);
       await syncIssueProgress(options.observability, snapshot, options.now(), `Pull request ready: ${pr.prUrl}`);
@@ -419,16 +428,25 @@ export function createProductionOrchestrator(options: {
       manual.manual_cli_root_sessions_started += 1;
       manual.manual_cli_child_runs_started += 1;
 
-      result = submitVerifierArtifact({
-        snapshot,
-        workflow,
-        childRunId: dispatch.childRun.child_run_id,
-        artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
-        roleName: verificationRoleName,
-        artifactKind: verificationRole.artifact ?? "evidence_packet",
-        prNumber: pr.prNumber,
-        now: options.now(),
-      });
+      result = pr.verifierArtifact
+        ? submitChildArtifactPayload({
+            snapshot,
+            workflow,
+            childRunId: dispatch.childRun.child_run_id,
+            artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
+            artifact: pr.verifierArtifact,
+            now: options.now(),
+          })
+        : submitVerifierArtifact({
+            snapshot,
+            workflow,
+            childRunId: dispatch.childRun.child_run_id,
+            artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
+            roleName: verificationRoleName,
+            artifactKind: verificationRole.artifact ?? "evidence_packet",
+            prNumber: pr.prNumber,
+            now: options.now(),
+          });
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
       await syncIssueProgress(options.observability, result.snapshot, options.now(), `Verification passed for PR #${pr.prNumber}`);
       await syncPrProgress(options.observability, {
@@ -523,6 +541,22 @@ export function createProductionOrchestrator(options: {
           progress: options.progress,
         });
         return { next_action: "verifier_artifact_rejected", issue: rejected.snapshot };
+      }
+
+      const releasePullRequest = pullRequestFromReleaseResult(release);
+      if (releasePullRequest &&
+        (releasePullRequest.prUrl !== currentPr.prUrl || releasePullRequest.commitSha !== currentPr.commitSha || releasePullRequest.branch !== currentPr.branch)) {
+        const refreshed = submitPullRequestRecorded({
+          snapshot,
+          workflow,
+          prNumber: releasePullRequest.prNumber,
+          prUrl: releasePullRequest.prUrl,
+          branch: releasePullRequest.branch,
+          commitSha: releasePullRequest.commitSha,
+          now: options.now(),
+        });
+        snapshot = refreshed.snapshot;
+        options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, refreshed.history, snapshot);
       }
 
       let refreshedPullRequest: PullRequestResult | undefined;
@@ -1939,7 +1973,7 @@ function recoverableDispatchBlockedResult(input: {
   snapshot.runtime_context_json = {
     ...snapshot.runtime_context_json,
     last_error: message,
-    blocked_by: ["sync_worktree"],
+    blocked_by: addBlockedBy(snapshot.runtime_context_json.blocked_by, "sync_worktree"),
     recoverable: true,
     blocked_error_code: code,
   };
@@ -1978,7 +2012,12 @@ function verifierArtifactRejectedResult(input: {
     last_error: message,
     recoverable: true,
   };
-  delete result.snapshot.runtime_context_json.blocked_by;
+  const blockedBy = removeBlockedBy(result.snapshot.runtime_context_json.blocked_by, "verifier_artifact");
+  if (blockedBy.length > 0) {
+    result.snapshot.runtime_context_json.blocked_by = blockedBy;
+  } else {
+    delete result.snapshot.runtime_context_json.blocked_by;
+  }
   result.history.push({
     event_type: "verifier_artifact_rejected",
     payload: {
@@ -2009,6 +2048,19 @@ function pullRequestFromError(error: unknown): {
     prUrl: record.prUrl,
     branch: record.branch,
     commitSha: record.commitSha,
+  };
+}
+
+function pullRequestFromReleaseResult(release: ReleaseResult): PullRequestResult | undefined {
+  if (typeof release.prNumber !== "number" || !Number.isInteger(release.prNumber)) return undefined;
+  if (typeof release.prUrl !== "string" || release.prUrl.length === 0) return undefined;
+  if (typeof release.branch !== "string" || release.branch.length === 0) return undefined;
+  if (typeof release.commitSha !== "string" || release.commitSha.length === 0) return undefined;
+  return {
+    prNumber: release.prNumber,
+    prUrl: release.prUrl,
+    branch: release.branch,
+    commitSha: release.commitSha,
   };
 }
 
@@ -2181,7 +2233,7 @@ function dependencyBlockedResult(input: {
     ...input.snapshot,
     runtime_context_json: {
       ...input.snapshot.runtime_context_json,
-      blocked_by: input.blockedBy,
+      blocked_by: mergeDependencyBlockedBy(input.snapshot.runtime_context_json.blocked_by, input.blockedBy),
       last_error: input.lastError,
     },
   };
@@ -2228,6 +2280,23 @@ function dependencyBlockedByForSnapshot(snapshot: IssueSnapshot): string[] {
   const blockedBy = snapshot.runtime_context_json.blocked_by;
   if (!Array.isArray(blockedBy)) return [];
   return blockedBy.map(String).filter((value) => value.startsWith("dependency:"));
+}
+
+function addBlockedBy(value: unknown, blocker: string): string[] {
+  const existing = Array.isArray(value) ? value.map(String) : [];
+  return [...new Set([...existing, blocker])];
+}
+
+function removeBlockedBy(value: unknown, blocker: string): string[] {
+  const existing = Array.isArray(value) ? value.map(String) : [];
+  return existing.filter((entry) => entry !== blocker);
+}
+
+function mergeDependencyBlockedBy(value: unknown, dependencyBlockers: string[]): string[] {
+  const existing = Array.isArray(value)
+    ? value.map(String).filter((entry) => !entry.startsWith("dependency:"))
+    : [];
+  return [...new Set([...existing, ...dependencyBlockers])];
 }
 
 function recoverableBlockedByForSnapshot(snapshot: IssueSnapshot): string[] {

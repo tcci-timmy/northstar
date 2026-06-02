@@ -338,7 +338,7 @@ test("child artifact submission records artifact history id on the child run", (
   assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.artifact_history_id, 42);
 });
 
-test("invalid child artifact records artifact rejection without advancing lifecycle", () => {
+test("invalid child artifact records rejection and applies retryable workflow transition", () => {
   const result = applyRuntimeEvents(
     newIssueSnapshot("artifact-reject-1", {
       lifecycle_state: "running",
@@ -369,8 +369,10 @@ test("invalid child artifact records artifact rejection without advancing lifecy
   );
 
   assert.equal(result.snapshot.lifecycle_state, "running");
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
   assert.equal(result.history.some((entry) => entry.event_type === "artifact_rejected"), true);
-  assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.status, "running");
+  assert.equal(result.history.some((entry) => entry.event_type === "retry_scheduled"), true);
+  assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.status, "failed_retryable");
 });
 
 test("child artifact validation keeps runtime envelope fields canonical over worker payload aliases", () => {
@@ -828,6 +830,51 @@ test("release result records failed sync worktree refresh as recoverable audit w
   assert.equal(result.snapshot.runtime_context_json.last_error, "sync worktree HEAD stale-main does not match merged main merge-sync-2");
   assert.deepEqual(result.snapshot.runtime_context_json.blocked_by, ["sync_worktree"]);
   assert.equal(result.history.some((entry) => entry.event_type === "sync_worktree_refresh_failed"), true);
+});
+
+test("sync worktree refresh blocker does not overwrite unrelated blockers", () => {
+  const failed = applyRuntimeEvents(
+    newIssueSnapshot("sync-worktree-blocker-merge-1", {
+      lifecycle_state: "completed",
+      runtime_context_json: {
+        blocked_by: ["operator"],
+        last_error: "operator review pending",
+      },
+    }),
+    workflow,
+    [{
+      type: "sync_worktree_refresh_result",
+      at: now,
+      sync_worktree: {
+        status: "failed",
+        path: "/repo/.northstar/runtime/sync-worktrees/main",
+        head_commit: "stale-main",
+        expected_commit: "merge-sync-2",
+        code: "SYNC_WORKTREE_HEAD_MISMATCH",
+        last_error: "sync worktree HEAD stale-main does not match merged main merge-sync-2",
+        retryable: true,
+      },
+    }],
+  );
+
+  assert.deepEqual(failed.snapshot.runtime_context_json.blocked_by, ["operator", "sync_worktree"]);
+
+  const synced = applyRuntimeEvents(
+    failed.snapshot,
+    workflow,
+    [{
+      type: "sync_worktree_refresh_result",
+      at: now,
+      sync_worktree: {
+        status: "synced",
+        path: "/repo/.northstar/runtime/sync-worktrees/main",
+        head_commit: "merge-sync-2",
+        expected_commit: "merge-sync-2",
+      },
+    }],
+  );
+
+  assert.deepEqual(synced.snapshot.runtime_context_json.blocked_by, ["operator"]);
 });
 
 test("release result records skipped sync worktree refresh audit after completion", () => {

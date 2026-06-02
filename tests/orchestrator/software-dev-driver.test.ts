@@ -219,6 +219,29 @@ test("software-dev driver prepares before dispatch and runs implementation durin
   assert.match(worker.implementationPrompt, /Template issue/);
 });
 
+test("queued host bridge reports missing liveness for unknown sessions", () => {
+  const host = new QueuedHostSessionBridge();
+
+  assert.equal(host.readRootStatus("unknown-root").status, "missing");
+  assert.equal(host.readChildStatus("unknown-child").status, "missing");
+
+  const root = host.startRootSession({
+    issue_id: "github:7",
+    role_name: "issue_worker",
+    role: domainContext({}).role.definition,
+  });
+  const child = host.startBackgroundChild({
+    issue_id: "github:7",
+    lease_id: "lease-1",
+    root_session_id: root.root_session_id,
+    role_name: "issue_worker",
+    role: domainContext({}).role.definition,
+  });
+
+  assert.equal(host.readRootStatus(root.root_session_id).status, "live");
+  assert.equal(host.readChildStatus(child.child_run_id).status, "running");
+});
+
 test("software-dev driver preserves prepared safe branch when orchestrator passes generic issue branch", async () => {
   const github = new RecordingGitHub();
   const driver = new SoftwareDevDomainDriver({
@@ -268,6 +291,53 @@ test("software-dev driver prepares real issue worktree and commits pushed branch
   await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prep.branch, changedFiles: ["fixture.json"] });
 
   assert.deepEqual(calls, ["prepare-worktree", "implementation-worker", "commit-push", "createPullRequest", "verification-worker"]);
+});
+
+test("software-dev driver returns canonical worker and verifier artifacts from worker responses", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-test",
+    github: new RecordingGitHub(),
+    worker: new RecordingWorker(),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+    baseBranch: "main",
+    worktree: {
+      prepareIssueWorktree: async () => ({ path: "/repo/.northstar/runtime/worktrees/issue-7-template-issue", branch: "northstar/issue-7-template-issue" }),
+      commitAndPush: async () => ({ commit_sha: "commit-from-worktree" }),
+    },
+  });
+
+  const prepared = await driver.prepareStage(domainContext({}));
+  const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prepared.branch, changedFiles: ["fixture.json"] });
+
+  assert.equal(pr.workerArtifact?.artifact_kind, "worker_result");
+  assert.equal(pr.workerArtifact?.commit_sha, "commit-from-worktree");
+  assert.deepEqual(pr.workerArtifact?.changed_files, ["src/example.ts"]);
+  assert.equal(pr.verifierArtifact?.artifact_kind, "evidence_packet");
+  assert.equal(pr.verifierArtifact?.pr_number, 17);
+});
+
+test("software-dev driver rejects non-json implementation artifact output", async () => {
+  const metrics = emptyMetrics();
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-test",
+    github: new RecordingGitHub(),
+    worker: new NonJsonImplementationWorker(),
+    host: new QueuedHostSessionBridge(),
+    metrics,
+  });
+
+  const prepared = await driver.prepareStage(domainContext({}));
+
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prepared.branch, changedFiles: ["fixture.json"] }),
+    /implementation worker must return a canonical JSON artifact/,
+  );
+  assert.equal(metrics.software_dev_malformed_artifacts_rejected, 1);
 });
 
 test("software-dev release syncs dedicated base worktree after successful merge", async () => {
@@ -506,7 +576,7 @@ test("software-dev driver rejects fenced verifier json because final response mu
 
   await assert.rejects(
     () => driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] }),
-    /browser acceptance requires a structured verifier evidence artifact/,
+    /verification worker must return a canonical JSON artifact/,
   );
 });
 
@@ -711,7 +781,7 @@ test("software-dev driver rejects prose-prefixed browser verifier evidence json"
 
   await assert.rejects(
     () => driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] }),
-    /browser acceptance requires a structured verifier evidence artifact/,
+    /verification worker must return a canonical JSON artifact/,
   );
 });
 
@@ -841,10 +911,14 @@ test("software-dev release recovers merge conflict and reuses existing PR", asyn
 
   const prep = await driver.prepareStage(domainContext({}));
   const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prep.branch, changedFiles: ["fixture.json"] });
-  const release = await driver.releaseVerifiedItem({ ...domainContext({}), releaseMetadata: { prNumber: pr.prNumber } });
+  const release = await driver.releaseVerifiedItem({ ...domainContext({}), releaseMetadata: pr });
 
   assert.equal(release.confirmed, true);
   assert.equal(release.mergeSha, "merge-sha-after-recovery");
+  assert.equal(release.prNumber, 17);
+  assert.equal(release.prUrl, "https://github.test/pull/17");
+  assert.equal(release.branch, "northstar/issue-7-template-issue");
+  assert.equal(release.commitSha, "recovery-sha");
   assert.equal(metrics.merge_conflicts_detected, 1);
   assert.equal(metrics.merge_conflict_recovery_attempts, 1);
   assert.equal(metrics.merge_conflict_recovered_prs_merged, 1);
@@ -1004,7 +1078,23 @@ test("software-dev driver passes role context and role timeout to implementation
           root_session_id: "pi-root",
           child_run_id: "pi-child",
           session_id: "pi-session",
-          final_response: "implemented",
+          final_response: JSON.stringify({
+            schema_version: "1.0",
+            artifact_kind: "worker_result",
+            issue_number: 7,
+            role: "issue_worker",
+            status: "success",
+            observed_at: "2026-05-29T04:00:00.000Z",
+            summary: "implemented",
+            retryable: false,
+            branch: "northstar/42",
+            base_branch: "main",
+            commit_sha: "commit-1",
+            changed_files: ["fixture.json"],
+            commands_run: [{ command: "npm test", status: "passed" }],
+            test_summary: { passed: 1, failed: 0 },
+            self_check_summary: "implementation verified",
+          }),
           shell_fallbacks: 0,
           capability_report: {
             host: "pi",
@@ -1019,7 +1109,20 @@ test("software-dev driver passes role context and role timeout to implementation
           root_session_id: "pi-verifier-root",
           child_run_id: "pi-verifier-child",
           session_id: "pi-verifier-session",
-          final_response: "verified",
+          final_response: JSON.stringify({
+            schema_version: "1.0",
+            artifact_kind: "evidence_packet",
+            issue_number: 7,
+            role: "pr_verifier",
+            status: "pass",
+            observed_at: "2026-05-29T04:00:00.000Z",
+            summary: "verified",
+            retryable: false,
+            pr_number: 17,
+            base_branch: "main",
+            gate_results: [{ name: "npm test", status: "pass" }],
+            verifier: { session_id: "pi-verifier-session" },
+          }),
           shell_fallbacks: 0,
         };
       },
@@ -1163,7 +1266,23 @@ class RecordingWorker {
       root_session_id: "root-implementation-1",
       child_run_id: "child-implementation-1",
       session_id: "session-implementation-1",
-      final_response: "implementation complete",
+      final_response: JSON.stringify({
+        schema_version: "1.0",
+        artifact_kind: "worker_result",
+        issue_number: 7,
+        role: "issue_worker",
+        status: "success",
+        observed_at: "2026-05-29T04:00:00.000Z",
+        summary: "implementation complete",
+        retryable: false,
+        branch: "northstar/issue-7-template-issue",
+        base_branch: "main",
+        commit_sha: "worker-reported-sha",
+        changed_files: ["src/example.ts"],
+        commands_run: [{ command: "npm test", status: "passed" }],
+        test_summary: { passed: 1, failed: 0 },
+        self_check_summary: "implementation verified",
+      }),
       shell_fallbacks: 0 as const,
     };
   }
@@ -1175,7 +1294,32 @@ class RecordingWorker {
       root_session_id: "root-verification-1",
       child_run_id: "child-verification-1",
       session_id: "session-verification-1",
-      final_response: "verification complete",
+      final_response: JSON.stringify({
+        schema_version: "1.0",
+        artifact_kind: "evidence_packet",
+        issue_number: 7,
+        role: "pr_verifier",
+        status: "pass",
+        observed_at: "2026-05-29T04:00:00.000Z",
+        summary: "verification passed",
+        retryable: false,
+        pr_number: 17,
+        base_branch: "main",
+        gate_results: [{ name: "npm test", status: "pass" }],
+        verifier: { session_id: "verifier-1" },
+      }),
+      shell_fallbacks: 0 as const,
+    };
+  }
+}
+
+class NonJsonImplementationWorker extends RecordingWorker {
+  override async runImplementation() {
+    return {
+      root_session_id: "root-implementation-1",
+      child_run_id: "child-implementation-1",
+      session_id: "session-implementation-1",
+      final_response: "implementation complete",
       shell_fallbacks: 0 as const,
     };
   }

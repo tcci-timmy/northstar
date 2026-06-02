@@ -82,6 +82,31 @@ export function submitWorkerArtifact(input: {
   }]);
 }
 
+export function submitChildArtifactPayload(input: {
+  snapshot: IssueSnapshot;
+  workflow: WorkflowDefinition;
+  childRunId: string;
+  artifactHistoryId: number;
+  artifact: Record<string, unknown>;
+  now: string;
+}): StateMachineResult {
+  const status = artifactEventStatus(input.artifact.status);
+  return applyRuntimeEvents(input.snapshot, input.workflow, [{
+    type: "child_artifact",
+    child_run_id: input.childRunId,
+    status,
+    artifact_history_id: input.artifactHistoryId,
+    at: input.now,
+    artifact_kind: stringField(input.artifact.artifact_kind),
+    schema_version: stringField(input.artifact.schema_version),
+    role: stringField(input.artifact.role),
+    observed_at: stringField(input.artifact.observed_at),
+    summary: stringField(input.artifact.summary),
+    retryable: typeof input.artifact.retryable === "boolean" ? input.artifact.retryable : undefined,
+    payload: input.artifact,
+  }]);
+}
+
 export function submitVerifierArtifact(input: {
   snapshot: IssueSnapshot;
   workflow: WorkflowDefinition;
@@ -110,6 +135,16 @@ export function submitVerifierArtifact(input: {
       verifier: { session_id: input.childRunId },
     },
   }]);
+}
+
+function artifactEventStatus(status: unknown): "succeeded" | "blocked" | "failed_retryable" | "failed_terminal" {
+  if (status === "success" || status === "pass") return "succeeded";
+  if (status === "blocked" || status === "failed_retryable" || status === "failed_terminal") return status;
+  return "failed_retryable";
+}
+
+function stringField(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
 export function submitPullRequestRecorded(input: {

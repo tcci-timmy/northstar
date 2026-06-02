@@ -13,6 +13,8 @@ export interface PullRequestResult {
   prUrl: string;
   branch: string;
   commitSha: string;
+  workerArtifact?: Record<string, unknown>;
+  verifierArtifact?: Record<string, unknown>;
 }
 
 export interface ReleaseSyncWorktreeResult {
@@ -29,6 +31,10 @@ export interface ReleaseResult {
   confirmed: boolean;
   mergeSha: string;
   syncWorktree?: ReleaseSyncWorktreeResult;
+  prNumber?: number;
+  prUrl?: string;
+  branch?: string;
+  commitSha?: string;
 }
 
 export interface ExternalCompletionResult {

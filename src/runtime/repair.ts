@@ -72,7 +72,14 @@ export function releaseActiveRuntimeOwnership(
   delete next.current_session_id;
   delete next.runtime_context_json.owner_lease;
   delete next.runtime_context_json.last_error;
-  if (Array.isArray(next.runtime_context_json.blocked_by) && next.runtime_context_json.blocked_by.includes("host_liveness")) {
+  if (Array.isArray(next.runtime_context_json.blocked_by) && next.runtime_context_json.blocked_by.map(String).includes("host_liveness")) {
+    const remaining = next.runtime_context_json.blocked_by.map(String).filter((value) => value !== "host_liveness");
+    if (remaining.length > 0) {
+      next.runtime_context_json.blocked_by = remaining;
+    } else {
+      delete next.runtime_context_json.blocked_by;
+    }
+  } else if (Array.isArray(next.runtime_context_json.blocked_by) && next.runtime_context_json.blocked_by.length === 0) {
     delete next.runtime_context_json.blocked_by;
   }
 

@@ -410,18 +410,28 @@ function applyChildArtifact(
         summary: event.summary ?? event.payload?.summary ?? "",
         retryable: event.retryable ?? (event.status === "blocked" || event.status === "failed_retryable"),
       }, workflow);
-    } catch (error) {
-      if (error instanceof ArtifactValidationError) {
-        result.history.push(artifactRejectionHistory(result.snapshot.issue_id, {
-          artifact_kind: event.artifact_kind ?? event.payload?.artifact_kind,
-          role: event.role ?? childRun?.role,
-          reason: error.code,
-          path: error.path,
-        }));
-        return;
+      } catch (error) {
+        if (error instanceof ArtifactValidationError) {
+          result.history.push(artifactRejectionHistory(result.snapshot.issue_id, {
+            artifact_kind: event.artifact_kind ?? event.payload?.artifact_kind,
+            role: event.role ?? childRun?.role,
+            reason: error.code,
+            path: error.path,
+          }));
+          if (childRun) {
+            childRun.status = "failed_retryable";
+            childRun.last_seen_at = event.at;
+            childRun.artifact_history_id = event.artifact_history_id;
+          }
+          const stage = currentStage(result.snapshot, workflow);
+          const target = childTarget(stage, "failed_retryable");
+          if (target) {
+            applyTransitionTargetWithRetryBudget(result, workflow, stage, target, "failed_retryable");
+          }
+          return;
+        }
+        throw error;
       }
-      throw error;
-    }
   }
 
   if (!childRun) {
@@ -438,9 +448,14 @@ function applyChildArtifact(
     applyTransitionTargetWithRetryBudget(result, workflow, stage, target, event.status);
   }
   appendHistory(result, "child_artifact_received", {
+    ...(event.payload ?? {}),
     child_run_id: event.child_run_id,
     status: event.status,
     artifact_history_id: event.artifact_history_id,
+    ...(event.artifact_kind === undefined ? {} : { artifact_kind: event.artifact_kind }),
+    ...(event.schema_version === undefined ? {} : { schema_version: event.schema_version }),
+    ...(event.role === undefined ? {} : { role: event.role }),
+    ...(event.summary === undefined ? {} : { summary: event.summary }),
   });
 }
 
@@ -692,11 +707,10 @@ function recordSyncWorktreeRefresh(
   };
   if (syncWorktree.status === "failed") {
     result.snapshot.runtime_context_json.last_error = syncWorktree.last_error ?? "sync worktree refresh failed";
-    result.snapshot.runtime_context_json.blocked_by = ["sync_worktree"];
+    addBlocker(result.snapshot, "sync_worktree");
   }
   if (syncWorktree.status === "synced") {
-    if (Array.isArray(result.snapshot.runtime_context_json.blocked_by) && result.snapshot.runtime_context_json.blocked_by.includes("sync_worktree")) {
-      delete result.snapshot.runtime_context_json.blocked_by;
+    if (removeBlocker(result.snapshot, "sync_worktree")) {
       delete result.snapshot.runtime_context_json.last_error;
     }
     appendHistory(result, "sync_worktree_refreshed", enriched);
@@ -705,6 +719,27 @@ function recordSyncWorktreeRefresh(
   } else if (syncWorktree.status === "skipped") {
     appendHistory(result, "sync_worktree_refresh_skipped", enriched);
   }
+}
+
+function addBlocker(snapshot: IssueSnapshot, blocker: string): void {
+  const existing = Array.isArray(snapshot.runtime_context_json.blocked_by)
+    ? snapshot.runtime_context_json.blocked_by.map(String)
+    : [];
+  snapshot.runtime_context_json.blocked_by = [...new Set([...existing, blocker])];
+}
+
+function removeBlocker(snapshot: IssueSnapshot, blocker: string): boolean {
+  const existing = Array.isArray(snapshot.runtime_context_json.blocked_by)
+    ? snapshot.runtime_context_json.blocked_by.map(String)
+    : [];
+  if (!existing.includes(blocker)) return false;
+  const remaining = existing.filter((value) => value !== blocker);
+  if (remaining.length > 0) {
+    snapshot.runtime_context_json.blocked_by = remaining;
+  } else {
+    delete snapshot.runtime_context_json.blocked_by;
+  }
+  return true;
 }
 
 function recordExternalIssueClosedDetected(

@@ -858,6 +858,43 @@ test("reconcile preserves PR metadata when verifier artifact validation fails af
   }
 });
 
+test("reconcile records domain-provided worker and verifier artifacts instead of synthetic smoke artifacts", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-domain-artifacts-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+
+  try {
+    store.createIssue(runningIssueSnapshot(62));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new DomainArtifactPayloadDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.reconcileIssue({ issueId: "github:62" });
+    const history = store.listHistory("github:62");
+    const workerArtifact = history.find((entry) =>
+      entry.event_type === "child_artifact_received" &&
+      entry.payload.artifact_kind === "worker_result"
+    );
+    const verifierArtifact = history.find((entry) =>
+      entry.event_type === "child_artifact_received" &&
+      entry.payload.artifact_kind === "evidence_packet"
+    );
+
+    assert.equal(store.getIssue("github:62").lifecycle_state, "verified");
+    assert.deepEqual(workerArtifact?.payload.changed_files, ["src/domain-artifact.ts"]);
+    assert.equal(workerArtifact?.payload.commit_sha, "domain-head-62");
+    assert.equal(verifierArtifact?.payload.pr_number, 62);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("reconcile recovers quarantined verifier artifact when domain validates existing PR evidence", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-quarantined-verifier-recovery-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
@@ -971,6 +1008,7 @@ test("run cycle projects ready issue blocked by quarantined dependency", async (
           source_url: "https://github.test/owner/repo/issues/40",
         },
         dependencies: [39],
+        blocked_by: ["sync_worktree"],
       },
     }));
     const orchestrator = createProductionOrchestrator({
@@ -990,11 +1028,11 @@ test("run cycle projects ready issue blocked by quarantined dependency", async (
 
     assert.equal(cycle.effectsStarted, 0);
     assert.equal(dependent.lifecycle_state, "ready");
-    assert.deepEqual(dependent.runtime_context_json.blocked_by, ["dependency:39:quarantined"]);
+    assert.deepEqual(dependent.runtime_context_json.blocked_by, ["sync_worktree", "dependency:39:quarantined"]);
     assert.equal(dependent.runtime_context_json.last_error, "Dependency #39 is quarantined");
     assert.equal(store.listHistory("github:40").some((entry) => entry.event_type === "dependency_blocked"), true);
     assert.equal(projectSyncs.find((sync) => sync.issueNumber === 40)?.fields?.Status, "Blocked");
-    assert.equal(projectSyncs.find((sync) => sync.issueNumber === 40)?.fields?.["Blocked By"], "dependency:39:quarantined");
+    assert.equal(projectSyncs.find((sync) => sync.issueNumber === 40)?.fields?.["Blocked By"], "sync_worktree, dependency:39:quarantined");
     assert.deepEqual(issueProgress.find((sync) => sync.issueNumber === 40)?.blockedBy, ["dependency:39:quarantined"]);
   } finally {
     store.close();
@@ -2394,6 +2432,48 @@ class ArtifactValidationFailureWithPrDomainDriver extends FakeDomainDriver {
       commitSha: "head-41",
     };
     throw error;
+  }
+}
+
+class DomainArtifactPayloadDriver extends FakeDomainDriver {
+  override async finalizeWorkerArtifact() {
+    return {
+      prNumber: 62,
+      prUrl: "https://github.test/owner/repo/pull/62",
+      branch: "northstar/issue-62",
+      commitSha: "domain-head-62",
+      workerArtifact: {
+        schema_version: "1.0",
+        artifact_kind: "worker_result",
+        issue_number: 62,
+        role: "issue_worker",
+        status: "success",
+        observed_at: "2026-06-02T00:00:00.000Z",
+        summary: "implementation complete",
+        retryable: false,
+        branch: "northstar/issue-62",
+        base_branch: "main",
+        commit_sha: "domain-head-62",
+        changed_files: ["src/domain-artifact.ts"],
+        commands_run: [{ command: "npm test", status: "passed" }],
+        test_summary: { passed: 1, failed: 0 },
+        self_check_summary: "domain artifact verified",
+      },
+      verifierArtifact: {
+        schema_version: "1.0",
+        artifact_kind: "evidence_packet",
+        issue_number: 62,
+        role: "pr_verifier",
+        status: "pass",
+        observed_at: "2026-06-02T00:00:00.000Z",
+        summary: "verification passed",
+        retryable: false,
+        pr_number: 62,
+        base_branch: "main",
+        gate_results: [{ name: "npm test", status: "pass" }],
+        verifier: { session_id: "verifier-62" },
+      },
+    };
   }
 }
 
