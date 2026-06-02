@@ -56,9 +56,9 @@ export function generateWizardCommandPlan(input: GenerateWizardCommandPlanInput)
       description: "Run Northstar setup doctor and review config, GitHub label, and Project viewer plans.",
       argv: ["node", "skills/northstar/scripts/doctor.mjs", "--config", input.configPath],
       expectedEffects: [
-        "Read local, platform, git, GitHub, credential, CLI, and SDK availability.",
-        "No config, GitHub label, or GitHub Project mutation without separate confirmation.",
-        "Host adapter choices remain codex, opencode, and pi while preserving the selected adapter.",
+        "Read local platform, git, GitHub, credential, CLI, and SDK availability.",
+        "No config, GitHub label, or GitHub Project mutation occurs without a separate confirmation gate.",
+        `Host adapter choices remain codex, opencode, and pi; selected default is ${String(input.options?.selectedHostAdapter ?? input.hostAdapter)}.`,
       ],
       risk: "medium",
       requiresConfirmation: true,
@@ -166,7 +166,7 @@ export function reduceWizardAction(state: NorthstarWizardState, request: WizardA
       id: "plan:create-issues:blocked",
       phase: "plan",
       title: "Plan issue creation blocked",
-      reason: "The production northstar plan-issues CLI is not available; create_issues cannot mutate GitHub issues.",
+      reason: "GitHub issue creation requires confirmation, but production northstar plan-issues CLI is not available in this branch.",
       commandPlanIds: [blockedPlan.id],
       status: "open",
     };
