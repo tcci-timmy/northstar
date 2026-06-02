@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { buildNorthstarBoard, buildNorthstarIssueDetail } from "../../src/operator-dashboard/read-model.ts";
-import type { NorthstarProjectSummary } from "../../src/operator-dashboard/models.ts";
+import { defaultNorthstarProjectCapabilities, type NorthstarProjectSummary } from "../../src/operator-dashboard/models.ts";
 import { newIssueSnapshot } from "../../src/runtime/state-machine.ts";
 import type { HistoryEntry } from "../../src/types/control-plane.ts";
 
@@ -13,6 +13,7 @@ const project: NorthstarProjectSummary = {
   hostAdapter: "pi",
   configPath: "/repo/.northstar.yaml",
   runtimeDbPath: "/repo/.northstar/runtime/control-plane.sqlite3",
+  capabilities: defaultNorthstarProjectCapabilities,
 };
 
 test("board groups issues by lifecycle and preserves host adapter parity", () => {
@@ -57,6 +58,10 @@ test("board groups issues by lifecycle and preserves host adapter parity", () =>
 
   assert.deepEqual(board.groups.find((group) => group.lifecycle === "ready")?.cards.map((card) => card.issueId), ["github:1"]);
   assert.deepEqual(board.groups.find((group) => group.lifecycle === "running")?.cards.map((card) => card.latestHostAdapter), ["pi"]);
+  assert.deepEqual(board.project.capabilities.hostAdapters, ["codex", "opencode", "pi"]);
+  assert.deepEqual(board.project.capabilities.optionalParameters, ["skill", "model"]);
+  assert.equal(board.project.capabilities.mcpServers.status, "design_only");
+  assert.equal(board.project.capabilities.mcpServers.configurable, false);
 });
 
 test("issue detail includes compact timeline, redacted payload preview, and Pi session link", () => {

@@ -1,6 +1,7 @@
 import type { HostAdapterName } from "../config/schema.ts";
 import type { HistoryEntry, IssueSnapshot, LifecycleState } from "../types/control-plane.ts";
 
+export const northstarHostAdapters = ["codex", "opencode", "pi"] as const satisfies readonly HostAdapterName[];
 export const northstarWizardPhases = ["plan", "setup", "execute", "monitor", "recovery", "report"] as const;
 export type NorthstarWizardPhase = typeof northstarWizardPhases[number];
 
@@ -12,6 +13,26 @@ export type WizardActionName =
   | "reject_gate"
   | "run_phase_action";
 
+export interface NorthstarProjectCapabilities {
+  hostAdapters: readonly HostAdapterName[];
+  optionalParameters: readonly ("skill" | "model")[];
+  mcpServers: {
+    status: "design_only";
+    configurable: false;
+    supported: false;
+  };
+}
+
+export const defaultNorthstarProjectCapabilities: NorthstarProjectCapabilities = {
+  hostAdapters: northstarHostAdapters,
+  optionalParameters: ["skill", "model"],
+  mcpServers: {
+    status: "design_only",
+    configurable: false,
+    supported: false,
+  },
+};
+
 export interface NorthstarProjectSummary {
   projectId: string;
   name: string;
@@ -20,6 +41,7 @@ export interface NorthstarProjectSummary {
   hostAdapter: HostAdapterName;
   configPath: string;
   runtimeDbPath: string;
+  capabilities: NorthstarProjectCapabilities;
 }
 
 export interface NorthstarBoard {

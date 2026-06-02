@@ -21,6 +21,9 @@ test("local API reads project board, issue detail, events, and wizard state", as
     const wizard = api.getWizard();
 
     assert.equal(board.project.repo, "owner/repo");
+    assert.deepEqual(board.project.capabilities.hostAdapters, ["codex", "opencode", "pi"]);
+    assert.deepEqual(board.project.capabilities.optionalParameters, ["skill", "model"]);
+    assert.equal(board.project.capabilities.mcpServers.status, "design_only");
     assert.equal(board.groups.find((group) => group.lifecycle === "ready")?.cards.length, 1);
     assert.equal(detail.title, "Dashboard issue");
     assert.equal(events[0].eventType, "runtime_event");

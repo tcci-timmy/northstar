@@ -17,6 +17,7 @@ import type {
   WizardActionRequest,
   WizardActionResponse,
 } from "./models.ts";
+import { defaultNorthstarProjectCapabilities } from "./models.ts";
 import { buildNorthstarBoard, buildNorthstarIssueDetail, runEventForHistory } from "./read-model.ts";
 import { buildInitialWizardState, reduceWizardAction } from "./wizard.ts";
 
@@ -245,5 +246,6 @@ function projectSummaryForConfig(config: RuntimeConfig, configPath: string): Nor
     hostAdapter: config.runtime.hostAdapter,
     configPath,
     runtimeDbPath: normalizeRuntimePath(config.project.root, config.runtime.dbPath),
+    capabilities: defaultNorthstarProjectCapabilities,
   };
 }
