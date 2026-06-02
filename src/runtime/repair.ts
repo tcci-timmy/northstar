@@ -1,8 +1,13 @@
-import type { HistoryEntry, IssueSnapshot } from "../types/control-plane.ts";
+import type { HistoryEntry, IssueSnapshot, LifecycleState } from "../types/control-plane.ts";
 import { activeLifecycleStates, inspectInvariantViolations, normalizeTerminalRuntime } from "./state-machine.ts";
+import type { WorkflowDefinition } from "../types/workflow.ts";
 
-export function repairSnapshot(snapshot: IssueSnapshot, now: string): { snapshot: IssueSnapshot; history: HistoryEntry[] } {
-  const next = structuredClone(snapshot) as IssueSnapshot;
+export function repairSnapshot(
+  snapshot: IssueSnapshot,
+  now: string,
+  workflow?: WorkflowDefinition,
+): { snapshot: IssueSnapshot; history: HistoryEntry[] } {
+  let next = structuredClone(snapshot) as IssueSnapshot;
   const history: HistoryEntry[] = [];
 
   backfillChildRootSessionBindings(next, history);
@@ -18,10 +23,24 @@ export function repairSnapshot(snapshot: IssueSnapshot, now: string): { snapshot
     history.push(adminAction("clear_verified_stale_session_projection"));
   }
 
+  if (hasMissingExpectedActiveChildRun(next, workflow)) {
+    const released = releaseActiveRuntimeOwnership(next, workflow, {
+      now,
+      reasonCode: "active_issue_missing_child_run",
+    });
+    next = released.snapshot;
+    history.push(...released.history);
+  }
+
   const violations = inspectInvariantViolations(next, now);
   if (violations.length > 0 && activeLifecycleStates.includes(next.lifecycle_state)) {
-    next.lifecycle_state = "quarantined";
-    history.push(adminAction("quarantine_active_issue_without_valid_lease", { violations }));
+    const released = releaseActiveRuntimeOwnership(next, workflow, {
+      now,
+      reasonCode: "active_issue_invalid_owner_lease",
+      details: { violations },
+    });
+    next = released.snapshot;
+    history.push(...released.history);
   }
 
   if (normalizeTerminalRuntime(next)) {
@@ -34,6 +53,94 @@ export function repairSnapshot(snapshot: IssueSnapshot, now: string): { snapshot
   }
 
   return { snapshot: next, history };
+}
+
+export function releaseActiveRuntimeOwnership(
+  snapshot: IssueSnapshot,
+  workflow: WorkflowDefinition | undefined,
+  input: {
+    now: string;
+    reasonCode: string;
+    details?: Record<string, unknown>;
+  },
+): { snapshot: IssueSnapshot; history: HistoryEntry[] } {
+  const next = structuredClone(snapshot) as IssueSnapshot;
+  const previousLifecycle = next.lifecycle_state;
+  const previousStage = workflow ? stageNameForSnapshot(next, workflow) : next.runtime_context_json.stage_cursor;
+  const nextLifecycle = lifecycleAfterOwnershipRelease(previousLifecycle);
+
+  delete next.current_session_id;
+  delete next.runtime_context_json.owner_lease;
+  delete next.runtime_context_json.last_error;
+  if (Array.isArray(next.runtime_context_json.blocked_by) && next.runtime_context_json.blocked_by.includes("host_liveness")) {
+    delete next.runtime_context_json.blocked_by;
+  }
+
+  for (const childRun of next.runtime_context_json.child_runs ?? []) {
+    if (childRun.status === "running" || childRun.status === "queued") {
+      childRun.status = "lost";
+      childRun.last_seen_at = input.now;
+    }
+  }
+
+  next.lifecycle_state = nextLifecycle;
+  if (nextLifecycle === "ready") {
+    delete next.runtime_context_json.stage_cursor;
+  }
+  next.runtime_context_json.runtime_recovery = {
+    reason_code: input.reasonCode,
+    recovered_at: input.now,
+    previous_lifecycle: previousLifecycle,
+    ...(previousStage === undefined ? {} : { previous_stage: previousStage }),
+    ...(input.details ?? {}),
+  };
+
+  return {
+    snapshot: next,
+    history: [adminAction("release_active_runtime_ownership", {
+      reason_code: input.reasonCode,
+      previous_lifecycle: previousLifecycle,
+      target_lifecycle: next.lifecycle_state,
+      ...(previousStage === undefined ? {} : { previous_stage: previousStage }),
+      ...(input.details ?? {}),
+    })],
+  };
+}
+
+function lifecycleAfterOwnershipRelease(previousLifecycle: LifecycleState): LifecycleState {
+  if (previousLifecycle === "release_pending") {
+    return "verified";
+  }
+  return "ready";
+}
+
+function hasMissingExpectedActiveChildRun(
+  snapshot: IssueSnapshot,
+  workflow?: WorkflowDefinition,
+): boolean {
+  if (!["running", "verifying"].includes(snapshot.lifecycle_state)) {
+    return false;
+  }
+
+  const childRuns = snapshot.runtime_context_json.child_runs ?? [];
+  if (!workflow) {
+    return childRuns.length === 0;
+  }
+
+  const stageName = stageNameForSnapshot(snapshot, workflow);
+  const expectedRole = roleNameForStage(workflow, stageName);
+  if (!expectedRole) return true;
+  const expectedRun = childRuns.find((run) => run.role === expectedRole);
+  return expectedRun === undefined || (expectedRun.status !== "running" && expectedRun.status !== "queued");
+}
+
+function stageNameForSnapshot(snapshot: IssueSnapshot, workflow: WorkflowDefinition): string {
+  return snapshot.runtime_context_json.stage_cursor ?? Object.keys(workflow.stages)[0];
+}
+
+function roleNameForStage(workflow: WorkflowDefinition, stageName: string): string | undefined {
+  const stage = workflow.stages[stageName];
+  return stage?.role;
 }
 
 function clearVerifiedStaleSessionProjection(snapshot: IssueSnapshot): boolean {

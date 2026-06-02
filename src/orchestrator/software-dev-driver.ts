@@ -337,7 +337,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       artifactMetadata: { baseBranch: this.baseBranch },
     });
     const implementation = await this.worker.runImplementation({
-      ...softwareDevWorkerRoleContext(input),
+      ...softwareDevWorkerRoleContext(input.role),
       issue_number: input.issue.number,
       issue_url: input.issue.sourceUrl,
       repo: this.repo,
@@ -523,7 +523,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       "- Do not create a second PR.",
     ].join("\n");
     const implementation = await this.worker.runImplementation({
-      ...softwareDevWorkerRoleContext(input),
+      ...softwareDevWorkerRoleContext(input.role),
       issue_number: input.issue.number,
       issue_url: input.issue.sourceUrl,
       repo: this.repo,
@@ -573,7 +573,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
     prompt: string,
   ): Promise<void> {
     const verification = await this.worker.runVerification({
-      ...softwareDevWorkerRoleContext(input),
+      ...softwareDevWorkerRoleContext(input.role),
       pr_number: pullRequest.prNumber,
       pr_url: pullRequest.prUrl,
       expected_fixture_path: this.fixturePath,

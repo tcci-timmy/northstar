@@ -1015,7 +1015,13 @@ test("software-dev driver passes role context and role timeout to implementation
         };
       },
       async runVerification() {
-        throw new Error("verification not needed for this test");
+        return {
+          root_session_id: "pi-verifier-root",
+          child_run_id: "pi-verifier-child",
+          session_id: "pi-verifier-session",
+          final_response: "verified",
+          shell_fallbacks: 0,
+        };
       },
     },
     host,
@@ -1031,7 +1037,7 @@ test("software-dev driver passes role context and role timeout to implementation
     },
   });
 
-  await driver.prepareStage(domainContext({
+  const context = domainContext({
     roleName: "issue_worker",
     role: {
       run_mode: "background_child",
@@ -1040,7 +1046,9 @@ test("software-dev driver passes role context and role timeout to implementation
       load_skills: ["tdd"],
       timeout_seconds: 11,
     },
-  }));
+  });
+  const prepared = await driver.prepareStage(context);
+  await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
   const root = host.startRootSession({
     issue_id: "github:42",
     role_name: "issue_worker",
