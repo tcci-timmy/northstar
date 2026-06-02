@@ -52,3 +52,4 @@ import "./orchestrator/orchestrator-cli.test.ts";
 import "./orchestrator/watch-orchestrator.test.ts";
 import "./orchestrator/error-recovery.test.ts";
 import "./orchestrator/worktree-cleanup.test.ts";
+import "./operator-dashboard/read-model.test.ts";
