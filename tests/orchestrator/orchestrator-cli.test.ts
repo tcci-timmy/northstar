@@ -252,7 +252,7 @@ test("watch cycle retries release_pending issues", async () => {
   }
 });
 
-test("release verifier artifact rejection quarantines issue without hard exit", async () => {
+test("release verifier artifact rejection returns to verified without hard exit", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-release-verifier-reject-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
   try {
@@ -279,9 +279,10 @@ test("release verifier artifact rejection quarantines issue without hard exit", 
     const snapshot = store.getIssue("github:2");
 
     assert.equal(result.next_action, "verifier_artifact_rejected");
-    assert.equal(snapshot.lifecycle_state, "quarantined");
+    assert.equal(snapshot.lifecycle_state, "verified");
     assert.equal(snapshot.runtime_context_json.owner_lease, undefined);
-    assert.deepEqual(snapshot.runtime_context_json.blocked_by, ["verifier_artifact"]);
+    assert.equal(snapshot.runtime_context_json.blocked_by, undefined);
+    assert.equal(snapshot.runtime_context_json.runtime_recovery?.reason_code, "artifact_rejected_retryable");
     assert.equal(store.listHistory("github:2").some((entry) => entry.event_type === "verifier_artifact_rejected"), true);
   } finally {
     store.close();

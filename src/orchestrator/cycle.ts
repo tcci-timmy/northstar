@@ -745,9 +745,12 @@ export function createProductionOrchestrator(options: {
 
       const activeEffects = active
         .filter((snapshot) =>
-          ((snapshot.lifecycle_state === "running" || snapshot.lifecycle_state === "verifying") &&
-            snapshot.runtime_context_json.child_runs?.some((run) => run.role === roleNameForStage(workflow, currentStageName(snapshot, workflow)))) ||
-          ((snapshot.lifecycle_state === "verified" || snapshot.lifecycle_state === "release_pending") && input.autoRelease)
+          recoverableBlockedByForSnapshot(snapshot).length === 0 &&
+          (
+            ((snapshot.lifecycle_state === "running" || snapshot.lifecycle_state === "verifying") &&
+              snapshot.runtime_context_json.child_runs?.some((run) => run.role === roleNameForStage(workflow, currentStageName(snapshot, workflow)))) ||
+            ((snapshot.lifecycle_state === "verified" || snapshot.lifecycle_state === "release_pending") && input.autoRelease)
+          )
         )
         .slice(0, Math.max(0, input.maxStarts));
       if (activeEffects.length > 0) {
@@ -775,6 +778,32 @@ export function createProductionOrchestrator(options: {
           })),
           maxStarts: input.maxStarts,
         });
+        for (const invalid of scheduled.quarantined) {
+          const invalidSnapshot = options.store.getIssue(invalid.issueId);
+          const dependency = invalid.dependency;
+          const blockedBy = invalid.reason === "missing_dependency" && typeof dependency === "number"
+            ? [`dependency:${dependency}:missing`]
+            : [`dependency:${invalid.issueNumber}:cycle`];
+          const lastError = invalid.reason === "missing_dependency" && typeof dependency === "number"
+            ? `Dependency #${dependency} is missing`
+            : "Dependency graph contains a cycle";
+          const updated = dependencyBlockedResult({
+            snapshot: invalidSnapshot,
+            blockedBy,
+            lastError,
+            now: options.now(),
+          });
+          if (updated) {
+            options.store.appendHistoryBatchAndUpdateSnapshot(invalidSnapshot.issue_id, [updated.history], updated.snapshot);
+          }
+          await syncProjectProjection(options.observability, manual, options.store, updated?.snapshot ?? invalidSnapshot, workflow, options.projectId, {
+            persistSyncedMarker: true,
+            persistRetryMarker: true,
+            now: options.now(),
+            progress: options.progress,
+          });
+          await syncIssueProgress(options.observability, updated?.snapshot ?? invalidSnapshot, options.now(), lastError);
+        }
         for (const blocked of scheduled.blocked) {
           const blockedSnapshot = options.store.getIssue(blocked.issueId);
           const dependencyBlock = terminalDependencyBlockForSnapshot(blockedSnapshot, allIssues);
@@ -908,26 +937,28 @@ async function recordActiveOwnerHeartbeats(input: {
   store: SqliteControlPlaneStore;
   host: HostAdapter;
   workflow: WorkflowDefinition;
+  issueId: string;
+  leaseId: string | undefined;
   now: () => string;
   ttlSeconds: number;
 }): Promise<void> {
-  for (const snapshot of input.store.listAllIssuesForTests()) {
-    if (!activeLifecycleStates.includes(snapshot.lifecycle_state)) continue;
-    const lease = snapshot.runtime_context_json.owner_lease;
-    if (!lease) continue;
+  if (!input.leaseId) return;
+  const snapshot = input.store.getIssue(input.issueId);
+  if (!activeLifecycleStates.includes(snapshot.lifecycle_state)) return;
+  const lease = snapshot.runtime_context_json.owner_lease;
+  if (!lease || lease.lease_id !== input.leaseId) return;
 
-    const result = applyRuntimeEvents(snapshot, input.workflow, [{
-      type: "heartbeat",
-      lease_id: lease.lease_id,
-      at: input.now(),
-      ttl_seconds: input.ttlSeconds,
-    }]);
-    if (result.operatorMessages.length > 0) {
-      throw new Error(`Owner lease heartbeat rejected for ${snapshot.issue_id}: ${result.operatorMessages.map((message) => message.code).join(", ")}`);
-    }
-    input.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, result.history, result.snapshot);
-    input.host.recordHeartbeat(lease.lease_id);
+  const result = applyRuntimeEvents(snapshot, input.workflow, [{
+    type: "heartbeat",
+    lease_id: lease.lease_id,
+    at: input.now(),
+    ttl_seconds: input.ttlSeconds,
+  }]);
+  if (result.operatorMessages.length > 0) {
+    throw new Error(`Owner lease heartbeat rejected for ${snapshot.issue_id}: ${result.operatorMessages.map((message) => message.code).join(", ")}`);
   }
+  input.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, result.history, result.snapshot);
+  input.host.recordHeartbeat(lease.lease_id);
 }
 
 export function createProductionOrchestratorFromConfig(input: {
@@ -1160,6 +1191,14 @@ async function repairActiveRuntimeHostLiveness(
 
   const lease = snapshot.runtime_context_json.owner_lease;
   const rootStatus = await safeHostRootStatus(() => input.host.readRootStatus(lease.root_session_id));
+  if (rootStatus === "unknown" || rootStatus === "error") {
+    return hostLivenessCheckFailedResult(snapshot, {
+      now: input.now,
+      hostComponent: "root",
+      hostStatus: rootStatus,
+      rootSessionId: lease.root_session_id,
+    });
+  }
   if (rootStatus !== "live") {
     return releaseActiveRuntimeOwnership(snapshot, input.workflow, {
       now: input.now,
@@ -1180,6 +1219,15 @@ async function repairActiveRuntimeHostLiveness(
   }
 
   const childStatus = await safeHostChildStatus(() => input.host.readChildStatus(expectedRun.child_run_id));
+  if (childStatus === "unknown" || childStatus === "error") {
+    return hostLivenessCheckFailedResult(snapshot, {
+      now: input.now,
+      hostComponent: "child",
+      hostStatus: childStatus,
+      childRunId: expectedRun.child_run_id,
+      rootSessionId: lease.root_session_id,
+    });
+  }
   if (childStatus !== "running" && childStatus !== "queued") {
     return releaseActiveRuntimeOwnership(snapshot, input.workflow, {
       now: input.now,
@@ -1193,7 +1241,81 @@ async function repairActiveRuntimeHostLiveness(
     });
   }
 
-  return undefined;
+  return clearHostLivenessBlockIfPresent(snapshot, input.now);
+}
+
+function hostLivenessCheckFailedResult(
+  snapshot: IssueSnapshot,
+  input: {
+    now: string;
+    hostComponent: "root" | "child";
+    hostStatus: string;
+    rootSessionId: string;
+    childRunId?: string;
+  },
+): { snapshot: IssueSnapshot; history: HistoryEntry[] } | undefined {
+  const previousBlockedBy = Array.isArray(snapshot.runtime_context_json.blocked_by)
+    ? snapshot.runtime_context_json.blocked_by.map(String)
+    : [];
+  const blockedBy = [...new Set([...previousBlockedBy, "host_liveness"])];
+  const message = `Host ${input.hostComponent} liveness is ${input.hostStatus}; will retry before releasing ownership`;
+  if (
+    previousBlockedBy.includes("host_liveness") &&
+    snapshot.runtime_context_json.last_error === message
+  ) {
+    return undefined;
+  }
+  const next = structuredClone(snapshot) as IssueSnapshot;
+  next.runtime_context_json = {
+    ...next.runtime_context_json,
+    blocked_by: blockedBy,
+    last_error: message,
+  };
+  return {
+    snapshot: next,
+    history: [{
+      event_type: "admin_action",
+      payload: {
+        action: "host_liveness_check_failed",
+        host_component: input.hostComponent,
+        host_status: input.hostStatus,
+        root_session_id: input.rootSessionId,
+        ...(input.childRunId === undefined ? {} : { child_run_id: input.childRunId }),
+        at: input.now,
+      },
+    }],
+  };
+}
+
+function clearHostLivenessBlockIfPresent(
+  snapshot: IssueSnapshot,
+  now: string,
+): { snapshot: IssueSnapshot; history: HistoryEntry[] } | undefined {
+  const blockedBy = Array.isArray(snapshot.runtime_context_json.blocked_by)
+    ? snapshot.runtime_context_json.blocked_by.map(String)
+    : [];
+  if (!blockedBy.includes("host_liveness")) return undefined;
+
+  const remaining = blockedBy.filter((value) => value !== "host_liveness");
+  const next = structuredClone(snapshot) as IssueSnapshot;
+  if (remaining.length > 0) {
+    next.runtime_context_json.blocked_by = remaining;
+  } else {
+    delete next.runtime_context_json.blocked_by;
+  }
+  if (typeof next.runtime_context_json.last_error === "string" && next.runtime_context_json.last_error.startsWith("Host ")) {
+    delete next.runtime_context_json.last_error;
+  }
+  return {
+    snapshot: next,
+    history: [{
+      event_type: "admin_action",
+      payload: {
+        action: "host_liveness_recovered",
+        at: now,
+      },
+    }],
+  };
 }
 
 function safeHostRootStatus(read: () => { status: "live" | "missing" | "unknown" }): "live" | "missing" | "unknown" | "error" {
@@ -1844,20 +1966,24 @@ function verifierArtifactRejectedResult(input: {
   now: string;
 }) {
   const message = errorMessage(input.error);
-  const result = applyRuntimeEvents(input.snapshot, input.workflow, [{
-    type: "operator_quarantine",
-    reason: `Verifier artifact rejected: ${message}`,
-  }]);
+  const result = releaseActiveRuntimeOwnership(input.snapshot, input.workflow, {
+    now: input.now,
+    reasonCode: "artifact_rejected_retryable",
+    details: {
+      error: message,
+    },
+  });
   result.snapshot.runtime_context_json = {
     ...result.snapshot.runtime_context_json,
     last_error: message,
-    blocked_by: ["verifier_artifact"],
+    recoverable: true,
   };
+  delete result.snapshot.runtime_context_json.blocked_by;
   result.history.push({
     event_type: "verifier_artifact_rejected",
     payload: {
       reason: message,
-      blocked_by: "verifier_artifact",
+      retryable: true,
       at: input.now,
     },
   });
@@ -2107,7 +2233,7 @@ function dependencyBlockedByForSnapshot(snapshot: IssueSnapshot): string[] {
 function recoverableBlockedByForSnapshot(snapshot: IssueSnapshot): string[] {
   const blockedBy = snapshot.runtime_context_json.blocked_by;
   if (!Array.isArray(blockedBy)) return [];
-  return blockedBy.map(String).filter((value) => value === "sync_worktree");
+  return blockedBy.map(String).filter((value) => value === "sync_worktree" || value === "host_liveness");
 }
 
 function arraysEqual(left: string[], right: string[]): boolean {

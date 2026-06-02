@@ -11,7 +11,7 @@ export interface SchedulableIssue {
 export interface ScheduleResult {
   startable: SchedulableIssue[];
   blocked: SchedulableIssue[];
-  quarantined: Array<SchedulableIssue & { reason: "dependency_cycle" | "missing_dependency" }>;
+  quarantined: Array<SchedulableIssue & { reason: "dependency_cycle" | "missing_dependency"; dependency?: number }>;
   metrics: {
     scheduler_issues_loaded: number;
     scheduler_dependency_edges: number;
@@ -44,7 +44,7 @@ export function scheduleReadyIssues(input: {
   for (const candidate of ready) {
     const missing = candidate.dependsOn.find((dependency) => !byNumber.has(dependency));
     if (missing !== undefined) {
-      quarantined.push({ ...candidate, reason: "missing_dependency" });
+      quarantined.push({ ...candidate, reason: "missing_dependency", dependency: missing });
       continue;
     }
 
