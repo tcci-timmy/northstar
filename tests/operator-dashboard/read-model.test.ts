@@ -231,12 +231,39 @@ test("accepted artifact summaries include canonical artifact history id and boun
 
   assert.equal(detail.acceptedArtifacts.length, 1);
   assert.equal(artifact.historyId, 8);
+  assert.equal(detail.acceptedArtifacts[0].artifactHistoryId, 42);
   assert.equal(artifact.artifact_history_id, 42);
   assert.equal(artifact.kind, "verification_report");
   assert.doesNotMatch(artifact.summary as string, /ghp_/);
   assert.match(artifact.summary as string, /\[REDACTED\]/);
   assert.match(artifact.summary as string, /\.\.\.\[truncated\]$/);
   assert.ok((artifact.summary as string).length <= 514);
+});
+
+test("accepted artifact summaries are capped at 20 most recent successful receipts", () => {
+  const snapshot = newIssueSnapshot("github:artifact-cap", { lifecycle_state: "running" });
+  const history: HistoryEntry[] = Array.from({ length: 25 }, (_, index) => ({
+    id: index + 1,
+    sequence: index + 1,
+    event_type: "child_artifact_received",
+    created_at: `2026-06-02T05:${String(index).padStart(2, "0")}:00.000Z`,
+    payload: {
+      status: "succeeded",
+      artifact_history_id: 100 + index,
+      summary: `Artifact ${index + 1}`,
+    },
+  }));
+
+  const detail = buildNorthstarIssueDetail({
+    project,
+    snapshot,
+    history,
+    now: "2026-06-02T05:30:00.000Z",
+  });
+
+  assert.equal(detail.acceptedArtifacts.length, 20);
+  assert.deepEqual(detail.acceptedArtifacts.map((artifact) => artifact.historyId), Array.from({ length: 20 }, (_, index) => index + 6));
+  assert.deepEqual(detail.acceptedArtifacts.map((artifact) => artifact.artifactHistoryId), Array.from({ length: 20 }, (_, index) => index + 105));
 });
 
 test("projection retry for one target remains retry-sync after success for another target", () => {

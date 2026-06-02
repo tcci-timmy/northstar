@@ -21,6 +21,7 @@ export interface NorthstarIssueDetailReadInput {
 }
 
 const hostAdapters = new Set<HostAdapterName>(["codex", "opencode", "pi"]);
+const maxAcceptedArtifacts = 20;
 
 export function buildNorthstarBoard(input: DashboardReadInput): NorthstarBoard {
   const groups = lifecycleStates.map((lifecycle) => ({
@@ -160,7 +161,7 @@ function acceptedArtifactsForHistory(history: HistoryEntry[]): NorthstarArtifact
     history.map((entry) => [entry.id ?? entry.sequence ?? 0, entry] as const),
   );
 
-  return history.flatMap((entry) => {
+  return history.flatMap((entry): NorthstarArtifactSummary[] => {
     if (entry.event_type !== "child_artifact_received") return [];
     const status = stringValue(entry.payload.status);
     if (status !== "succeeded" && status !== "success" && status !== "pass") return [];
@@ -169,13 +170,15 @@ function acceptedArtifactsForHistory(history: HistoryEntry[]): NorthstarArtifact
     const artifactEntry = artifactHistoryIdNumber === null ? undefined : artifactsByHistoryId.get(artifactHistoryIdNumber);
     const kind = artifactKindForReceipt(entry, artifactEntry, artifactHistoryIdNumber);
     const summary = artifactSummaryForReceipt(entry, artifactEntry, artifactHistoryIdNumber);
+    const historyId = entry.id ?? entry.sequence ?? 0;
     return [{
-      historyId: entry.id ?? entry.sequence ?? 0,
+      historyId,
+      artifactHistoryId: artifactHistoryIdNumber ?? historyId,
       artifact_history_id: artifactHistoryId,
       kind,
       summary,
-    } as NorthstarArtifactSummary];
-  });
+    }];
+  }).slice(-maxAcceptedArtifacts);
 }
 
 function artifactKindForReceipt(entry: HistoryEntry, artifactEntry: HistoryEntry | undefined, artifactHistoryId: number | null): string {

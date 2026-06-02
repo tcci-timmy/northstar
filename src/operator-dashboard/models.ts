@@ -81,6 +81,8 @@ export interface NorthstarSessionLink {
 
 export interface NorthstarArtifactSummary {
   historyId: number;
+  artifactHistoryId: number;
+  artifact_history_id: unknown;
   kind: string;
   summary: string;
 }
