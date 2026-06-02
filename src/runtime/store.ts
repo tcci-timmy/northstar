@@ -78,9 +78,44 @@ export class SqliteControlPlaneStore {
 
   listHistoriesByIssueId(issueIds: string[]): Map<string, HistoryEntry[]> {
     const histories = new Map<string, HistoryEntry[]>();
-    for (const issueId of issueIds) {
-      histories.set(issueId, this.listHistory(issueId));
+    if (issueIds.length === 0) {
+      return histories;
     }
+
+    const uniqueIssueIds = [...new Set(issueIds)];
+    for (const issueId of uniqueIssueIds) {
+      histories.set(issueId, []);
+    }
+
+    const placeholders = uniqueIssueIds.map(() => "?").join(", ");
+    const rows = this.db.prepare(`
+      SELECT issue_id, id, sequence, event_type, payload_json, created_at
+      FROM issue_history
+      WHERE issue_id IN (${placeholders})
+      ORDER BY issue_id, sequence
+    `).all(...uniqueIssueIds) as {
+      issue_id: string;
+      id: number;
+      sequence: number;
+      event_type: string;
+      payload_json: string;
+      created_at: string;
+    }[];
+
+    for (const row of rows) {
+      const history: HistoryEntry = {
+        id: row.id,
+        sequence: row.sequence,
+        event_type: row.event_type,
+        payload: JSON.parse(row.payload_json),
+        created_at: row.created_at,
+      };
+      const list = histories.get(row.issue_id);
+      if (list) {
+        list.push(history);
+      }
+    }
+
     return histories;
   }
 
@@ -244,6 +279,9 @@ export class SqliteControlPlaneStore {
         payload_json TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+
+      CREATE INDEX IF NOT EXISTS idx_issue_history_issue_id_sequence
+      ON issue_history(issue_id, sequence);
 
     `);
   }
