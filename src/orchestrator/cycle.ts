@@ -7,7 +7,7 @@ import { ArtifactValidationError } from "../runtime/artifacts.ts";
 import { repairSnapshot } from "../runtime/repair.ts";
 import { activeLifecycleStates, applyRuntimeEvents, type RuntimeEvent } from "../runtime/state-machine.ts";
 import { SqliteControlPlaneStore } from "../runtime/store.ts";
-import type { IssueSnapshot, RuntimeContext } from "../types/control-plane.ts";
+import type { HistoryEntry, IssueSnapshot, RuntimeContext } from "../types/control-plane.ts";
 import type { HostAdapter } from "../types/host.ts";
 import { loadWorkflow, type RoleDefinition, type WorkflowDefinition } from "../types/workflow.ts";
 import type { DomainDriverContext, PullRequestResult, ReleaseSyncWorktreeResult } from "./domain-driver.ts";
@@ -653,6 +653,7 @@ export function createProductionOrchestrator(options: {
         snapshots: allIssues,
         store: options.store,
         workflow,
+        host: options.host,
         observability: options.observability,
         metrics: manual,
         projectId: options.projectId,
@@ -1031,6 +1032,7 @@ async function repairRuntimeInvariantsBeforeScheduling(input: {
   snapshots: IssueSnapshot[];
   store: SqliteControlPlaneStore;
   workflow: WorkflowDefinition;
+  host: HostAdapter;
   observability?: ProductionObservability;
   metrics: ReturnType<typeof emptyManualCliMetrics>;
   projectId?: string;
@@ -1040,6 +1042,11 @@ async function repairRuntimeInvariantsBeforeScheduling(input: {
   let repaired = false;
   for (const snapshot of input.snapshots) {
     const result = repairSnapshot(snapshot, input.now, input.workflow);
+    const hostRepair = await repairActiveRuntimeHostLiveness(input, result.snapshot, input.workflow);
+    if (hostRepair !== undefined) {
+      result.snapshot = hostRepair.snapshot;
+      result.history.push(...hostRepair.history);
+    }
     if (result.history.length === 0) continue;
 
     input.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, result.history, result.snapshot);
@@ -1066,6 +1073,104 @@ async function repairRuntimeInvariantsBeforeScheduling(input: {
     });
   }
   return repaired;
+}
+
+async function repairActiveRuntimeHostLiveness(
+  input: {
+    host: HostAdapter;
+    now: string;
+    workflow: WorkflowDefinition;
+  },
+  snapshot: IssueSnapshot,
+): Promise<{ snapshot: IssueSnapshot; history: HistoryEntry[] } | undefined> {
+  if (!activeLifecycleStates.includes(snapshot.lifecycle_state) || !snapshot.runtime_context_json.owner_lease) {
+    return undefined;
+  }
+
+  const lease = snapshot.runtime_context_json.owner_lease;
+  const rootStatus = await safeHostRootStatus(() => input.host.readRootStatus(lease.root_session_id));
+  if (rootStatus !== "live") {
+    return hostLivenessQuarantineResult(snapshot, input.workflow, {
+      hostComponent: "root",
+      hostStatus: rootStatus,
+      leaseRootSessionId: lease.root_session_id,
+      at: input.now,
+    });
+  }
+
+  const stageName = currentStageName(snapshot, input.workflow);
+  const expectedRole = roleNameForStage(input.workflow, stageName);
+  const expectedRun = snapshot.runtime_context_json.child_runs?.find((run) => run.role === expectedRole);
+  if (!expectedRun) {
+    return undefined;
+  }
+
+  const childStatus = await safeHostChildStatus(() => input.host.readChildStatus(expectedRun.child_run_id));
+  if (childStatus !== "running" && childStatus !== "queued") {
+    return hostLivenessQuarantineResult(snapshot, input.workflow, {
+      hostComponent: "child",
+      hostStatus: childStatus,
+      childRunId: expectedRun.child_run_id,
+      leaseRootSessionId: lease.root_session_id,
+      at: input.now,
+    });
+  }
+
+  return undefined;
+}
+
+function safeHostRootStatus(read: () => { status: "live" | "missing" | "unknown" }): "live" | "missing" | "unknown" | "error" {
+  try {
+    return read().status;
+  } catch {
+    return "error";
+  }
+}
+
+function safeHostChildStatus(read: () => { status: string }): string {
+  try {
+    return read().status;
+  } catch {
+    return "error";
+  }
+}
+
+function hostLivenessQuarantineResult(
+  snapshot: IssueSnapshot,
+  workflow: WorkflowDefinition,
+  input: {
+    hostComponent: "root" | "child";
+    hostStatus: string;
+    leaseRootSessionId: string;
+    childRunId?: string;
+    at: string;
+  },
+): { snapshot: IssueSnapshot; history: HistoryEntry[] } {
+  const reason = `Host ${input.hostComponent} process missing or stale`;
+  const result = applyRuntimeEvents(snapshot, workflow, [{
+    type: "operator_quarantine",
+    reason,
+  }]);
+  result.snapshot.runtime_context_json = {
+    ...result.snapshot.runtime_context_json,
+    last_error: `${reason}: ${input.hostStatus}`,
+    blocked_by: ["host_liveness"],
+  };
+  result.history.push({
+    event_type: "admin_action",
+    payload: {
+      action: "quarantine_active_issue_missing_host_process",
+      host_component: input.hostComponent,
+      host_status: input.hostStatus,
+      root_session_id: input.leaseRootSessionId,
+      child_run_id: input.childRunId,
+      at: input.at,
+    },
+  });
+  return {
+    snapshot: result.snapshot,
+    history: result.history,
+  };
 }
 
 async function reconcileExternalCompletionIfAvailable(input: {
@@ -1448,6 +1553,15 @@ async function reconcileCompletedSyncWorktreeRecovery(input: {
       },
     });
     input.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, result.history, result.snapshot);
+    await emitProgress(input.progress, {
+      event: "sync_worktree_refresh_retry_started",
+      issue_id: result.snapshot.issue_id,
+      issue_number: issueNumberFromSnapshot(result.snapshot),
+      lifecycle_state: result.snapshot.lifecycle_state,
+      status: "started",
+      projection_target: "sync_worktree",
+      message: `Retrying completed sync worktree refresh for expected commit ${stringValue(refresh.expected_commit)}`,
+    });
     await syncProjectProjection(input.observability, input.metrics, input.store, result.snapshot, input.workflow, input.projectId, {
       persistSyncedMarker: true,
       persistRetryMarker: true,

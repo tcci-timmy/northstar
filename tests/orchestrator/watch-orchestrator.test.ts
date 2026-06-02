@@ -1626,6 +1626,103 @@ test("run cycle repairs running issue missing expected child run", async () => {
   }
 });
 
+test("run cycle quarantines running issue when host root session is missing", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-missing-host-root-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const progressEvents: string[] = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      return { status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(runningIssueSnapshot(80));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new MissingRootHost(),
+      domain: new ThrowingDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:05:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      progress: async (event) => {
+        progressEvents.push(event.event);
+      },
+    });
+
+    const cycle = await orchestrator.runCycle({ autoRelease: false, maxStarts: 1 });
+    const repaired = store.getIssue("github:80");
+    const history = store.listHistory("github:80");
+
+    assert.equal(repaired.lifecycle_state, "quarantined");
+    assert.deepEqual(repaired.runtime_context_json.blocked_by, ["host_liveness"]);
+    assert.equal(repaired.runtime_context_json.owner_lease, undefined);
+    assert.equal(repaired.current_session_id, undefined);
+    assert.equal(repaired.runtime_context_json.last_error, "Host root process missing or stale: missing");
+    assert.equal(cycle.effectsStarted, 0);
+    assert.equal(history.some((entry) =>
+      entry.event_type === "admin_action" &&
+      entry.payload.action === "quarantine_active_issue_missing_host_process" &&
+      entry.payload.host_component === "root"
+    ), true);
+    assert.equal(progressEvents.includes("runtime_invariant_repair"), true);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("run cycle quarantines running issue when expected child process is missing", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-missing-host-child-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      return { status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(runningIssueSnapshot(81));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new MissingChildHost(),
+      domain: new ThrowingDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:05:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+    });
+
+    const cycle = await orchestrator.runCycle({ autoRelease: false, maxStarts: 1 });
+    const repaired = store.getIssue("github:81");
+    const history = store.listHistory("github:81");
+
+    assert.equal(repaired.lifecycle_state, "quarantined");
+    assert.deepEqual(repaired.runtime_context_json.blocked_by, ["host_liveness"]);
+    assert.equal(repaired.runtime_context_json.owner_lease, undefined);
+    assert.equal(repaired.current_session_id, undefined);
+    assert.equal(repaired.runtime_context_json.last_error, "Host child process missing or stale: stopped");
+    assert.equal(cycle.effectsStarted, 0);
+    assert.equal(history.some((entry) =>
+      entry.event_type === "admin_action" &&
+      entry.payload.action === "quarantine_active_issue_missing_host_process" &&
+      entry.payload.host_component === "child"
+    ), true);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("production orchestrator heartbeats all active owner leases while worker reconciliation is in flight", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-watch-worker-heartbeat-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
@@ -2101,6 +2198,66 @@ class ThrowingHost implements HostAdapter {
 
   readChildStatus() {
     return { status: "missing" };
+  }
+
+  resumeHint(rootSessionId: string) {
+    return `resume ${rootSessionId}`;
+  }
+
+  capabilities() {
+    return ["test"];
+  }
+}
+
+class MissingRootHost implements HostAdapter {
+  startRootSession(): never {
+    throw new Error("host dispatch should not start when root session is missing");
+  }
+
+  startBackgroundChild(): never {
+    throw new Error("host dispatch should not start when root session is missing");
+  }
+
+  recordHeartbeat(): { status: "recorded" } {
+    return { status: "recorded" };
+  }
+
+  readRootStatus(_root_session_id: string) {
+    return { status: "missing" as const };
+  }
+
+  readChildStatus() {
+    return { status: "running" };
+  }
+
+  resumeHint(rootSessionId: string) {
+    return `resume ${rootSessionId}`;
+  }
+
+  capabilities() {
+    return ["test"];
+  }
+}
+
+class MissingChildHost implements HostAdapter {
+  startRootSession(): never {
+    throw new Error("host dispatch should not start when child process is missing");
+  }
+
+  startBackgroundChild(): never {
+    throw new Error("host dispatch should not start when child process is missing");
+  }
+
+  recordHeartbeat(): { status: "recorded" } {
+    return { status: "recorded" };
+  }
+
+  readRootStatus(_root_session_id: string) {
+    return { status: "live" as const };
+  }
+
+  readChildStatus() {
+    return { status: "stopped" };
   }
 
   resumeHint(rootSessionId: string) {
