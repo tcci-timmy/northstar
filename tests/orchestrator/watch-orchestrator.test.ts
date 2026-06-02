@@ -627,6 +627,68 @@ test("run cycle reconciles externally merged active issue with audit history and
   }
 });
 
+test("run cycle does not release a stale verified snapshot after external completion", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-external-completed-verified-stale-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:56", {
+      lifecycle_state: "verified",
+      stage_cursor: "release",
+      runtime_context_json: {
+        issue_packet: {
+          issue_number: "56",
+          title: "Already externally merged verified issue",
+          raw_text: "PR was merged outside the release worker",
+          source_url: "https://github.test/owner/repo/issues/56",
+        },
+        pr: {
+          prNumber: 99,
+          prUrl: "https://github.test/owner/repo/pull/99",
+          branch: "northstar/issue-56",
+          commitSha: "external-head-99",
+        },
+      },
+    }));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new ExternallyCompletedDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    const cycle = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    const snapshot = store.getIssue("github:56");
+    const history = store.listHistory("github:56");
+
+    assert.equal(cycle.effectsStarted, 0);
+    assert.equal(snapshot.lifecycle_state, "completed");
+    assert.equal(snapshot.current_session_id, undefined);
+    assert.equal(snapshot.runtime_context_json.owner_lease, undefined);
+    assert.equal(history.some((entry) => entry.event_type === "external_merge_detected"), true);
+    assert.equal(history.some((entry) => entry.event_type === "release_started"), false);
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "completed");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("reconcile recovers external merge after verifier artifact ingestion failure", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-verifier-fail-external-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
@@ -672,8 +734,8 @@ test("reconcile recovers external merge after verifier artifact ingestion failur
   }
 });
 
-test("reconcile quarantines verifier artifact ingestion failure without hard exit", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-verifier-fail-quarantine-"));
+test("reconcile treats verifier artifact ingestion failure as retryable without hard exit", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-verifier-fail-retryable-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
   const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
   const observability: ProductionObservability = {
@@ -704,21 +766,22 @@ test("reconcile quarantines verifier artifact ingestion failure without hard exi
     const snapshot = store.getIssue("github:59");
     const history = store.listHistory("github:59");
 
-    assert.equal(result.issue.lifecycle_state, "quarantined");
-    assert.equal(snapshot.lifecycle_state, "quarantined");
+    assert.equal(result.issue.lifecycle_state, "ready");
+    assert.equal(snapshot.lifecycle_state, "ready");
     assert.equal(snapshot.runtime_context_json.last_error, "browser acceptance requires a structured verifier evidence artifact");
-    assert.deepEqual(snapshot.runtime_context_json.blocked_by, ["verifier_artifact"]);
+    assert.equal(snapshot.runtime_context_json.blocked_by, undefined);
+    assert.equal(snapshot.runtime_context_json.runtime_recovery?.reason_code, "artifact_rejected_retryable");
     assert.equal(history.some((entry) => entry.event_type === "verifier_artifact_rejected"), true);
-    assert.equal(projectSyncs.at(-1)?.lifecycleState, "quarantined");
-    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Blocked");
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "ready");
+    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Todo");
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("reconcile treats typed artifact validation failures as issue-scoped quarantine", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-artifact-validation-quarantine-"));
+test("reconcile treats typed artifact validation failures as retryable issue recovery", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-artifact-validation-retryable-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
 
   try {
@@ -736,9 +799,10 @@ test("reconcile treats typed artifact validation failures as issue-scoped quaran
     const result = await orchestrator.reconcileIssue({ issueId: "github:60" });
     const snapshot = store.getIssue("github:60");
 
-    assert.equal(result.issue.lifecycle_state, "quarantined");
-    assert.equal(snapshot.lifecycle_state, "quarantined");
-    assert.deepEqual(snapshot.runtime_context_json.blocked_by, ["verifier_artifact"]);
+    assert.equal(result.issue.lifecycle_state, "ready");
+    assert.equal(snapshot.lifecycle_state, "ready");
+    assert.equal(snapshot.runtime_context_json.blocked_by, undefined);
+    assert.equal(snapshot.runtime_context_json.runtime_recovery?.reason_code, "artifact_rejected_retryable");
     assert.equal(store.listHistory("github:60").some((entry) => entry.event_type === "verifier_artifact_rejected"), true);
   } finally {
     store.close();
@@ -778,16 +842,16 @@ test("reconcile preserves PR metadata when verifier artifact validation fails af
     const snapshot = store.getIssue("github:61");
     const history = store.listHistory("github:61");
 
-    assert.equal(result.issue.lifecycle_state, "quarantined");
-    assert.equal(snapshot.lifecycle_state, "quarantined");
+    assert.equal(result.issue.lifecycle_state, "ready");
+    assert.equal(snapshot.lifecycle_state, "ready");
     assert.equal((snapshot.runtime_context_json.pr as { prNumber?: number }).prNumber, 41);
     assert.equal((snapshot.runtime_context_json.pr as { prUrl?: string }).prUrl, "https://github.test/owner/repo/pull/41");
     assert.equal((snapshot.runtime_context_json.pr as { commitSha?: string }).commitSha, "head-41");
     assert.equal(history.some((entry) => entry.event_type === "pull_request_recorded"), true);
     assert.equal(history.some((entry) => entry.event_type === "verifier_artifact_rejected"), true);
-    assert.equal(projectSyncs.at(-1)?.lifecycleState, "quarantined");
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "ready");
     assert.equal(projectSyncs.at(-1)?.fields?.["PR URL"], "https://github.test/owner/repo/pull/41");
-    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Blocked");
+    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Todo");
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
@@ -1028,6 +1092,72 @@ test("production orchestrator persists retryable Project projection failures wit
     assert.equal(projectionFailures[0]?.payload.projection_target, "github_project");
     assert.equal(orchestrator.metrics().manual.github_projection_failures_retryable, 1);
     assert.equal(orchestrator.metrics().manual.github_projection_failures_do_not_mutate_lifecycle, 1);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("run cycle projects ready issue with missing dependency as blocked instead of silently staying Todo", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-missing-dependency-blocked-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ issueNumber: number; lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const issueProgress: Array<{ issueNumber: number; lifecycleState: string; blockedBy?: string[] }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress(input) {
+      issueProgress.push({
+        issueNumber: input.issueNumber,
+        lifecycleState: input.lifecycleState,
+        blockedBy: input.blockedBy,
+      });
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    await createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new ThrowingDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:15:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+    }).intakeIssue({
+      issueNumber: 41,
+      title: "Missing dependency",
+      body: "Depends-On: #999\n\nDo the dependent work.",
+      sourceUrl: "https://github.test/owner/repo/issues/41",
+      labels: ["northstar:ready"],
+    });
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new ThrowingDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:15:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+    });
+
+    const cycle = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    const dependent = store.getIssue("github:41");
+    const history = store.listHistory("github:41");
+
+    assert.equal(cycle.effectsStarted, 0);
+    assert.equal(dependent.lifecycle_state, "ready");
+    assert.deepEqual(dependent.runtime_context_json.blocked_by, ["dependency:999:missing"]);
+    assert.equal(dependent.runtime_context_json.last_error, "Dependency #999 is missing");
+    assert.equal(history.some((entry) => entry.event_type === "dependency_blocked"), true);
+    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Blocked");
+    assert.equal(projectSyncs.at(-1)?.fields?.["Blocked By"], "dependency:999:missing");
+    assert.deepEqual(issueProgress.at(-1)?.blockedBy, ["dependency:999:missing"]);
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
@@ -1772,7 +1902,7 @@ test("run cycle releases running issue when expected child process is missing", 
   }
 });
 
-test("production orchestrator heartbeats all active owner leases while worker reconciliation is in flight", async () => {
+test("production orchestrator heartbeats only the reconciled owner lease while worker reconciliation is in flight", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-watch-worker-heartbeat-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
   const projectSyncs: Array<{ issueNumber: number; lifecycleState: string; fields?: Record<string, unknown> }> = [];
@@ -1793,8 +1923,7 @@ test("production orchestrator heartbeats all active owner leases while worker re
     const heartbeatGate = new Promise<void>((resolve, reject) => {
       const poll = setInterval(() => {
         const issue53Heartbeat = store.listHistory("github:53").some((entry) => entry.event_type === "owner_heartbeat");
-        const issue54Heartbeat = store.listHistory("github:54").some((entry) => entry.event_type === "owner_heartbeat");
-        if (issue53Heartbeat && issue54Heartbeat) {
+        if (issue53Heartbeat) {
           clearInterval(poll);
           clearTimeout(timeout);
           resolve();
@@ -1826,7 +1955,7 @@ test("production orchestrator heartbeats all active owner leases while worker re
 
     assert.equal(domain.finalizeCalls, 1);
     assert.equal(history53.some((entry) => entry.event_type === "owner_heartbeat"), true);
-    assert.equal(history54.some((entry) => entry.event_type === "owner_heartbeat"), true);
+    assert.equal(history54.some((entry) => entry.event_type === "owner_heartbeat"), false);
     assert.equal(history53.some((entry) =>
       entry.event_type === "admin_action" &&
       entry.payload.action === "quarantine_active_issue_without_valid_lease"
@@ -1838,6 +1967,58 @@ test("production orchestrator heartbeats all active owner leases while worker re
     assert.equal(snapshot53.lifecycle_state, "verified");
     assert.equal(snapshot54.lifecycle_state, "running");
     assert.equal(projectSyncs.at(-1)?.lifecycleState, "verified");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("run cycle preserves active ownership on unknown host liveness and records retryable evidence", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-unknown-host-liveness-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ issueNumber: number; lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(runningIssueSnapshot(81));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new UnknownRootHost(),
+      domain: new ThrowingDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:05:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+    });
+
+    const cycle = await orchestrator.runCycle({ autoRelease: false, maxStarts: 1 });
+    const snapshot = store.getIssue("github:81");
+    const history = store.listHistory("github:81");
+
+    assert.equal(cycle.effectsStarted, 0);
+    assert.equal(snapshot.lifecycle_state, "running");
+    assert.equal(snapshot.runtime_context_json.owner_lease?.lease_id, "lease-implementation-github:81");
+    assert.equal(snapshot.current_session_id, "root-81");
+    assert.equal(snapshot.runtime_context_json.child_runs?.[0]?.status, "running");
+    assert.equal(history.some((entry) =>
+      entry.event_type === "admin_action" &&
+      entry.payload.action === "host_liveness_check_failed" &&
+      entry.payload.host_status === "unknown"
+    ), true);
+    assert.equal(history.some((entry) =>
+      entry.event_type === "admin_action" &&
+      entry.payload.action === "release_active_runtime_ownership"
+    ), false);
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "running");
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
@@ -2273,6 +2454,36 @@ class MissingRootHost implements HostAdapter {
 
   readRootStatus(_root_session_id: string) {
     return { status: "missing" as const };
+  }
+
+  readChildStatus() {
+    return { status: "running" };
+  }
+
+  resumeHint(rootSessionId: string) {
+    return `resume ${rootSessionId}`;
+  }
+
+  capabilities() {
+    return ["test"];
+  }
+}
+
+class UnknownRootHost implements HostAdapter {
+  startRootSession(): never {
+    throw new Error("host dispatch should not start when root liveness is unknown");
+  }
+
+  startBackgroundChild(): never {
+    throw new Error("host dispatch should not start when root liveness is unknown");
+  }
+
+  recordHeartbeat(): { status: "recorded" } {
+    return { status: "recorded" };
+  }
+
+  readRootStatus(_root_session_id: string) {
+    return { status: "unknown" as const };
   }
 
   readChildStatus() {

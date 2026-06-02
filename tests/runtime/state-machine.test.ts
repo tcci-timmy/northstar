@@ -41,6 +41,13 @@ const transitionCases = [
     expectedMessage: "duplicate_owner_lease",
   },
   {
+    name: "terminal issue cannot acquire owner lease",
+    snapshot: newIssueSnapshot("2b", { lifecycle_state: "completed" }),
+    events: [{ type: "claim_owner_lease", lease }],
+    expectedLifecycle: "completed",
+    expectedMessage: "terminal_owner_lease",
+  },
+  {
     name: "heartbeat increments owner lease sequence",
     snapshot: newIssueSnapshot("3", { lifecycle_state: "running", owner_lease: lease }),
     events: [{ type: "heartbeat", lease_id: "lease-1", at: "2026-05-29T03:00:30.000Z", ttl_seconds: 180 }],

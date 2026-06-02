@@ -311,6 +311,11 @@ function applyRuntimeEvent(
 
 function claimOwnerLease(result: StateMachineResult, workflow: WorkflowDefinition, lease: OwnerLease): void {
   const snapshot = result.snapshot;
+  if (isTerminalLifecycleState(snapshot.lifecycle_state)) {
+    addMessage(result, "terminal_owner_lease", "Terminal issue cannot acquire an owner lease.");
+    return;
+  }
+
   if (isActive(snapshot.lifecycle_state) && snapshot.runtime_context_json.owner_lease) {
     addMessage(result, "duplicate_owner_lease", "Active issue already has an owner lease.");
     return;
