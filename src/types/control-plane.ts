@@ -1,3 +1,5 @@
+import type { HostCapabilityReport } from "../adapters/host/capabilities.ts";
+
 export const lifecycleStates = [
   "ready",
   "claimed",
@@ -51,6 +53,7 @@ export interface ChildRun {
   started_at: string;
   last_seen_at: string;
   artifact_history_id?: number;
+  capability_report?: HostCapabilityReport;
 }
 
 export interface RuntimeContext {

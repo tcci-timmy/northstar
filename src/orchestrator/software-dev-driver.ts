@@ -1,14 +1,14 @@
 import { commandSpec, type CommandSpec } from "../adapters/platform/process.ts";
+import type { HostCapabilityReport } from "../adapters/host/capabilities.ts";
 import { ArtifactValidationError, validateArtifactPayload } from "../runtime/artifacts.ts";
 import { redactSecrets } from "../runtime/redaction.ts";
 import type { HostAdapter, HostChildRunResult, StartBackgroundChildRequest, StartRootSessionRequest } from "../types/host.ts";
+import type { RoleDefinition } from "../types/workflow.ts";
 import type {
   DomainDriver,
   DomainDriverContext,
   FinalizeWorkerArtifactInput,
   PullRequestResult,
-  RecoverVerifierArtifactInput,
-  RefreshCompletedBaseInput,
   ReleaseResult,
   ReleaseSyncWorktreeResult,
   ReleaseVerifiedItemInput,
@@ -38,7 +38,13 @@ export interface SoftwareDevWorker {
   dispose?(): Promise<void>;
 }
 
-export interface SoftwareDevWorkerInput {
+export interface SoftwareDevWorkerRoleContext {
+  role_name?: string;
+  role?: RoleDefinition;
+  timeout_ms?: number;
+}
+
+export interface SoftwareDevWorkerInput extends SoftwareDevWorkerRoleContext {
   issue_number: number;
   issue_url: string;
   repo: string;
@@ -49,7 +55,7 @@ export interface SoftwareDevWorkerInput {
   prompt: string;
 }
 
-export interface SoftwareDevVerificationInput {
+export interface SoftwareDevVerificationInput extends SoftwareDevWorkerRoleContext {
   pr_number: number;
   pr_url: string;
   expected_fixture_path: string;
@@ -62,9 +68,8 @@ export interface SoftwareDevWorkerResult {
   session_id?: string;
   final_response: string;
   shell_fallbacks: 0;
+  capability_report?: HostCapabilityReport;
 }
-
-export type VerifierArtifactErrorWithPullRequest = Error & { pullRequest?: PullRequestResult };
 
 export interface SoftwareDevGitHubGateway {
   createFixtureBranch(input: {
@@ -130,25 +135,31 @@ export class SoftwareDevOperatorActionError extends Error {
 }
 
 export class QueuedHostSessionBridge implements HostAdapter {
-  private readonly queue: Array<{ rootSessionId: string; childRunId: string; sessionId: string }> = [];
-  private pending: { rootSessionId: string; childRunId: string; sessionId: string } | undefined;
-  private generated = 0;
+  private readonly queue: Array<{
+    rootSessionId: string;
+    childRunId: string;
+    sessionId: string;
+    capabilityReport?: HostCapabilityReport;
+  }> = [];
+  private pending: {
+    rootSessionId: string;
+    childRunId: string;
+    sessionId: string;
+    capabilityReport?: HostCapabilityReport;
+  } | undefined;
 
-  enqueue(run: { rootSessionId: string; childRunId: string; sessionId: string }): void {
+  enqueue(run: {
+    rootSessionId: string;
+    childRunId: string;
+    sessionId: string;
+    capabilityReport?: HostCapabilityReport;
+  }): void {
     this.queue.push(run);
   }
 
   startRootSession(_request: StartRootSessionRequest): { root_session_id: string } {
     this.pending = this.queue.shift();
-    if (!this.pending) {
-      this.generated += 1;
-      const rootSessionId = `planned-root-${this.generated}`;
-      this.pending = {
-        rootSessionId,
-        childRunId: `${rootSessionId}:child`,
-        sessionId: rootSessionId,
-      };
-    }
+    if (!this.pending) throw new Error("Live host queue is empty; SDK worker did not produce a root session");
     return { root_session_id: this.pending.rootSessionId };
   }
 
@@ -163,6 +174,7 @@ export class QueuedHostSessionBridge implements HostAdapter {
       status: "running",
       agent: request.role.agent,
       load_skills: request.role.load_skills,
+      capability_report: run.capabilityReport,
     };
   }
 
@@ -239,11 +251,37 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       : { path: `live://${this.kind}/${this.runId}`, branch: `${this.runId}-issue-${input.issue.number}` };
     this.branch = worktree.branch;
     this.worktreePath = worktree.path;
+    const prompt = buildSoftwareDevPrompt({
+      context: input,
+      worktreePath: this.worktreePath,
+      branch: this.branch,
+      expectedArtifactFields: ["branch", "commit_sha", "changed_files"],
+    });
+    const implementation = await this.worker.runImplementation({
+      role_name: input.role.name,
+      role: input.role.definition,
+      timeout_ms: input.role.definition.timeout_seconds * 1000,
+      issue_number: input.issue.number,
+      issue_url: input.issue.sourceUrl,
+      repo: this.repo,
+      branch: this.branch,
+      worktree_path: this.worktreePath,
+      fixture_path: this.fixturePath,
+      fixture_content: this.fixtureContent,
+      prompt,
+    });
+    validateWorkerOutput(this.kind, "implementation", implementation.final_response, this.metrics);
+    this.metrics.software_dev_driver_shell_fallbacks += implementation.shell_fallbacks;
+    this.host.enqueue({
+      rootSessionId: implementation.root_session_id,
+      childRunId: implementation.child_run_id,
+      sessionId: implementation.session_id ?? implementation.child_run_id,
+      capabilityReport: implementation.capability_report,
+    });
     return { worktreePath: this.worktreePath, branch: this.branch };
   }
 
   async finalizeWorkerArtifact(input: FinalizeWorkerArtifactInput): Promise<PullRequestResult> {
-    await this.runImplementationWorker(input);
     const branch = this.worktree ? await this.commitPreparedWorktree(input) : await this.ensureFixtureBranch(input);
     const pullRequestInput = {
       title: `${this.runId} issue ${input.issue.number}`,
@@ -260,59 +298,33 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       context: { ...input, stage: { name: "verification" } },
       worktreePath: (this.worktreePath || (input.runtimeContext.worktree_path as string | undefined)) ?? `live://${this.kind}/${this.runId}`,
       branch: branch.branch,
-      expectedArtifactFields: ["schema_version", "artifact_kind", "issue_number", "role", "status", "pr_number", "evidence", "browser_evidence"],
+      expectedArtifactFields: ["pr_number", "evidence", "status"],
     });
-    const prResult = {
+    const verification = await this.worker.runVerification({
+      role_name: input.role.name,
+      role: input.role.definition,
+      timeout_ms: input.role.definition.timeout_seconds * 1000,
+      pr_number: pr.number,
+      pr_url: pr.html_url,
+      expected_fixture_path: this.fixturePath,
+      prompt,
+    });
+    validateWorkerOutput(this.kind, "verification", verification.final_response, this.metrics);
+    validateVerifierArtifactIfBrowserRequired(input, verification.final_response, this.metrics);
+    this.metrics.software_dev_driver_shell_fallbacks += verification.shell_fallbacks;
+    this.host.enqueue({
+      rootSessionId: verification.root_session_id,
+      childRunId: verification.child_run_id,
+      sessionId: verification.session_id ?? verification.child_run_id,
+      capabilityReport: verification.capability_report,
+    });
+
+    return {
       prNumber: pr.number,
       prUrl: pr.html_url,
       branch: branch.branch,
       commitSha: branch.commit_sha,
     };
-    await this.runAndValidateVerification(input, prResult, prompt);
-
-    return prResult;
-  }
-
-  async recoverVerifierArtifact(input: RecoverVerifierArtifactInput): Promise<PullRequestResult> {
-    const worktreePath = (this.worktreePath || (input.runtimeContext.worktree_path as string | undefined)) ?? `live://${this.kind}/${this.runId}`;
-    const prompt = [
-      buildSoftwareDevPrompt({
-        context: input,
-        worktreePath,
-        branch: input.pullRequest.branch,
-        expectedArtifactFields: ["schema_version", "artifact_kind", "issue_number", "role", "status", "pr_number", "evidence", "browser_evidence", "recovery"],
-      }),
-      "",
-      "Recovery context:",
-      "- Re-validate the existing pull request and worktree evidence.",
-      "- Do not create a new pull request.",
-      "- Return a structured verifier evidence artifact.",
-    ].join("\n");
-    await this.runAndValidateVerification(input, input.pullRequest, prompt);
-    return input.pullRequest;
-  }
-
-  private async runImplementationWorker(input: DomainDriverContext): Promise<void> {
-    const branch = this.branch || String(input.runtimeContext.branch ?? `${this.runId}-issue-${input.issue.number}`);
-    const worktreePath = this.worktreePath || (typeof input.runtimeContext.worktree_path === "string" ? input.runtimeContext.worktree_path : undefined);
-    const prompt = buildSoftwareDevPrompt({
-      context: input,
-      worktreePath: worktreePath ?? `live://${this.kind}/${this.runId}`,
-      branch,
-      expectedArtifactFields: ["branch", "commit_sha", "changed_files"],
-    });
-    const implementation = await this.worker.runImplementation({
-      issue_number: input.issue.number,
-      issue_url: input.issue.sourceUrl,
-      repo: this.repo,
-      branch,
-      worktree_path: worktreePath,
-      fixture_path: this.fixturePath,
-      fixture_content: this.fixtureContent,
-      prompt,
-    });
-    validateWorkerOutput(this.kind, "implementation", implementation.final_response, this.metrics);
-    this.metrics.software_dev_driver_shell_fallbacks += implementation.shell_fallbacks;
   }
 
   private async commitPreparedWorktree(input: FinalizeWorkerArtifactInput): Promise<{ branch: string; commit_sha: string }> {
@@ -387,10 +399,6 @@ export class SoftwareDevDomainDriver implements DomainDriver {
         mergeSha: merge.sha,
       };
     }
-  }
-
-  async refreshCompletedBase(input: RefreshCompletedBaseInput): Promise<ReleaseSyncWorktreeResult> {
-    return await this.syncBaseWorktreeAfterMerge(input.mergeSha);
   }
 
   private async syncBaseWorktreeAfterMerge(expectedCommit: string): Promise<ReleaseSyncWorktreeResult> {
@@ -468,6 +476,9 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       "- Do not create a second PR.",
     ].join("\n");
     const implementation = await this.worker.runImplementation({
+      role_name: input.role.name,
+      role: input.role.definition,
+      timeout_ms: input.role.definition.timeout_seconds * 1000,
       issue_number: input.issue.number,
       issue_url: input.issue.sourceUrl,
       repo: this.repo,
@@ -483,6 +494,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       rootSessionId: implementation.root_session_id,
       childRunId: implementation.child_run_id,
       sessionId: implementation.session_id ?? implementation.child_run_id,
+      capabilityReport: implementation.capability_report,
     });
 
     const committed = this.worktree
@@ -493,41 +505,25 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       context: { ...input, stage: { name: "verification" } },
       worktreePath,
       branch: committed.branch,
-      expectedArtifactFields: ["schema_version", "artifact_kind", "issue_number", "role", "status", "pr_number", "evidence", "browser_evidence", "merge_conflict_recovery"],
+      expectedArtifactFields: ["pr_number", "evidence", "status", "merge_conflict_recovery"],
     });
-    await this.runAndValidateVerification(input, {
-      prNumber,
-      prUrl,
-      branch: committed.branch,
-      commitSha: committed.commit_sha,
-    }, verificationPrompt);
-  }
-
-  private async runAndValidateVerification(
-    input: DomainDriverContext,
-    pullRequest: PullRequestResult,
-    prompt: string,
-  ): Promise<void> {
     const verification = await this.worker.runVerification({
-      pr_number: pullRequest.prNumber,
-      pr_url: pullRequest.prUrl,
+      role_name: input.role.name,
+      role: input.role.definition,
+      timeout_ms: input.role.definition.timeout_seconds * 1000,
+      pr_number: prNumber,
+      pr_url: prUrl,
       expected_fixture_path: this.fixturePath,
-      prompt,
+      prompt: verificationPrompt,
     });
-    try {
-      validateWorkerOutput(this.kind, "verification", verification.final_response, this.metrics);
-      validateVerifierArtifactIfBrowserRequired(input, verification.final_response, this.metrics, {
-        pullRequest,
-        baseBranch: this.baseBranch,
-      });
-    } catch (error) {
-      throw attachPullRequestToError(error, pullRequest);
-    }
+    validateWorkerOutput(this.kind, "verification", verification.final_response, this.metrics);
+    validateVerifierArtifactIfBrowserRequired(input, verification.final_response, this.metrics);
     this.metrics.software_dev_driver_shell_fallbacks += verification.shell_fallbacks;
     this.host.enqueue({
       rootSessionId: verification.root_session_id,
       childRunId: verification.child_run_id,
       sessionId: verification.session_id ?? verification.child_run_id,
+      capabilityReport: verification.capability_report,
     });
   }
 
@@ -585,10 +581,6 @@ export function buildSoftwareDevPrompt(input: {
     "- Do not leave long-running foreground commands running. Do not run `npm run dev` as a foreground command.",
     "- Use build, unit, coverage, or Playwright commands that terminate.",
     "- If a dev server is required for browser tests, rely on the Playwright webServer config or start and stop it within the same command.",
-    "- Do not merge pull requests from this worker stage.",
-    "- Do not close GitHub issues from this worker stage.",
-    "- Do not change GitHub Project terminal fields from this worker stage.",
-    "- Only Northstar's release stage may merge PRs or close issues. Treat acceptance criteria mentioning merged PRs or closed issues as release-stage responsibilities.",
     "- Before final response, stop any server process you started and summarize the terminating verification commands you ran.",
   ].join("\n");
 }
@@ -609,109 +601,26 @@ function validateVerifierArtifactIfBrowserRequired(
   context: DomainDriverContext,
   finalResponse: string,
   metrics: SoftwareDevMetrics,
-  options: { pullRequest?: PullRequestResult; baseBranch?: string } = {},
 ): void {
   if (!browserAcceptanceRequired(context)) return;
-  const artifact = extractStructuredVerifierArtifact(finalResponse);
-  if (artifact === undefined) {
+  let artifact: unknown;
+  try {
+    artifact = JSON.parse(finalResponse);
+  } catch (error) {
     metrics.software_dev_malformed_artifacts_rejected += 1;
-    throw new Error("browser acceptance requires a structured verifier evidence artifact");
+    throw new Error("browser acceptance requires a structured verifier evidence artifact", { cause: error });
   }
   if (typeof artifact !== "object" || artifact === null || Array.isArray(artifact)) {
     metrics.software_dev_malformed_artifacts_rejected += 1;
     throw new Error("browser acceptance requires a structured verifier evidence artifact");
   }
   try {
-    validateArtifactPayload({ ...normalizeVerifierEvidenceArtifact(artifact as Record<string, unknown>, context, options), browser_required: true });
+    validateArtifactPayload({ ...(artifact as Record<string, unknown>), browser_required: true });
   } catch (error) {
     if (error instanceof ArtifactValidationError) {
       metrics.software_dev_malformed_artifacts_rejected += 1;
     }
     throw error;
-  }
-}
-
-function normalizeVerifierEvidenceArtifact(
-  artifact: Record<string, unknown>,
-  context: DomainDriverContext,
-  options: { pullRequest?: PullRequestResult; baseBranch?: string },
-): Record<string, unknown> {
-  if (!looksLikeVerifierEvidence(artifact)) return artifact;
-  const normalized = {
-    schema_version: "1.0",
-    issue_number: context.issue.number,
-    role: context.role.name,
-    observed_at: new Date().toISOString(),
-    summary: "verifier evidence",
-    retryable: false,
-    pr_number: options.pullRequest?.prNumber,
-    base_branch: options.baseBranch ?? baseBranchFromContext(context) ?? "main",
-    gate_results: [{ name: "verifier evidence", status: "pass" }],
-    verifier: { role: context.role.name },
-    ...artifact,
-  };
-  if (artifact.artifact_kind !== "evidence_packet") {
-    normalized.artifact_kind = "evidence_packet";
-  }
-  if (artifact.status === "passed" || artifact.status === "completed" || artifact.status === "success") {
-    normalized.status = "pass";
-  }
-  normalized.issue_number = canonicalNumber(normalized.issue_number, context.issue.number);
-  normalized.pr_number = canonicalNumber(normalized.pr_number, options.pullRequest?.prNumber);
-  return normalized;
-}
-
-function canonicalNumber(value: unknown, fallback: number | undefined): unknown {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
-    return Number(value);
-  }
-  return fallback ?? value;
-}
-
-function baseBranchFromContext(context: DomainDriverContext): string | undefined {
-  const packet = context.runtimeContext.issue_packet;
-  if (typeof packet !== "object" || packet === null) return undefined;
-  const value = (packet as { base_branch?: unknown }).base_branch;
-  return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-function looksLikeVerifierEvidence(artifact: Record<string, unknown>): boolean {
-  return artifact.browser_evidence !== undefined ||
-    artifact.pr_number !== undefined ||
-    artifact.gate_results !== undefined ||
-    artifact.verifier !== undefined;
-}
-
-function attachPullRequestToError(error: unknown, pullRequest: PullRequestResult): VerifierArtifactErrorWithPullRequest {
-  if (error instanceof Error) {
-    (error as VerifierArtifactErrorWithPullRequest).pullRequest = pullRequest;
-    return error as VerifierArtifactErrorWithPullRequest;
-  }
-  const wrapped = new Error(String(error)) as VerifierArtifactErrorWithPullRequest;
-  wrapped.pullRequest = pullRequest;
-  return wrapped;
-}
-
-function extractStructuredVerifierArtifact(finalResponse: string): unknown {
-  const trimmed = finalResponse.trim();
-  if (trimmed.length === 0) return undefined;
-  const direct = parseJsonObject(trimmed);
-  if (direct !== undefined) return direct;
-
-  const fencedBlocks = [...trimmed.matchAll(/```(?:json|northstar:evidence_packet)?\s*\n([\s\S]*?)```/gi)];
-  for (const block of fencedBlocks) {
-    const parsed = parseJsonObject(block[1]?.trim() ?? "");
-    if (parsed !== undefined) return parsed;
-  }
-  return undefined;
-}
-
-function parseJsonObject(value: string): unknown {
-  try {
-    return JSON.parse(value);
-  } catch {
-    return undefined;
   }
 }
 

@@ -1,4 +1,5 @@
 /* c8 ignore start */
+import type { HostCapabilityReport } from "../adapters/host/capabilities.ts";
 import type { RoleDefinition } from "./workflow.ts";
 
 export interface StartRootSessionRequest {
@@ -22,6 +23,7 @@ export interface HostChildRunResult {
   status: "running";
   agent: string;
   load_skills: string[];
+  capability_report?: HostCapabilityReport;
 }
 
 export interface HostAdapter {

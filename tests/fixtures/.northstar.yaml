@@ -76,3 +76,5 @@ credentials:
       mode: sdk_default
     opencode:
       mode: sdk_default
+    pi:
+      mode: sdk_default

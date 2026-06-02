@@ -160,6 +160,7 @@ function runStartCommand(options: EngineCommandCycleOptions): { snapshot: IssueS
     type: "start_stage",
     child_run_id: child.child_run_id,
     session_id: child.session_id,
+    capability_report: child.capability_report,
     at: options.now,
   }]);
   options.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, started.history, started.snapshot);

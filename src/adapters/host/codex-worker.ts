@@ -4,6 +4,7 @@ import type {
   SoftwareDevWorkerInput,
   SoftwareDevWorkerResult,
 } from "../../orchestrator/software-dev-driver.ts";
+import { buildCapabilityReport } from "./capabilities.ts";
 import { codexLoader } from "./sdk-loaders.ts";
 
 export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
@@ -25,14 +26,20 @@ export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
   }
 
   async runImplementation(input: SoftwareDevWorkerInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("implement", input.prompt, this.implementationTimeoutMs, input.worktree_path);
+    return await this.run("implement", input, this.implementationTimeoutMs, input.worktree_path);
   }
 
   async runVerification(input: SoftwareDevVerificationInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("verify", input.prompt, this.verificationTimeoutMs);
+    return await this.run("verify", input, this.verificationTimeoutMs);
   }
 
-  private async run(role: "implement" | "verify", prompt: string, timeoutMs: number, workingDirectory = this.workingDirectory): Promise<SoftwareDevWorkerResult> {
+  private async run(
+    role: "implement" | "verify",
+    input: SoftwareDevWorkerInput | SoftwareDevVerificationInput,
+    fallbackTimeoutMs: number,
+    workingDirectory = this.workingDirectory,
+  ): Promise<SoftwareDevWorkerResult> {
+    const timeoutMs = input.timeout_ms ?? fallbackTimeoutMs;
     const sdk = await this.loader();
     const Codex = (sdk as {
       Codex?: new () => {
@@ -55,13 +62,21 @@ export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
       approvalPolicy: "never",
       modelReasoningEffort: "low",
     });
-    const turn = await withTimeout(root.run(prompt), timeoutMs, `CODEX_CREDENTIAL_MISSING: Codex ${role} worker timed out or could not authenticate`);
+    const turn = await withTimeout(root.run(input.prompt), timeoutMs, `CODEX_CREDENTIAL_MISSING: Codex ${role} worker timed out or could not authenticate`);
     return {
       root_session_id: root.id,
       child_run_id: `${root.id}:${role}`,
       session_id: root.id,
       final_response: turn.finalResponse ?? "",
       shell_fallbacks: 0,
+      capability_report: buildCapabilityReport({
+        host: "codex",
+        unsupported: [
+          ...(input.role?.agent ? ["agent" as const] : []),
+          ...(input.role?.model ? ["model" as const] : []),
+          ...((input.role?.load_skills.length ?? 0) > 0 ? ["load_skills" as const] : []),
+        ],
+      }),
     };
   }
 }

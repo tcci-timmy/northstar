@@ -13,6 +13,8 @@ import {
   codexSdkPackageName,
   openCodeLoader,
   opencodeSdkPackageName,
+  piLoader,
+  piSdkPackageName,
 } from "../../src/adapters/host/sdk-loaders.ts";
 import { GitHubRemoteProjectionAdapter } from "../../src/adapters/github/remote.ts";
 import { projectionFailureEvent } from "../../src/adapters/github/projector.ts";
@@ -202,6 +204,11 @@ test("host SDK loaders pin concrete package names behind dynamic import boundari
   assert.equal(codexSdkPackageName(), "@openai/codex-sdk");
   assert.match(openCodeLoader.toString(), /import\("@opencode-ai\/sdk"\)/);
   assert.match(codexLoader.toString(), /import\("@openai\/codex-sdk"\)/);
+});
+
+test("host SDK loaders include pi package behind dynamic import boundaries", () => {
+  assert.equal(piSdkPackageName(), "@earendil-works/pi-coding-agent");
+  assert.match(piLoader.toString(), /import\("@earendil-works\/pi-coding-agent"\)/);
 });
 
 test("projection failure events are compact and retryable for all targets", () => {
