@@ -499,6 +499,26 @@ test("software-dev driver normalizes browser verifier evidence completed status 
   assert.equal(pr.prNumber, 17);
 });
 
+test("software-dev driver coerces verifier evidence PR number string to canonical number", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-browser-pr-number-string",
+    github: new RecordingGitHub(),
+    worker: new BrowserAcceptanceWorker(true, { prNumber: "17" }),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const context = domainContext({
+    runtimeContext: { browser_required: true },
+  });
+  const prepared = await driver.prepareStage(context);
+  const pr = await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
+
+  assert.equal(pr.prNumber, 17);
+});
+
 test("software-dev driver fills missing verifier evidence envelope fields from context and PR metadata", async () => {
   const driver = new SoftwareDevDomainDriver({
     repo: "owner/repo",
@@ -831,8 +851,9 @@ class BrowserAcceptanceWorker extends RecordingWorker {
   private readonly status: string;
   private readonly omitEnvelopeFields: boolean;
   private readonly omitPacketFields: boolean;
+  private readonly prNumber: unknown;
 
-  constructor(includeBrowserEvidence: boolean, options: { fenced?: boolean; omitArtifactKind?: boolean; artifactKind?: string; status?: string; omitEnvelopeFields?: boolean; omitPacketFields?: boolean } = {}) {
+  constructor(includeBrowserEvidence: boolean, options: { fenced?: boolean; omitArtifactKind?: boolean; artifactKind?: string; status?: string; omitEnvelopeFields?: boolean; omitPacketFields?: boolean; prNumber?: unknown } = {}) {
     super();
     this.includeBrowserEvidence = includeBrowserEvidence;
     this.fenced = options.fenced === true;
@@ -841,6 +862,7 @@ class BrowserAcceptanceWorker extends RecordingWorker {
     this.status = options.status ?? "pass";
     this.omitEnvelopeFields = options.omitEnvelopeFields === true;
     this.omitPacketFields = options.omitPacketFields === true;
+    this.prNumber = options.prNumber ?? 17;
   }
 
   override async runVerification() {
@@ -856,7 +878,7 @@ class BrowserAcceptanceWorker extends RecordingWorker {
         retryable: false,
       }),
       ...(this.omitPacketFields ? {} : {
-        pr_number: 17,
+        pr_number: this.prNumber,
         base_branch: "main",
         gate_results: [{ name: "npm test", status: "pass" }],
         verifier: { session_id: "verifier-1" },

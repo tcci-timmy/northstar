@@ -1463,6 +1463,57 @@ test("run cycle reconciles externally merged issue to completed without dispatch
   }
 });
 
+test("run cycle repairs expired active owner lease before worker reconciliation", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-expired-active-lease-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ issueNumber: number; lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(runningIssueSnapshot(50));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new ThrowingDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:20:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+    });
+
+    const cycle = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    const snapshot = store.getIssue("github:50");
+    const history = store.listHistory("github:50");
+
+    assert.equal(snapshot.lifecycle_state, "quarantined");
+    assert.equal(snapshot.current_session_id, undefined);
+    assert.equal(snapshot.runtime_context_json.owner_lease, undefined);
+    assert.equal(snapshot.runtime_context_json.stage_cursor, undefined);
+    assert.equal(snapshot.runtime_context_json.child_runs?.[0]?.status, "blocked");
+    assert.equal(cycle.effectsStarted, 0);
+    assert.equal(history.some((entry) =>
+      entry.event_type === "admin_action" &&
+      entry.payload.action === "quarantine_active_issue_without_valid_lease" &&
+      Array.isArray(entry.payload.violations) &&
+      entry.payload.violations.includes("active_issue_expired_owner_lease")
+    ), true);
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "quarantined");
+    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Blocked");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 class DeterministicHost implements HostAdapter {
   private root = 0;
   private child = 0;

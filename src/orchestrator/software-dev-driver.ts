@@ -656,7 +656,17 @@ function normalizeVerifierEvidenceArtifact(
   if (artifact.status === "passed" || artifact.status === "completed" || artifact.status === "success") {
     normalized.status = "pass";
   }
+  normalized.issue_number = canonicalNumber(normalized.issue_number, context.issue.number);
+  normalized.pr_number = canonicalNumber(normalized.pr_number, options.pullRequest?.prNumber);
   return normalized;
+}
+
+function canonicalNumber(value: unknown, fallback: number | undefined): unknown {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    return Number(value);
+  }
+  return fallback ?? value;
 }
 
 function baseBranchFromContext(context: DomainDriverContext): string | undefined {

@@ -4,6 +4,7 @@ import { projectStatusForLifecycle } from "../adapters/github/project-v2.ts";
 import type { RuntimeConfig } from "../config/schema.ts";
 import { issuePacketId, type IssuePacket } from "../intake/types.ts";
 import { ArtifactValidationError } from "../runtime/artifacts.ts";
+import { repairSnapshot } from "../runtime/repair.ts";
 import { applyRuntimeEvents, type RuntimeEvent } from "../runtime/state-machine.ts";
 import { SqliteControlPlaneStore } from "../runtime/store.ts";
 import type { IssueSnapshot, RuntimeContext } from "../types/control-plane.ts";
@@ -553,6 +554,19 @@ export function createProductionOrchestrator(options: {
       if (closedReadyReconciled) {
         allIssues = options.store.listAllIssuesForTests();
       }
+      const repairedRuntimeInvariants = await repairRuntimeInvariantsBeforeScheduling({
+        snapshots: allIssues,
+        store: options.store,
+        workflow,
+        observability: options.observability,
+        metrics: manual,
+        projectId: options.projectId,
+        now: options.now(),
+        progress: options.progress,
+      });
+      if (repairedRuntimeInvariants) {
+        allIssues = options.store.listAllIssuesForTests();
+      }
       const active = allIssues.filter((snapshot) =>
         ["ready", "running", "verifying", "verified", "release_pending"].includes(snapshot.lifecycle_state)
       );
@@ -843,6 +857,34 @@ async function syncPrProgress(
 ): Promise<void> {
   if (!observability?.syncPrProgress) return;
   await ignoreProjectionFailure(() => observability.syncPrProgress!(input));
+}
+
+async function repairRuntimeInvariantsBeforeScheduling(input: {
+  snapshots: IssueSnapshot[];
+  store: SqliteControlPlaneStore;
+  workflow: WorkflowDefinition;
+  observability?: ProductionObservability;
+  metrics: ReturnType<typeof emptyManualCliMetrics>;
+  projectId?: string;
+  now: string;
+  progress?: ProductionProgressReporter;
+}): Promise<boolean> {
+  let repaired = false;
+  for (const snapshot of input.snapshots) {
+    const result = repairSnapshot(snapshot, input.now);
+    if (result.history.length === 0) continue;
+
+    input.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, result.history, result.snapshot);
+    repaired = true;
+    await syncIssueProgress(input.observability, result.snapshot, input.now, "Runtime invariant repair applied");
+    await syncProjectProjection(input.observability, input.metrics, input.store, result.snapshot, input.workflow, input.projectId, {
+      persistSyncedMarker: true,
+      persistRetryMarker: true,
+      now: input.now,
+      progress: input.progress,
+    });
+  }
+  return repaired;
 }
 
 async function reconcileExternalCompletionIfAvailable(input: {
