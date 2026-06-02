@@ -198,18 +198,28 @@ test("payload preview suppresses raw log fields and truncates long strings", () 
 test("accepted artifact summaries include canonical artifact history id and bounded redacted summary", () => {
   const secret = "ghp_abcdefghijklmnopqrstuvwxyz123456";
   const snapshot = newIssueSnapshot("github:artifact", { lifecycle_state: "running" });
-  const history: HistoryEntry[] = [{
-    id: 8,
-    sequence: 8,
-    event_type: "child_artifact_received",
-    created_at: "2026-06-02T05:01:00.000Z",
-    payload: {
-      status: "succeeded",
-      artifact_history_id: 42,
-      artifact_kind: "verification_report",
-      summary: `Accepted artifact ${secret} ${"b".repeat(650)}`,
+  const history: HistoryEntry[] = [
+    {
+      id: 42,
+      sequence: 42,
+      event_type: "artifact_submitted",
+      created_at: "2026-06-02T05:00:00.000Z",
+      payload: {
+        artifact_kind: "verification_report",
+        summary: `Accepted artifact ${secret} ${"b".repeat(650)}`,
+      },
     },
-  }];
+    {
+      id: 8,
+      sequence: 8,
+      event_type: "child_artifact_received",
+      created_at: "2026-06-02T05:01:00.000Z",
+      payload: {
+        status: "succeeded",
+        artifact_history_id: 42,
+      },
+    },
+  ];
 
   const detail = buildNorthstarIssueDetail({
     project,
@@ -223,6 +233,116 @@ test("accepted artifact summaries include canonical artifact history id and boun
   assert.equal(artifact.historyId, 8);
   assert.equal(artifact.artifact_history_id, 42);
   assert.equal(artifact.kind, "verification_report");
+  assert.doesNotMatch(artifact.summary as string, /ghp_/);
+  assert.match(artifact.summary as string, /\[REDACTED\]/);
+  assert.match(artifact.summary as string, /\.\.\.\[truncated\]$/);
+  assert.ok((artifact.summary as string).length <= 514);
+});
+
+test("projection retry for one target remains retry-sync after success for another target", () => {
+  const snapshot = newIssueSnapshot("github:projection-target", { lifecycle_state: "verified" });
+  snapshot.runtime_context_json.projection_sync = [
+    {
+      projection_target: "github_project",
+      status: "retryable",
+      last_error: "rate limited",
+    },
+    {
+      projection_target: "github_observability",
+      status: "success",
+    },
+  ];
+
+  const board = buildNorthstarBoard({
+    project,
+    issues: [snapshot],
+    historiesByIssueId: new Map(),
+    now: "2026-06-02T06:02:00.000Z",
+  });
+
+  const card = board.groups.find((group) => group.lifecycle === "verified")?.cards[0];
+  assert.equal(card?.nextRecommendedAction, "retry-sync");
+});
+
+test("effect retry for one effect remains retry-sync after success for another effect", () => {
+  const snapshot = newIssueSnapshot("github:effect-target", { lifecycle_state: "verified" });
+  const history: HistoryEntry[] = [
+    {
+      id: 1,
+      sequence: 1,
+      event_type: "effect_failed_retryable",
+      created_at: "2026-06-02T06:00:00.000Z",
+      payload: {
+        effect_type: "github_project",
+        effect_id: "project-sync",
+        status: "failed",
+        last_error: "rate limited",
+      },
+    },
+    {
+      id: 2,
+      sequence: 2,
+      event_type: "effect_result",
+      created_at: "2026-06-02T06:01:00.000Z",
+      payload: {
+        effect_type: "github_observability",
+        effect_id: "observability-sync",
+        status: "succeeded",
+      },
+    },
+  ];
+
+  const board = buildNorthstarBoard({
+    project,
+    issues: [snapshot],
+    historiesByIssueId: new Map([[snapshot.issue_id, history]]),
+    now: "2026-06-02T06:02:00.000Z",
+  });
+
+  const card = board.groups.find((group) => group.lifecycle === "verified")?.cards[0];
+  assert.equal(card?.nextRecommendedAction, "retry-sync");
+});
+
+test("canonical child artifact receipt derives accepted artifact details from referenced history row", () => {
+  const secret = "ghp_abcdefghijklmnopqrstuvwxyz123456";
+  const snapshot = newIssueSnapshot("github:canonical-artifact", { lifecycle_state: "running" });
+  const history: HistoryEntry[] = [
+    {
+      id: 42,
+      sequence: 42,
+      event_type: "artifact_submitted",
+      created_at: "2026-06-02T05:00:00.000Z",
+      payload: {
+        artifact_kind: "worker_result",
+        kind: "legacy_kind",
+        summary: `Worker artifact ${secret} ${"c".repeat(650)}`,
+      },
+    },
+    {
+      id: 43,
+      sequence: 43,
+      event_type: "child_artifact_received",
+      created_at: "2026-06-02T05:01:00.000Z",
+      payload: {
+        child_run_id: "child-1",
+        status: "succeeded",
+        artifact_history_id: 42,
+      },
+    },
+  ];
+
+  const detail = buildNorthstarIssueDetail({
+    project,
+    snapshot,
+    history,
+    now: "2026-06-02T05:02:00.000Z",
+  });
+  const artifact = detail.acceptedArtifacts[0] as Record<string, unknown>;
+
+  assert.equal(detail.acceptedArtifacts.length, 1);
+  assert.equal(artifact.historyId, 43);
+  assert.equal(artifact.artifact_history_id, 42);
+  assert.equal(artifact.kind, "worker_result");
   assert.doesNotMatch(artifact.summary as string, /ghp_/);
   assert.match(artifact.summary as string, /\[REDACTED\]/);
   assert.match(artifact.summary as string, /\.\.\.\[truncated\]$/);

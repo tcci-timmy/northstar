@@ -96,24 +96,37 @@ function nextRecommendedAction(lifecycle: LifecycleState, history: HistoryEntry[
 }
 
 function latestRetryableProjectionStatus(projectionSync: Array<Record<string, unknown>>): boolean {
-  for (const row of [...projectionSync].reverse()) {
+  const latestByTarget = new Map<string, string>();
+  for (const row of projectionSync) {
     const status = stringValue(row.status);
-    if (status === "failed" || status === "retryable") return true;
-    if (status === "success" || status === "succeeded" || status === "pass") return false;
+    if (!status) continue;
+    latestByTarget.set(projectionStatusKey(row), status);
   }
-  return false;
+  return [...latestByTarget.values()].some((status) => status === "failed" || status === "retryable");
 }
 
 function latestRetryableEffectStatus(history: HistoryEntry[]): boolean {
-  for (const entry of [...history].reverse()) {
+  const latestByEffect = new Map<string, string>();
+  for (const entry of history) {
     if (entry.event_type !== "effect_failed_retryable" && entry.event_type !== "effect_result" && entry.event_type !== "project_projection_synced") {
       continue;
     }
-    const status = stringValue(entry.payload.status);
-    if (status === "failed" || status === "retryable" || entry.event_type === "effect_failed_retryable") return true;
-    if (status === "success" || status === "succeeded" || status === "pass") return false;
+    const status = stringValue(entry.payload.status) ?? (entry.event_type === "effect_failed_retryable" ? "retryable" : null);
+    if (!status) continue;
+    latestByEffect.set(effectStatusKey(entry.payload), status);
   }
-  return false;
+  return [...latestByEffect.values()].some((status) => status === "failed" || status === "retryable");
+}
+
+function projectionStatusKey(row: Record<string, unknown>): string {
+  return stringValue(row.projection_target ?? row.target ?? row.effect_type) ?? "__global__";
+}
+
+function effectStatusKey(payload: Record<string, unknown>): string {
+  const idempotencyKey = stringValue(payload.idempotency_key);
+  return stringValue(payload.effect_id ?? payload.projection_target ?? payload.effect_type) ??
+    idempotencyKey?.split(":").slice(0, 2).join(":") ??
+    "__global__";
 }
 
 function projectionFailure(snapshot: IssueSnapshot): boolean {
@@ -143,20 +156,44 @@ function sessionLinksForSnapshot(snapshot: IssueSnapshot): NorthstarSessionLink[
 }
 
 function acceptedArtifactsForHistory(history: HistoryEntry[]): NorthstarArtifactSummary[] {
+  const artifactsByHistoryId = new Map(
+    history.map((entry) => [entry.id ?? entry.sequence ?? 0, entry] as const),
+  );
+
   return history.flatMap((entry) => {
     if (entry.event_type !== "child_artifact_received") return [];
     const status = stringValue(entry.payload.status);
     if (status !== "succeeded" && status !== "success" && status !== "pass") return [];
-    const kind = stringValue(entry.payload.artifact_kind ?? entry.payload.kind ?? entry.event_type) ?? "artifact";
-    const compact = compactPayloadPreview(maskSecretPrefixes(entry.payload));
-    const summary = boundedRedactedString(entry.payload.summary) ?? JSON.stringify(compact);
+    const artifactHistoryId = entry.payload.artifact_history_id;
+    const artifactHistoryIdNumber = numberValue(artifactHistoryId);
+    const artifactEntry = artifactHistoryIdNumber === null ? undefined : artifactsByHistoryId.get(artifactHistoryIdNumber);
+    const kind = artifactKindForReceipt(entry, artifactEntry, artifactHistoryIdNumber);
+    const summary = artifactSummaryForReceipt(entry, artifactEntry, artifactHistoryIdNumber);
     return [{
       historyId: entry.id ?? entry.sequence ?? 0,
-      artifact_history_id: entry.payload.artifact_history_id,
+      artifact_history_id: artifactHistoryId,
       kind,
       summary,
     } as NorthstarArtifactSummary];
   });
+}
+
+function artifactKindForReceipt(entry: HistoryEntry, artifactEntry: HistoryEntry | undefined, artifactHistoryId: number | null): string {
+  if (artifactEntry) {
+    return stringValue(artifactEntry.payload.artifact_kind ?? artifactEntry.payload.kind) ?? "artifact";
+  }
+  if (artifactHistoryId !== null) return "artifact";
+  return stringValue(entry.payload.artifact_kind ?? entry.payload.kind) ?? "artifact";
+}
+
+function artifactSummaryForReceipt(entry: HistoryEntry, artifactEntry: HistoryEntry | undefined, artifactHistoryId: number | null): string {
+  if (artifactEntry) {
+    const compact = compactPayloadPreview(maskSecretPrefixes(artifactEntry.payload));
+    return boundedRedactedString(artifactEntry.payload.summary) ?? boundedRedactedString(JSON.stringify(compact)) ?? "artifact";
+  }
+  if (artifactHistoryId !== null) return `artifact history ${artifactHistoryId}`;
+  const compact = compactPayloadPreview(maskSecretPrefixes(entry.payload));
+  return boundedRedactedString(entry.payload.summary) ?? boundedRedactedString(JSON.stringify(compact)) ?? "artifact";
 }
 
 function eventSeverity(eventType: string): NorthstarRunEvent["severity"] {
@@ -243,4 +280,8 @@ function arrayValue(value: unknown): unknown[] {
 function stringValue(value: unknown): string | null {
   if (value === undefined || value === null || value === "") return null;
   return String(value);
+}
+
+function numberValue(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
