@@ -8,6 +8,7 @@ import { FakeHostAdapter } from "../../src/adapters/host/fake.ts";
 import { FakeDomainDriver, type DomainDriver, type PullRequestResult, type ReleaseResult, type StagePreparation } from "../../src/orchestrator/domain-driver.ts";
 import { createProductionOrchestrator } from "../../src/orchestrator/cycle.ts";
 import { formatManualCliSummary, assertManualCliMetrics } from "../../src/orchestrator/metrics.ts";
+import { ArtifactValidationError } from "../../src/runtime/artifacts.ts";
 
 test("manual orchestrator runs one issue from intake to completed", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-cli-"));
@@ -251,6 +252,43 @@ test("watch cycle retries release_pending issues", async () => {
   }
 });
 
+test("release verifier artifact rejection quarantines issue without hard exit", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-release-verifier-reject-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain: new ReleaseVerifierRejectedDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 2,
+      title: "Release verifier rejected",
+      body: "Build release verifier rejection",
+      sourceUrl: "https://github.test/issues/2",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.startIssue({ issueId: "github:2" });
+    await orchestrator.reconcileIssue({ issueId: "github:2" });
+    const result = await orchestrator.releaseIssue({ issueId: "github:2", autoRelease: true });
+    const snapshot = store.getIssue("github:2");
+
+    assert.equal(result.next_action, "verifier_artifact_rejected");
+    assert.equal(snapshot.lifecycle_state, "quarantined");
+    assert.equal(snapshot.runtime_context_json.owner_lease, undefined);
+    assert.deepEqual(snapshot.runtime_context_json.blocked_by, ["verifier_artifact"]);
+    assert.equal(store.listHistory("github:2").some((entry) => entry.event_type === "verifier_artifact_rejected"), true);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 class CapturingDomainDriver implements DomainDriver {
   prepareInput?: Parameters<DomainDriver["prepareStage"]>[0];
 
@@ -273,5 +311,15 @@ class CapturingDomainDriver implements DomainDriver {
 
   async releaseVerifiedItem(): Promise<ReleaseResult> {
     return { confirmed: true, mergeSha: "capture-merge-sha" };
+  }
+}
+
+class ReleaseVerifierRejectedDomainDriver extends FakeDomainDriver {
+  async releaseVerifiedItem(): Promise<ReleaseResult> {
+    throw new ArtifactValidationError(
+      "ARTIFACT_FIELD_TYPE",
+      "status",
+      "unknown artifact status PASS_WITH_REPORTED_REGRESSION",
+    );
   }
 }

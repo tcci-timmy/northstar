@@ -82,6 +82,30 @@ test("software dev gateway classifies merge conflict with stable code", async ()
   );
 });
 
+test("software dev gateway classifies conflict-like 405 merge responses as merge conflict", async () => {
+  const cases = [
+    "Merge conflict",
+    "Pull request is dirty",
+    "This branch cannot be automatically merged",
+  ];
+
+  for (const body of cases) {
+    const gateway = new GitHubSoftwareDevGateway({
+      repo: "owner/repo",
+      token: "token",
+      fetch: async () => new Response(body, { status: 405 }),
+    });
+
+    await assert.rejects(
+      () => gateway.mergePullRequest({ number: 12, commit_title: "merge" }),
+      (error) => {
+        assert.equal((error as { code?: string }).code, "PR_MERGE_CONFLICT");
+        return true;
+      },
+    );
+  }
+});
+
 test("software dev gateway classifies merge blocked and permission errors with stable codes", async () => {
   const cases = [
     { status: 405, body: "Pull Request is not mergeable", code: "PR_NOT_MERGEABLE_YET" },

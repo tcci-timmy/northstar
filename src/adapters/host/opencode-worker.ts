@@ -30,7 +30,7 @@ export class OpenCodeSdkSoftwareDevWorker implements SoftwareDevWorker {
   }
 
   async runVerification(input: SoftwareDevVerificationInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("verify", input.prompt, this.verificationTimeoutMs);
+    return await this.run("verify", input.prompt, this.verificationTimeoutMs, input.worktree_path);
   }
 
   async dispose(): Promise<void> {

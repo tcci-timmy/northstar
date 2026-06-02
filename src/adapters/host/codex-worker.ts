@@ -29,7 +29,7 @@ export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
   }
 
   async runVerification(input: SoftwareDevVerificationInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("verify", input.prompt, this.verificationTimeoutMs);
+    return await this.run("verify", input.prompt, this.verificationTimeoutMs, input.worktree_path);
   }
 
   private async run(role: "implement" | "verify", prompt: string, timeoutMs: number, workingDirectory = this.workingDirectory): Promise<SoftwareDevWorkerResult> {

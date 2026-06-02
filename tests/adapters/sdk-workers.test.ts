@@ -78,6 +78,36 @@ test("codex sdk worker uses issue worktree as implementation working directory",
   assert.equal(workingDirectory, "/consumer-root/.northstar/runtime/worktrees/issue-1");
 });
 
+test("codex sdk worker uses issue worktree as verification working directory", async () => {
+  let workingDirectory = "";
+  const worker = new CodexSdkSoftwareDevWorker({
+    workingDirectory: "/consumer-root",
+    loader: async () => ({
+      Codex: class {
+        startThread(options: Record<string, unknown>) {
+          workingDirectory = String(options.workingDirectory);
+          return {
+            id: "codex-root",
+            async run() {
+              return { finalResponse: "verified" };
+            },
+          };
+        }
+      },
+    }),
+  });
+
+  await worker.runVerification({
+    pr_number: 1,
+    pr_url: "https://github.test/pull/1",
+    expected_fixture_path: "fixture.json",
+    worktree_path: "/consumer-root/.northstar/runtime/worktrees/issue-1",
+    prompt: "verify",
+  });
+
+  assert.equal(workingDirectory, "/consumer-root/.northstar/runtime/worktrees/issue-1");
+});
+
 test("codex sdk worker rejects invalid sdk exports", async () => {
   const worker = new CodexSdkSoftwareDevWorker({
     workingDirectory: "/repo",
@@ -161,6 +191,41 @@ test("opencode sdk worker uses issue worktree as implementation working director
     fixture_path: "fixture.json",
     fixture_content: "{}",
     prompt: "implement",
+  });
+
+  assert.equal(createDirectory, "/consumer-root/.northstar/runtime/worktrees/issue-1");
+  assert.equal(promptDirectory, "/consumer-root/.northstar/runtime/worktrees/issue-1");
+});
+
+test("opencode sdk worker uses issue worktree as verification working directory", async () => {
+  let createDirectory = "";
+  let promptDirectory = "";
+  const worker = new OpenCodeSdkSoftwareDevWorker({
+    workingDirectory: "/consumer-root",
+    loader: async () => ({
+      createOpencode: async () => ({
+        client: {
+          session: {
+            create: async (options: { query?: { directory?: string } }) => {
+              createDirectory = options.query?.directory ?? "";
+              return { data: { id: "opencode-root" } };
+            },
+            prompt: async (options: { query?: { directory?: string } }) => {
+              promptDirectory = options.query?.directory ?? "";
+              return { data: { info: { id: "opencode-message" }, parts: [{ text: "verified" }] } };
+            },
+          },
+        },
+      }),
+    }),
+  });
+
+  await worker.runVerification({
+    pr_number: 1,
+    pr_url: "https://github.test/pull/1",
+    expected_fixture_path: "fixture.json",
+    worktree_path: "/consumer-root/.northstar/runtime/worktrees/issue-1",
+    prompt: "verify",
   });
 
   assert.equal(createDirectory, "/consumer-root/.northstar/runtime/worktrees/issue-1");

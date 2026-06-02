@@ -1514,6 +1514,115 @@ test("run cycle repairs expired active owner lease before worker reconciliation"
   }
 });
 
+test("production orchestrator heartbeats all active owner leases while worker reconciliation is in flight", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-worker-heartbeat-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ issueNumber: number; lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(runningIssueSnapshot(53));
+    store.createIssue(runningIssueSnapshot(54));
+    let tick = 0;
+    const heartbeatGate = new Promise<void>((resolve, reject) => {
+      const poll = setInterval(() => {
+        const issue53Heartbeat = store.listHistory("github:53").some((entry) => entry.event_type === "owner_heartbeat");
+        const issue54Heartbeat = store.listHistory("github:54").some((entry) => entry.event_type === "owner_heartbeat");
+        if (issue53Heartbeat && issue54Heartbeat) {
+          clearInterval(poll);
+          clearTimeout(timeout);
+          resolve();
+        }
+      }, 1);
+      const timeout = setTimeout(() => {
+        clearInterval(poll);
+        reject(new Error("owner heartbeat was not recorded while worker was in flight"));
+      }, 50);
+    });
+    const domain = new BlockingFinalizeDomainDriver(heartbeatGate);
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain,
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => new Date(Date.parse("2026-06-02T00:00:00.000Z") + tick++ * 60_000).toISOString(),
+      leaseTimeoutSeconds: 600,
+      heartbeatIntervalSeconds: 0.001,
+      roleOverrides: {},
+      observability,
+    });
+
+    await orchestrator.reconcileIssue({ issueId: "github:53" });
+    const history53 = store.listHistory("github:53");
+    const history54 = store.listHistory("github:54");
+    const snapshot53 = store.getIssue("github:53");
+    const snapshot54 = store.getIssue("github:54");
+
+    assert.equal(domain.finalizeCalls, 1);
+    assert.equal(history53.some((entry) => entry.event_type === "owner_heartbeat"), true);
+    assert.equal(history54.some((entry) => entry.event_type === "owner_heartbeat"), true);
+    assert.equal(history53.some((entry) =>
+      entry.event_type === "admin_action" &&
+      entry.payload.action === "quarantine_active_issue_without_valid_lease"
+    ), false);
+    assert.equal(history54.some((entry) =>
+      entry.event_type === "admin_action" &&
+      entry.payload.action === "quarantine_active_issue_without_valid_lease"
+    ), false);
+    assert.equal(snapshot53.lifecycle_state, "verified");
+    assert.equal(snapshot54.lifecycle_state, "running");
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "verified");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("production run cycle reconciles active issues concurrently within capacity", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-active-parallel-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+
+  try {
+    store.createIssue(runningIssueSnapshot(53));
+    store.createIssue(runningIssueSnapshot(54));
+    const domain = new ParallelFinalizeDomainDriver();
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain,
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      heartbeatIntervalSeconds: 0.001,
+      roleOverrides: {},
+    });
+
+    const cycle = orchestrator.runCycle({ autoRelease: false, maxStarts: 2 });
+    await domain.waitForFinalize("github:53");
+    const issue54StartedBeforeIssue53Released = await domain.waitForFinalizeWithin("github:54", 50);
+    domain.release("github:53");
+    await domain.waitForFinalize("github:54");
+    domain.release("github:54");
+    await cycle;
+
+    assert.equal(issue54StartedBeforeIssue53Released, true);
+    assert.deepEqual(domain.finalizeOrder.sort(), ["github:53", "github:54"]);
+    assert.equal(store.getIssue("github:53").lifecycle_state, "verified");
+    assert.equal(store.getIssue("github:54").lifecycle_state, "verified");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("start issue skips already active runtime without preparing duplicate worker", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-start-active-skip-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
@@ -1606,6 +1715,77 @@ class ThrowingDomainDriver extends FakeDomainDriver {
 
   override async releaseVerifiedItem(): Promise<never> {
     throw new Error("domain driver should not be called");
+  }
+}
+
+class BlockingFinalizeDomainDriver extends FakeDomainDriver {
+  finalizeCalls = 0;
+  private readonly gate: Promise<void>;
+
+  constructor(gate: Promise<void>) {
+    super();
+    this.gate = gate;
+  }
+
+  override async finalizeWorkerArtifact() {
+    this.finalizeCalls += 1;
+    await this.gate;
+    return {
+      prNumber: 53,
+      prUrl: "https://github.test/owner/repo/pull/53",
+      branch: "northstar/issue-53",
+      commitSha: "head-53",
+    };
+  }
+}
+
+class ParallelFinalizeDomainDriver extends FakeDomainDriver {
+  readonly finalizeOrder: string[] = [];
+  private readonly waiters = new Map<string, () => void>();
+  private readonly releases = new Map<string, () => void>();
+
+  override async finalizeWorkerArtifact(input: DomainDriverContext) {
+    const issueId = input.issue.id;
+    this.finalizeOrder.push(issueId);
+    this.waiters.get(issueId)?.();
+    await new Promise<void>((resolve) => {
+      this.releases.set(issueId, resolve);
+    });
+    const issueNumber = input.issue.number;
+    return {
+      prNumber: issueNumber,
+      prUrl: `https://github.test/owner/repo/pull/${issueNumber}`,
+      branch: `northstar/issue-${issueNumber}`,
+      commitSha: `head-${issueNumber}`,
+    };
+  }
+
+  async waitForFinalize(issueId: string): Promise<void> {
+    if (this.finalizeOrder.includes(issueId)) return;
+    await Promise.race([
+      new Promise<void>((resolve) => {
+        this.waiters.set(issueId, resolve);
+      }),
+      new Promise<never>((_, reject) => {
+        setTimeout(() => reject(new Error(`${issueId} finalize was not started concurrently`)), 50);
+      }),
+    ]);
+  }
+
+  async waitForFinalizeWithin(issueId: string, timeoutMs: number): Promise<boolean> {
+    if (this.finalizeOrder.includes(issueId)) return true;
+    return await Promise.race([
+      new Promise<boolean>((resolve) => {
+        this.waiters.set(issueId, () => resolve(true));
+      }),
+      new Promise<boolean>((resolve) => {
+        setTimeout(() => resolve(false), timeoutMs);
+      }),
+    ]);
+  }
+
+  release(issueId: string): void {
+    this.releases.get(issueId)?.();
   }
 }
 
