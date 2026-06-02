@@ -484,6 +484,39 @@ test("pi sdk worker defaults unqualified model without passing model option", as
   });
 });
 
+test("pi sdk worker uses issue worktree as verification working directory", async () => {
+  const sessionManagers: Array<{ cwd: string }> = [];
+  const createOptions: Record<string, unknown>[] = [];
+  const worker = new PiSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => fakePiSdk({
+      sessionManagers,
+      createOptions,
+      finalText: "verified",
+    }),
+  });
+
+  await worker.runVerification({
+    pr_number: 1,
+    pr_url: "https://github.test/pull/1",
+    expected_fixture_path: "fixture.json",
+    worktree_path: "/repo/.northstar/runtime/worktrees/issue-1",
+    prompt: "verify",
+    role_name: "pr_verifier",
+    role: {
+      run_mode: "background_child",
+      agent: "review",
+      model: "gpt-5",
+      load_skills: [],
+      timeout_seconds: 5,
+    },
+    timeout_ms: 5_000,
+  });
+
+  assert.deepEqual(sessionManagers, [{ cwd: "/repo/.northstar/runtime/worktrees/issue-1" }]);
+  assert.equal(createOptions[0].cwd, "/repo/.northstar/runtime/worktrees/issue-1");
+});
+
 test("pi sdk worker rejects missing final assistant text", async () => {
   const worker = new PiSdkSoftwareDevWorker({
     workingDirectory: "/repo",

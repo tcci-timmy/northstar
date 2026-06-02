@@ -30,7 +30,7 @@ export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
   }
 
   async runVerification(input: SoftwareDevVerificationInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("verify", input, this.verificationTimeoutMs);
+    return await this.run("verify", input, this.verificationTimeoutMs, input.worktree_path);
   }
 
   private async run(

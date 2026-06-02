@@ -4,10 +4,10 @@ import { projectStatusForLifecycle } from "../adapters/github/project-v2.ts";
 import type { RuntimeConfig } from "../config/schema.ts";
 import { issuePacketId, type IssuePacket } from "../intake/types.ts";
 import { ArtifactValidationError } from "../runtime/artifacts.ts";
-import { repairSnapshot } from "../runtime/repair.ts";
+import { releaseActiveRuntimeOwnership, repairSnapshot } from "../runtime/repair.ts";
 import { activeLifecycleStates, applyRuntimeEvents, type RuntimeEvent } from "../runtime/state-machine.ts";
 import { SqliteControlPlaneStore } from "../runtime/store.ts";
-import type { IssueSnapshot, RuntimeContext } from "../types/control-plane.ts";
+import type { HistoryEntry, IssueSnapshot, RuntimeContext } from "../types/control-plane.ts";
 import type { HostAdapter } from "../types/host.ts";
 import { loadWorkflow, type RoleDefinition, type WorkflowDefinition } from "../types/workflow.ts";
 import type { DomainDriverContext, PullRequestResult, ReleaseSyncWorktreeResult } from "./domain-driver.ts";
@@ -649,10 +649,30 @@ export function createProductionOrchestrator(options: {
       if (closedReadyReconciled) {
         allIssues = options.store.listAllIssuesForTests();
       }
+      const externalCompletionReconciledBeforeRepair = await reconcileExternalCompletionsBeforeRuntimeRepair({
+        snapshots: allIssues,
+        store: options.store,
+        domain: options.domain,
+        workflow,
+        externalCompletionEnabled: options.externalCompletionEnabled,
+        observability: options.observability,
+        metrics: manual,
+        projectId: options.projectId,
+        now: options.now(),
+        progress: options.progress,
+        cleanupPolicy: options.cleanupPolicy,
+        cleanup: options.cleanup,
+        projectRoot: options.projectRoot,
+        worktreesDir: options.worktreesDir,
+      });
+      if (externalCompletionReconciledBeforeRepair) {
+        allIssues = options.store.listAllIssuesForTests();
+      }
       const repairedRuntimeInvariants = await repairRuntimeInvariantsBeforeScheduling({
         snapshots: allIssues,
         store: options.store,
         workflow,
+        host: options.host,
         observability: options.observability,
         metrics: manual,
         projectId: options.projectId,
@@ -690,7 +710,10 @@ export function createProductionOrchestrator(options: {
         allIssues = options.store.listAllIssuesForTests();
       }
       const historyRows = active.reduce((total, snapshot) => total + options.store.listRecentHistory(snapshot.issue_id, 20).length, 0);
-      let progressed = completedSyncRecovery.reconciled || completedSyncRecovery.blockedDispatch;
+      let progressed = externalCompletionReconciledBeforeRepair ||
+        repairedRuntimeInvariants ||
+        completedSyncRecovery.reconciled ||
+        completedSyncRecovery.blockedDispatch;
 
       for (const snapshot of active) {
         const externallyCompleted = options.externalCompletionEnabled === false
@@ -1031,6 +1054,7 @@ async function repairRuntimeInvariantsBeforeScheduling(input: {
   snapshots: IssueSnapshot[];
   store: SqliteControlPlaneStore;
   workflow: WorkflowDefinition;
+  host: HostAdapter;
   observability?: ProductionObservability;
   metrics: ReturnType<typeof emptyManualCliMetrics>;
   projectId?: string;
@@ -1039,10 +1063,28 @@ async function repairRuntimeInvariantsBeforeScheduling(input: {
 }): Promise<boolean> {
   let repaired = false;
   for (const snapshot of input.snapshots) {
-    const result = repairSnapshot(snapshot, input.now);
+    const result = repairSnapshot(snapshot, input.now, input.workflow);
+    const hostRepair = await repairActiveRuntimeHostLiveness(input, result.snapshot, input.workflow);
+    if (hostRepair !== undefined) {
+      result.snapshot = hostRepair.snapshot;
+      result.history.push(...hostRepair.history);
+    }
     if (result.history.length === 0) continue;
 
     input.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, result.history, result.snapshot);
+    if (input.progress) {
+      const actions = result.history
+        .filter((entry) => entry.event_type === "admin_action")
+        .map((entry) => entry.payload.action)
+        .filter((action) => typeof action === "string");
+      await input.progress({
+        event: "runtime_invariant_repair",
+        issue_id: snapshot.issue_id,
+        issue_number: issueNumberFromSnapshot(snapshot),
+        lifecycle_state: result.snapshot.lifecycle_state,
+        status: actions.join(","),
+      });
+    }
     repaired = true;
     await syncIssueProgress(input.observability, result.snapshot, input.now, "Runtime invariant repair applied");
     await syncProjectProjection(input.observability, input.metrics, input.store, result.snapshot, input.workflow, input.projectId, {
@@ -1053,6 +1095,121 @@ async function repairRuntimeInvariantsBeforeScheduling(input: {
     });
   }
   return repaired;
+}
+
+async function reconcileExternalCompletionsBeforeRuntimeRepair(input: {
+  snapshots: IssueSnapshot[];
+  store: SqliteControlPlaneStore;
+  domain: DomainDriver;
+  workflow: WorkflowDefinition;
+  externalCompletionEnabled?: boolean;
+  observability?: ProductionObservability;
+  metrics: ReturnType<typeof emptyManualCliMetrics>;
+  projectId?: string;
+  now: string;
+  progress?: ProductionProgressReporter;
+  cleanupPolicy?: CompletedWorktreeCleanupPolicy;
+  cleanup?: ManagedWorktreeCleanup;
+  projectRoot?: string;
+  worktreesDir?: string;
+}): Promise<boolean> {
+  if (input.externalCompletionEnabled === false) return false;
+
+  let reconciled = false;
+  for (const snapshot of input.snapshots) {
+    if (!["ready", "running", "verifying", "verified", "release_pending"].includes(snapshot.lifecycle_state)) {
+      continue;
+    }
+    const externallyCompleted = await reconcileExternalCompletionIfAvailable({
+      snapshot,
+      store: input.store,
+      domain: input.domain,
+      workflow: input.workflow,
+      now: input.now,
+      progress: input.progress,
+      cleanupPolicy: input.cleanupPolicy,
+      cleanup: input.cleanup,
+      projectRoot: input.projectRoot,
+      worktreesDir: input.worktreesDir,
+    });
+    if (!externallyCompleted) continue;
+
+    await syncIssueProgress(input.observability, externallyCompleted.snapshot, input.now, "External merged PR detected");
+    await syncProjectProjection(input.observability, input.metrics, input.store, externallyCompleted.snapshot, input.workflow, input.projectId, {
+      persistSyncedMarker: true,
+      persistRetryMarker: true,
+      now: input.now,
+      progress: input.progress,
+    });
+    reconciled = true;
+  }
+  return reconciled;
+}
+
+async function repairActiveRuntimeHostLiveness(
+  input: {
+    host: HostAdapter;
+    now: string;
+    workflow: WorkflowDefinition;
+  },
+  snapshot: IssueSnapshot,
+): Promise<{ snapshot: IssueSnapshot; history: HistoryEntry[] } | undefined> {
+  if (!activeLifecycleStates.includes(snapshot.lifecycle_state) || !snapshot.runtime_context_json.owner_lease) {
+    return undefined;
+  }
+
+  const lease = snapshot.runtime_context_json.owner_lease;
+  const rootStatus = await safeHostRootStatus(() => input.host.readRootStatus(lease.root_session_id));
+  if (rootStatus !== "live") {
+    return releaseActiveRuntimeOwnership(snapshot, input.workflow, {
+      now: input.now,
+      reasonCode: "host_liveness_lost",
+      details: {
+        host_component: "root",
+        host_status: rootStatus,
+        root_session_id: lease.root_session_id,
+      },
+    });
+  }
+
+  const stageName = currentStageName(snapshot, input.workflow);
+  const expectedRole = roleNameForStage(input.workflow, stageName);
+  const expectedRun = snapshot.runtime_context_json.child_runs?.find((run) => run.role === expectedRole);
+  if (!expectedRun) {
+    return undefined;
+  }
+
+  const childStatus = await safeHostChildStatus(() => input.host.readChildStatus(expectedRun.child_run_id));
+  if (childStatus !== "running" && childStatus !== "queued") {
+    return releaseActiveRuntimeOwnership(snapshot, input.workflow, {
+      now: input.now,
+      reasonCode: "host_liveness_lost",
+      details: {
+        host_component: "child",
+        host_status: childStatus,
+        child_run_id: expectedRun.child_run_id,
+        root_session_id: lease.root_session_id,
+      },
+    });
+  }
+
+  return undefined;
+}
+
+function safeHostRootStatus(read: () => { status: "live" | "missing" | "unknown" }): "live" | "missing" | "unknown" | "error" {
+  try {
+    return read().status;
+  } catch {
+    return "error";
+  }
+}
+
+function safeHostChildStatus(read: () => { status: string }): string {
+  try {
+    return read().status;
+  } catch {
+    return "error";
+  }
 }
 
 async function reconcileExternalCompletionIfAvailable(input: {
@@ -1435,6 +1592,15 @@ async function reconcileCompletedSyncWorktreeRecovery(input: {
       },
     });
     input.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, result.history, result.snapshot);
+    await emitProgress(input.progress, {
+      event: "sync_worktree_refresh_retry_started",
+      issue_id: result.snapshot.issue_id,
+      issue_number: issueNumberFromSnapshot(result.snapshot),
+      lifecycle_state: result.snapshot.lifecycle_state,
+      status: "started",
+      projection_target: "sync_worktree",
+      message: `Retrying completed sync worktree refresh for expected commit ${stringValue(refresh.expected_commit)}`,
+    });
     await syncProjectProjection(input.observability, input.metrics, input.store, result.snapshot, input.workflow, input.projectId, {
       persistSyncedMarker: true,
       persistRetryMarker: true,
@@ -1629,6 +1795,9 @@ function projectStatusForSnapshot(snapshot: IssueSnapshot, lifecycleStatus: stri
   if (dependencyBlockedByForSnapshot(snapshot).length > 0) {
     return "Blocked";
   }
+  if (recoverableBlockedByForSnapshot(snapshot).length > 0) {
+    return "Blocked";
+  }
   return lifecycleStatus;
 }
 
@@ -1640,27 +1809,32 @@ function recoverableDispatchBlockedResult(input: {
 }) {
   const code = errorCode(input.error) ?? "DISPATCH_BLOCKED_RECOVERABLE";
   const message = errorMessage(input.error);
-  const result = applyRuntimeEvents(input.snapshot, input.workflow, [{
-    type: "operator_quarantine",
-    reason: `Recoverable dispatch blocked by ${code}: ${message}`,
-  }]);
-  result.snapshot.runtime_context_json = {
-    ...result.snapshot.runtime_context_json,
+  const snapshot = structuredClone(input.snapshot) as IssueSnapshot;
+  snapshot.lifecycle_state = "ready";
+  delete snapshot.current_session_id;
+  delete snapshot.runtime_context_json.owner_lease;
+  delete snapshot.runtime_context_json.stage_cursor;
+  snapshot.runtime_context_json = {
+    ...snapshot.runtime_context_json,
     last_error: message,
     blocked_by: ["sync_worktree"],
     recoverable: true,
     blocked_error_code: code,
   };
-  result.history.push({
-    event_type: "dispatch_blocked_recoverable",
-    payload: {
-      code,
-      message,
-      blocked_by: "sync_worktree",
-      at: input.now,
-    },
-  });
-  return result;
+  return {
+    snapshot,
+    history: [{
+      event_type: "dispatch_blocked_recoverable",
+      payload: {
+        code,
+        message,
+        blocked_by: "sync_worktree",
+        at: input.now,
+      },
+    }],
+    effects: [],
+    operatorMessages: [],
+  };
 }
 
 function verifierArtifactRejectedResult(input: {
@@ -1928,6 +2102,12 @@ function dependencyBlockedByForSnapshot(snapshot: IssueSnapshot): string[] {
   const blockedBy = snapshot.runtime_context_json.blocked_by;
   if (!Array.isArray(blockedBy)) return [];
   return blockedBy.map(String).filter((value) => value.startsWith("dependency:"));
+}
+
+function recoverableBlockedByForSnapshot(snapshot: IssueSnapshot): string[] {
+  const blockedBy = snapshot.runtime_context_json.blocked_by;
+  if (!Array.isArray(blockedBy)) return [];
+  return blockedBy.map(String).filter((value) => value === "sync_worktree");
 }
 
 function arraysEqual(left: string[], right: string[]): boolean {
