@@ -1463,6 +1463,70 @@ test("run cycle reconciles externally merged issue to completed without dispatch
   }
 });
 
+test("run cycle refreshes PR metadata for already completed issue", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-refresh-completed-pr-metadata-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:60", {
+      lifecycle_state: "completed",
+      runtime_context_json: {
+        issue_packet: {
+          issue_number: "60",
+          title: "Completed but stale PR metadata",
+          raw_text: "Completion metadata should refresh",
+          source_url: "https://github.test/owner/repo/issues/60",
+        },
+        stage_cursor: "release",
+        pr: {
+          prNumber: 60,
+          prUrl: "https://github.test/owner/repo/pull/60",
+          branch: "northstar/issue-60",
+          commitSha: "stale-head-60",
+          headCommit: "stale-head-60",
+        },
+        release: { merge_sha: "merge-60" },
+      },
+    }));
+
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new ExternallyCompletedDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+
+    const snapshot = store.getIssue("github:60");
+    const history = store.listHistory("github:60");
+
+    assert.equal(snapshot.lifecycle_state, "completed");
+    assert.equal((snapshot.runtime_context_json.pr as { prNumber?: number }).prNumber, 99);
+    assert.equal((snapshot.runtime_context_json.pr as { commitSha?: string }).commitSha, "external-head-99");
+    assert.equal(projectSyncs.at(-1)?.fields?.["PR URL"], "https://github.test/owner/repo/pull/99");
+    assert.equal(history.some((entry) => entry.event_type === "pull_request_recorded"), true);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("run cycle repairs expired active owner lease before worker reconciliation", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-watch-expired-active-lease-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));

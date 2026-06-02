@@ -208,6 +208,17 @@ export function createProductionOrchestrator(options: {
     async reconcileIssue(input: { issueId: string }) {
       let snapshot = options.store.getIssue(input.issueId);
       if (snapshot.lifecycle_state === "completed") {
+        const refreshedPullRequest = await refreshCompletedPullRequestMetadataIfAvailable({
+          snapshot,
+          domain: options.domain,
+          workflow,
+          now: options.now(),
+        });
+        if (refreshedPullRequest) {
+          options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, refreshedPullRequest.history, refreshedPullRequest.snapshot);
+          snapshot = refreshedPullRequest.snapshot;
+        }
+
         snapshot = await cleanupTerminalWorktreeIfConfigured({
           snapshot,
           store: options.store,
@@ -1130,6 +1141,56 @@ async function reconcileExternalCompletionIfAvailable(input: {
   return { snapshot: result.snapshot };
 }
 
+async function refreshCompletedPullRequestMetadataIfAvailable(input: {
+  snapshot: IssueSnapshot;
+  domain: DomainDriver;
+  workflow: WorkflowDefinition;
+  now: string;
+}): Promise<{ snapshot: IssueSnapshot; history: Array<{ event_type: string; payload: Record<string, unknown> }> } | undefined> {
+  if (input.snapshot.lifecycle_state !== "completed" || !input.domain.reconcileExternalCompletion) {
+    return undefined;
+  }
+
+  const stageName = releaseStageName(input.workflow) ?? currentStageName(input.snapshot, input.workflow);
+  const roleName = roleNameForStage(input.workflow, stageName);
+  const completion = await refreshPullRequestMetadataFromDomain({
+    snapshot: input.snapshot,
+    domain: input.domain,
+    workflow: input.workflow,
+    stageName,
+    roleName,
+  });
+  if (!completion) {
+    return undefined;
+  }
+
+  const currentPr = pullRequestForSnapshot(input.snapshot);
+  if (
+    currentPr !== undefined &&
+    currentPr.prNumber === completion.prNumber &&
+    currentPr.prUrl === completion.prUrl &&
+    currentPr.branch === completion.branch &&
+    currentPr.commitSha === completion.commitSha
+  ) {
+    return undefined;
+  }
+
+  const result = submitPullRequestRecorded({
+    snapshot: input.snapshot,
+    workflow: input.workflow,
+    prNumber: completion.prNumber,
+    prUrl: completion.prUrl,
+    branch: completion.branch,
+    commitSha: completion.commitSha,
+    now: input.now,
+  });
+
+  return {
+    snapshot: result.snapshot,
+    history: result.history,
+  };
+}
+
 async function recoverQuarantinedVerifierArtifactIfAvailable(input: {
   snapshot: IssueSnapshot;
   store: SqliteControlPlaneStore;
@@ -1327,11 +1388,31 @@ async function reconcileCompletedSyncWorktreeRecovery(input: {
   let reconciled = false;
   let blockedDispatch = false;
   for (const snapshot of input.snapshots) {
-    const refresh = syncWorktreeRefreshForSnapshot(snapshot);
-    if (!pendingCompletedSyncWorktreeRecovery(snapshot, refresh)) continue;
+    let nextSnapshot = snapshot;
+    const refreshedPullRequest = await refreshCompletedPullRequestMetadataIfAvailable({
+      snapshot,
+      domain: input.domain,
+      workflow: input.workflow,
+      now: input.now,
+    });
+    if (refreshedPullRequest) {
+      nextSnapshot = refreshedPullRequest.snapshot;
+      input.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, refreshedPullRequest.history, nextSnapshot);
+      await syncProjectProjection(input.observability, input.metrics, input.store, nextSnapshot, input.workflow, input.projectId, {
+        persistSyncedMarker: true,
+        persistRetryMarker: true,
+        now: input.now,
+        progress: input.progress,
+      });
+      reconciled = true;
+      blockedDispatch = true;
+    }
+
+    const refresh = syncWorktreeRefreshForSnapshot(nextSnapshot);
+    if (!pendingCompletedSyncWorktreeRecovery(nextSnapshot, refresh)) continue;
     blockedDispatch = true;
     if (!input.domain.refreshCompletedBase || !syncWorktreeRecoveryDue(refresh, input.now)) {
-      await syncProjectProjection(input.observability, input.metrics, input.store, snapshot, input.workflow, input.projectId, {
+      await syncProjectProjection(input.observability, input.metrics, input.store, nextSnapshot, input.workflow, input.projectId, {
         persistSyncedMarker: true,
         persistRetryMarker: true,
         now: input.now,
@@ -1341,9 +1422,9 @@ async function reconcileCompletedSyncWorktreeRecovery(input: {
     }
 
     const result = submitSyncWorktreeRefreshResult({
-      snapshot,
+      snapshot: nextSnapshot,
       workflow: input.workflow,
-      syncWorktree: await refreshCompletedBaseForRecovery(input.domain, snapshot, input.workflow, refresh),
+      syncWorktree: await refreshCompletedBaseForRecovery(input.domain, nextSnapshot, input.workflow, refresh),
       now: input.now,
     });
     result.history.unshift({
