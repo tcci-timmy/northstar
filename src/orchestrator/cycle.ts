@@ -13,7 +13,7 @@ import type { DomainDriverContext, ReleaseSyncWorktreeResult } from "./domain-dr
 import type { DomainDriver } from "./domain-driver.ts";
 import { parseIssueDependencyMetadata } from "./dependencies.ts";
 import { dispatchStageRoot } from "./host-dispatch.ts";
-import { claimAndStartRelease, claimAndStartStage, submitConfirmedRelease, submitExternalMerge, submitSyncWorktreeRefreshResult, submitVerifierArtifact, submitWorkerArtifact } from "./issue-flow.ts";
+import { claimAndStartRelease, claimAndStartStage, submitConfirmedRelease, submitExternalMerge, submitPullRequestRecorded, submitSyncWorktreeRefreshResult, submitVerifierArtifact, submitWorkerArtifact } from "./issue-flow.ts";
 import { inspectIssueSnapshot } from "./inspect.ts";
 import { emptyManualCliMetrics } from "./metrics.ts";
 import { resolveProductionWorkflowPath } from "./workflow-path.ts";
@@ -289,13 +289,22 @@ export function createProductionOrchestrator(options: {
           return { next_action: "external_completion_reconciled", issue: externallyCompletedAfterFailure.snapshot };
         }
 
+        const prRecord = pullRequestFromError(error);
+        const prRecorded = prRecord
+          ? submitPullRequestRecorded({
+              snapshot,
+              workflow,
+              ...prRecord,
+              now: options.now(),
+            })
+          : undefined;
         const rejected = verifierArtifactRejectedResult({
-          snapshot,
+          snapshot: prRecorded?.snapshot ?? snapshot,
           workflow,
           error,
           now: options.now(),
         });
-        options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, rejected.history, rejected.snapshot);
+        options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, [...(prRecorded?.history ?? []), ...rejected.history], rejected.snapshot);
         await syncIssueProgress(options.observability, rejected.snapshot, options.now(), errorMessage(error));
         await syncProjectProjection(options.observability, manual, options.store, rejected.snapshot, workflow, options.projectId, {
           persistSyncedMarker: true,
@@ -305,7 +314,19 @@ export function createProductionOrchestrator(options: {
         });
         return { next_action: "verifier_artifact_rejected", issue: rejected.snapshot };
       }
-      let result = submitWorkerArtifact({
+      let result = submitPullRequestRecorded({
+        snapshot,
+        workflow,
+        prNumber: pr.prNumber,
+        prUrl: pr.prUrl,
+        branch: pr.branch,
+        commitSha: pr.commitSha,
+        now: options.now(),
+      });
+      snapshot = result.snapshot;
+      options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, snapshot);
+
+      result = submitWorkerArtifact({
         snapshot,
         workflow,
         childRunId: implementationChild.child_run_id,
@@ -317,7 +338,7 @@ export function createProductionOrchestrator(options: {
         changedFiles: ["northstar-orchestrator-smoke.txt"],
         now: options.now(),
       });
-      snapshot = { ...result.snapshot, runtime_context_json: { ...result.snapshot.runtime_context_json, pr } };
+      snapshot = result.snapshot;
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, snapshot);
       await syncIssueProgress(options.observability, snapshot, options.now(), `Pull request ready: ${pr.prUrl}`);
       manual.manual_cli_commits_created += 1;
@@ -596,9 +617,34 @@ export function createProductionOrchestrator(options: {
           })),
           maxStarts: input.maxStarts,
         });
+        for (const blocked of scheduled.blocked) {
+          const blockedSnapshot = options.store.getIssue(blocked.issueId);
+          const dependencyBlock = terminalDependencyBlockForSnapshot(blockedSnapshot, allIssues);
+          if (!dependencyBlock) continue;
+          const updated = dependencyBlockedResult({
+            snapshot: blockedSnapshot,
+            blockedBy: dependencyBlock.blockedBy,
+            lastError: dependencyBlock.lastError,
+            now: options.now(),
+          });
+          if (updated) {
+            options.store.appendHistoryBatchAndUpdateSnapshot(blockedSnapshot.issue_id, [updated.history], updated.snapshot);
+          }
+          await syncProjectProjection(options.observability, manual, options.store, updated?.snapshot ?? blockedSnapshot, workflow, options.projectId, {
+            persistSyncedMarker: true,
+            persistRetryMarker: true,
+            now: options.now(),
+            progress: options.progress,
+          });
+        }
         const startableIssueIds = new Set(scheduled.startable.map((issue) => issue.issueId));
         for (const snapshot of active) {
           if (snapshot.lifecycle_state === "ready" && started < input.maxStarts && startableIssueIds.has(snapshot.issue_id)) {
+            const current = options.store.getIssue(snapshot.issue_id);
+            const unblocked = clearDependencyBlockIfPresent({ snapshot: current, now: options.now() });
+            if (unblocked) {
+              options.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, [unblocked.history], unblocked.snapshot);
+            }
             await this.startIssue({ issueId: snapshot.issue_id });
             started += 1;
           }
@@ -1203,6 +1249,9 @@ function projectStatusForSnapshot(snapshot: IssueSnapshot, lifecycleStatus: stri
   if (pendingCompletedSyncWorktreeRecovery(snapshot, syncWorktreeRefreshForSnapshot(snapshot))) {
     return "Blocked";
   }
+  if (dependencyBlockedByForSnapshot(snapshot).length > 0) {
+    return "Blocked";
+  }
   return lifecycleStatus;
 }
 
@@ -1262,6 +1311,28 @@ function verifierArtifactRejectedResult(input: {
     },
   });
   return result;
+}
+
+function pullRequestFromError(error: unknown): {
+  prNumber: number;
+  prUrl: string;
+  branch: string;
+  commitSha: string;
+} | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const pullRequest = (error as { pullRequest?: unknown }).pullRequest;
+  if (typeof pullRequest !== "object" || pullRequest === null) return undefined;
+  const record = pullRequest as Record<string, unknown>;
+  if (typeof record.prNumber !== "number" || !Number.isInteger(record.prNumber)) return undefined;
+  if (typeof record.prUrl !== "string" || record.prUrl.length === 0) return undefined;
+  if (typeof record.branch !== "string" || record.branch.length === 0) return undefined;
+  if (typeof record.commitSha !== "string" || record.commitSha.length === 0) return undefined;
+  return {
+    prNumber: record.prNumber,
+    prUrl: record.prUrl,
+    branch: record.branch,
+    commitSha: record.commitSha,
+  };
 }
 
 function isVerifierArtifactRejection(error: unknown): boolean {
@@ -1384,7 +1455,6 @@ function terminalProjectProjectionNeeded(store: SqliteControlPlaneStore, snapsho
   )) {
     return false;
   }
-
   const retry = history
     .filter((entry) =>
       entry.event_type === "project_projection_retry_scheduled" &&
@@ -1395,6 +1465,96 @@ function terminalProjectProjectionNeeded(store: SqliteControlPlaneStore, snapsho
     .at(-1);
   if (!retry) return true;
   return Date.parse(String(retry.payload.next_retry_at)) <= Date.parse(now);
+}
+
+function terminalDependencyBlockForSnapshot(snapshot: IssueSnapshot, allIssues: IssueSnapshot[]): { blockedBy: string[]; lastError: string } | undefined {
+  const dependencies = Array.isArray(snapshot.runtime_context_json.dependencies)
+    ? snapshot.runtime_context_json.dependencies.filter((value): value is number => typeof value === "number")
+    : [];
+  if (dependencies.length === 0) return undefined;
+
+  const byIssueNumber = new Map(allIssues.map((issue) => [issueNumberFromSnapshot(issue), issue]));
+  const blockers = dependencies
+    .map((dependency) => ({ dependency, snapshot: byIssueNumber.get(dependency) }))
+    .filter((item): item is { dependency: number; snapshot: IssueSnapshot } =>
+      item.snapshot !== undefined &&
+      (item.snapshot.lifecycle_state === "quarantined" || item.snapshot.lifecycle_state === "failed" || item.snapshot.lifecycle_state === "cancelled")
+    );
+  if (blockers.length === 0) return undefined;
+
+  const blockedBy = blockers.map((blocker) => `dependency:${blocker.dependency}:${blocker.snapshot.lifecycle_state}`);
+  const first = blockers[0];
+  return {
+    blockedBy,
+    lastError: `Dependency #${first.dependency} is ${first.snapshot.lifecycle_state}`,
+  };
+}
+
+function dependencyBlockedResult(input: {
+  snapshot: IssueSnapshot;
+  blockedBy: string[];
+  lastError: string;
+  now: string;
+}): { snapshot: IssueSnapshot; history: { event_type: string; payload: Record<string, unknown> } } | undefined {
+  const currentBlockedBy = dependencyBlockedByForSnapshot(input.snapshot);
+  if (arraysEqual(currentBlockedBy, input.blockedBy) && input.snapshot.runtime_context_json.last_error === input.lastError) {
+    return undefined;
+  }
+  const snapshot = {
+    ...input.snapshot,
+    runtime_context_json: {
+      ...input.snapshot.runtime_context_json,
+      blocked_by: input.blockedBy,
+      last_error: input.lastError,
+    },
+  };
+  return {
+    snapshot,
+    history: {
+      event_type: "dependency_blocked",
+      payload: {
+        blocked_by: input.blockedBy,
+        reason: input.lastError,
+        at: input.now,
+      },
+    },
+  };
+}
+
+function clearDependencyBlockIfPresent(input: {
+  snapshot: IssueSnapshot;
+  now: string;
+}): { snapshot: IssueSnapshot; history: { event_type: string; payload: Record<string, unknown> } } | undefined {
+  if (dependencyBlockedByForSnapshot(input.snapshot).length === 0) return undefined;
+  const blockedBy = Array.isArray(input.snapshot.runtime_context_json.blocked_by)
+    ? input.snapshot.runtime_context_json.blocked_by.filter((value) => !String(value).startsWith("dependency:"))
+    : [];
+  const runtimeContext = { ...input.snapshot.runtime_context_json };
+  if (blockedBy.length > 0) {
+    runtimeContext.blocked_by = blockedBy;
+  } else {
+    delete runtimeContext.blocked_by;
+  }
+  if (typeof runtimeContext.last_error === "string" && runtimeContext.last_error.startsWith("Dependency #")) {
+    delete runtimeContext.last_error;
+  }
+  return {
+    snapshot: { ...input.snapshot, runtime_context_json: runtimeContext },
+    history: {
+      event_type: "dependency_unblocked",
+      payload: { at: input.now },
+    },
+  };
+}
+
+function dependencyBlockedByForSnapshot(snapshot: IssueSnapshot): string[] {
+  const blockedBy = snapshot.runtime_context_json.blocked_by;
+  if (!Array.isArray(blockedBy)) return [];
+  return blockedBy.map(String).filter((value) => value.startsWith("dependency:"));
+}
+
+function arraysEqual(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
 function terminalProjectProjectionKey(snapshot: IssueSnapshot, projectStatus?: unknown): string {

@@ -46,6 +46,14 @@ export type RuntimeEvent =
       payload?: Record<string, unknown>;
     }
   | { type: "projection_result"; projection_target: string; status: "failed"; attempt?: number; last_error: string; next_retry_at: string; payload?: Record<string, unknown> }
+  | {
+      type: "pull_request_recorded";
+      at: string;
+      pr_number: number;
+      pr_url: string;
+      branch: string;
+      commit_sha: string;
+    }
   | { type: "release_result"; status: "success"; pr_merged: boolean; at: string; merge_sha?: string; sync_worktree?: ReleaseSyncWorktreeEvent }
   | { type: "sync_worktree_refresh_result"; at: string; sync_worktree: ReleaseSyncWorktreeEvent }
   | {
@@ -243,6 +251,9 @@ function applyRuntimeEvent(
       return;
     case "projection_result":
       recordProjectionFailure(result, event);
+      return;
+    case "pull_request_recorded":
+      recordPullRequest(result, event);
       return;
     case "release_result":
       recordReleaseResult(result, event);
@@ -520,6 +531,26 @@ function recordReleaseResult(
   }
 
   addMessage(result, "release_merge_not_confirmed", "Release result did not include confirmed PR merge.");
+}
+
+function recordPullRequest(
+  result: StateMachineResult,
+  event: Extract<RuntimeEvent, { type: "pull_request_recorded" }>,
+): void {
+  result.snapshot.runtime_context_json.pr = {
+    ...(result.snapshot.runtime_context_json.pr ?? {}),
+    prNumber: event.pr_number,
+    prUrl: event.pr_url,
+    branch: event.branch,
+    commitSha: event.commit_sha,
+    headCommit: event.commit_sha,
+  };
+  appendHistory(result, "pull_request_recorded", {
+    pr_number: event.pr_number,
+    pr_url: event.pr_url,
+    branch: event.branch,
+    commit_sha: event.commit_sha,
+  });
 }
 
 function recordExternalMergeDetected(

@@ -63,6 +63,8 @@ export interface SoftwareDevWorkerResult {
   shell_fallbacks: 0;
 }
 
+export type VerifierArtifactErrorWithPullRequest = Error & { pullRequest?: PullRequestResult };
+
 export interface SoftwareDevGitHubGateway {
   createFixtureBranch(input: {
     branch: string;
@@ -257,7 +259,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       context: { ...input, stage: { name: "verification" } },
       worktreePath: (this.worktreePath || (input.runtimeContext.worktree_path as string | undefined)) ?? `live://${this.kind}/${this.runId}`,
       branch: branch.branch,
-      expectedArtifactFields: ["pr_number", "evidence", "status"],
+      expectedArtifactFields: ["schema_version", "artifact_kind", "issue_number", "role", "status", "pr_number", "evidence", "browser_evidence"],
     });
     const verification = await this.worker.runVerification({
       pr_number: pr.number,
@@ -265,8 +267,18 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       expected_fixture_path: this.fixturePath,
       prompt,
     });
-    validateWorkerOutput(this.kind, "verification", verification.final_response, this.metrics);
-    validateVerifierArtifactIfBrowserRequired(input, verification.final_response, this.metrics);
+    const prResult = {
+      prNumber: pr.number,
+      prUrl: pr.html_url,
+      branch: branch.branch,
+      commitSha: branch.commit_sha,
+    };
+    try {
+      validateWorkerOutput(this.kind, "verification", verification.final_response, this.metrics);
+      validateVerifierArtifactIfBrowserRequired(input, verification.final_response, this.metrics);
+    } catch (error) {
+      throw attachPullRequestToError(error, prResult);
+    }
     this.metrics.software_dev_driver_shell_fallbacks += verification.shell_fallbacks;
     this.host.enqueue({
       rootSessionId: verification.root_session_id,
@@ -274,12 +286,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       sessionId: verification.session_id ?? verification.child_run_id,
     });
 
-    return {
-      prNumber: pr.number,
-      prUrl: pr.html_url,
-      branch: branch.branch,
-      commitSha: branch.commit_sha,
-    };
+    return prResult;
   }
 
   private async runImplementationWorker(input: DomainDriverContext): Promise<void> {
@@ -483,7 +490,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       context: { ...input, stage: { name: "verification" } },
       worktreePath,
       branch: committed.branch,
-      expectedArtifactFields: ["pr_number", "evidence", "status", "merge_conflict_recovery"],
+      expectedArtifactFields: ["schema_version", "artifact_kind", "issue_number", "role", "status", "pr_number", "evidence", "browser_evidence", "merge_conflict_recovery"],
     });
     const verification = await this.worker.runVerification({
       pr_number: prNumber,
@@ -491,8 +498,17 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       expected_fixture_path: this.fixturePath,
       prompt: verificationPrompt,
     });
-    validateWorkerOutput(this.kind, "verification", verification.final_response, this.metrics);
-    validateVerifierArtifactIfBrowserRequired(input, verification.final_response, this.metrics);
+    try {
+      validateWorkerOutput(this.kind, "verification", verification.final_response, this.metrics);
+      validateVerifierArtifactIfBrowserRequired(input, verification.final_response, this.metrics);
+    } catch (error) {
+      throw attachPullRequestToError(error, {
+        prNumber,
+        prUrl,
+        branch: committed.branch,
+        commitSha: committed.commit_sha,
+      });
+    }
     this.metrics.software_dev_driver_shell_fallbacks += verification.shell_fallbacks;
     this.host.enqueue({
       rootSessionId: verification.root_session_id,
@@ -591,13 +607,36 @@ function validateVerifierArtifactIfBrowserRequired(
     throw new Error("browser acceptance requires a structured verifier evidence artifact");
   }
   try {
-    validateArtifactPayload({ ...(artifact as Record<string, unknown>), browser_required: true });
+    validateArtifactPayload({ ...normalizeVerifierEvidenceArtifact(artifact as Record<string, unknown>), browser_required: true });
   } catch (error) {
     if (error instanceof ArtifactValidationError) {
       metrics.software_dev_malformed_artifacts_rejected += 1;
     }
     throw error;
   }
+}
+
+function normalizeVerifierEvidenceArtifact(artifact: Record<string, unknown>): Record<string, unknown> {
+  if (artifact.artifact_kind !== undefined) return artifact;
+  if (!looksLikeVerifierEvidence(artifact)) return artifact;
+  return { ...artifact, artifact_kind: "evidence_packet" };
+}
+
+function looksLikeVerifierEvidence(artifact: Record<string, unknown>): boolean {
+  return artifact.browser_evidence !== undefined ||
+    artifact.pr_number !== undefined ||
+    artifact.gate_results !== undefined ||
+    artifact.verifier !== undefined;
+}
+
+function attachPullRequestToError(error: unknown, pullRequest: PullRequestResult): VerifierArtifactErrorWithPullRequest {
+  if (error instanceof Error) {
+    (error as VerifierArtifactErrorWithPullRequest).pullRequest = pullRequest;
+    return error as VerifierArtifactErrorWithPullRequest;
+  }
+  const wrapped = new Error(String(error)) as VerifierArtifactErrorWithPullRequest;
+  wrapped.pullRequest = pullRequest;
+  return wrapped;
 }
 
 function extractStructuredVerifierArtifact(finalResponse: string): unknown {

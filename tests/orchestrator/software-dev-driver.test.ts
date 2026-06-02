@@ -379,6 +379,26 @@ test("software-dev driver accepts browser verifier evidence from fenced json", a
   assert.equal(pr.prNumber, 17);
 });
 
+test("software-dev driver normalizes browser verifier evidence missing canonical artifact fields", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-browser-normalized",
+    github: new RecordingGitHub(),
+    worker: new BrowserAcceptanceWorker(true, { omitArtifactKind: true }),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const context = domainContext({
+    runtimeContext: { browser_required: true },
+  });
+  const prepared = await driver.prepareStage(context);
+  const pr = await driver.finalizeWorkerArtifact({ ...context, branch: prepared.branch, changedFiles: ["fixture.json"] });
+
+  assert.equal(pr.prNumber, 17);
+});
+
 test("software-dev driver requires browser evidence from runtime context text markers", async () => {
   const driver = new SoftwareDevDomainDriver({
     repo: "owner/repo",
@@ -686,17 +706,19 @@ class RecordingWorker {
 class BrowserAcceptanceWorker extends RecordingWorker {
   private readonly includeBrowserEvidence: boolean;
   private readonly fenced: boolean;
+  private readonly omitArtifactKind: boolean;
 
-  constructor(includeBrowserEvidence: boolean, options: { fenced?: boolean } = {}) {
+  constructor(includeBrowserEvidence: boolean, options: { fenced?: boolean; omitArtifactKind?: boolean } = {}) {
     super();
     this.includeBrowserEvidence = includeBrowserEvidence;
     this.fenced = options.fenced === true;
+    this.omitArtifactKind = options.omitArtifactKind === true;
   }
 
   override async runVerification() {
     const artifact = {
       schema_version: "1.0",
-      artifact_kind: "evidence_packet",
+      ...(this.omitArtifactKind ? {} : { artifact_kind: "evidence_packet" }),
       issue_number: 7,
       role: "pr_verifier",
       status: "pass",

@@ -102,6 +102,25 @@ export function submitVerifierArtifact(input: {
   }]);
 }
 
+export function submitPullRequestRecorded(input: {
+  snapshot: IssueSnapshot;
+  workflow: WorkflowDefinition;
+  prNumber: number;
+  prUrl: string;
+  branch: string;
+  commitSha: string;
+  now: string;
+}): StateMachineResult {
+  return applyRuntimeEvents(input.snapshot, input.workflow, [{
+    type: "pull_request_recorded",
+    at: input.now,
+    pr_number: input.prNumber,
+    pr_url: input.prUrl,
+    branch: input.branch,
+    commit_sha: input.commitSha,
+  }]);
+}
+
 export function claimAndStartRelease(input: {
   snapshot: IssueSnapshot;
   workflow: WorkflowDefinition;

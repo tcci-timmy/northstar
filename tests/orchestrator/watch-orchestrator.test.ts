@@ -746,6 +746,120 @@ test("reconcile treats typed artifact validation failures as issue-scoped quaran
   }
 });
 
+test("reconcile preserves PR metadata when verifier artifact validation fails after PR creation", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-artifact-validation-pr-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(runningIssueSnapshot(61));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new ArtifactValidationFailureWithPrDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    const result = await orchestrator.reconcileIssue({ issueId: "github:61" });
+    const snapshot = store.getIssue("github:61");
+    const history = store.listHistory("github:61");
+
+    assert.equal(result.issue.lifecycle_state, "quarantined");
+    assert.equal(snapshot.lifecycle_state, "quarantined");
+    assert.equal((snapshot.runtime_context_json.pr as { prNumber?: number }).prNumber, 41);
+    assert.equal((snapshot.runtime_context_json.pr as { prUrl?: string }).prUrl, "https://github.test/owner/repo/pull/41");
+    assert.equal((snapshot.runtime_context_json.pr as { commitSha?: string }).commitSha, "head-41");
+    assert.equal(history.some((entry) => entry.event_type === "pull_request_recorded"), true);
+    assert.equal(history.some((entry) => entry.event_type === "verifier_artifact_rejected"), true);
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "quarantined");
+    assert.equal(projectSyncs.at(-1)?.fields?.["PR URL"], "https://github.test/owner/repo/pull/41");
+    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Blocked");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("run cycle projects ready issue blocked by quarantined dependency", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-dependency-terminal-block-projection-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ issueNumber: number; lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:39", {
+      lifecycle_state: "quarantined",
+      runtime_context_json: {
+        issue_packet: {
+          issue_number: "39",
+          title: "Quarantined dependency",
+          raw_text: "Upstream failed verification",
+          source_url: "https://github.test/owner/repo/issues/39",
+        },
+      },
+    }));
+    store.createIssue(newIssueSnapshot("github:40", {
+      lifecycle_state: "ready",
+      runtime_context_json: {
+        issue_packet: {
+          issue_number: "40",
+          title: "Dependent issue",
+          raw_text: "Depends-On: #39",
+          source_url: "https://github.test/owner/repo/issues/40",
+        },
+        dependencies: [39],
+      },
+    }));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    const cycle = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    const dependent = store.getIssue("github:40");
+
+    assert.equal(cycle.effectsStarted, 0);
+    assert.equal(dependent.lifecycle_state, "ready");
+    assert.deepEqual(dependent.runtime_context_json.blocked_by, ["dependency:39:quarantined"]);
+    assert.equal(dependent.runtime_context_json.last_error, "Dependency #39 is quarantined");
+    assert.equal(store.listHistory("github:40").some((entry) => entry.event_type === "dependency_blocked"), true);
+    assert.equal(projectSyncs.find((sync) => sync.issueNumber === 40)?.fields?.Status, "Blocked");
+    assert.equal(projectSyncs.find((sync) => sync.issueNumber === 40)?.fields?.["Blocked By"], "dependency:39:quarantined");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("production orchestrator passes configured Project id and does not count skipped syncs", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-watch-project-id-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
@@ -1478,6 +1592,21 @@ class VerifierArtifactFailureThenExternalCompletionDomainDriver extends Verifier
 class ArtifactValidationFailureDomainDriver extends FakeDomainDriver {
   override async finalizeWorkerArtifact(): Promise<never> {
     throw new ArtifactValidationError("ARTIFACT_MISSING_FIELD", "artifact_kind", "artifact_kind must be a non-empty string");
+  }
+}
+
+class ArtifactValidationFailureWithPrDomainDriver extends FakeDomainDriver {
+  override async finalizeWorkerArtifact(): Promise<never> {
+    const error = new ArtifactValidationError("ARTIFACT_MISSING_FIELD", "artifact_kind", "artifact_kind must be a non-empty string") as ArtifactValidationError & {
+      pullRequest: { prNumber: number; prUrl: string; branch: string; commitSha: string };
+    };
+    error.pullRequest = {
+      prNumber: 41,
+      prUrl: "https://github.test/owner/repo/pull/41",
+      branch: "northstar/issue-61",
+      commitSha: "head-41",
+    };
+    throw error;
   }
 }
 
