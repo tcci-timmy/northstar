@@ -105,3 +105,167 @@ test("issue detail includes compact timeline, redacted payload preview, and Pi s
   assert.equal(detail.sessionLinks[0].host, "pi");
   assert.equal(detail.sessionLinks[0].href, "/?session=pi-session-7");
 });
+
+test("issue detail redacts secrets from snapshot, inspect output, and timeline summaries", () => {
+  const secret = "ghp_abcdefghijklmnopqrstuvwxyz123456";
+  const snapshot = newIssueSnapshot("github:secret", { lifecycle_state: "running" });
+  snapshot.runtime_context_json.issue_packet = {
+    title: "Secret task",
+    labels: ["northstar:ready"],
+    dependencies: [],
+  };
+  snapshot.runtime_context_json.pr = {
+    url: `https://github.com/owner/repo/pull/1?token=${secret}`,
+  };
+  snapshot.runtime_context_json.child_runs = [{
+    child_run_id: "child-secret",
+    lease_id: "lease-secret",
+    root_session_id: "root-secret",
+    role: "developer",
+    status: "running",
+    session_id: "pi-session-secret",
+    started_at: "2026-06-02T03:00:00.000Z",
+    last_seen_at: "2026-06-02T03:01:00.000Z",
+    capability_report: {
+      host: "pi",
+      applied: ["agent"],
+      defaulted: [],
+      unsupported: [],
+    },
+    rawToken: secret,
+  }];
+  const history: HistoryEntry[] = [{
+    id: 2,
+    sequence: 2,
+    event_type: "effect_failed_retryable",
+    created_at: "2026-06-02T03:01:00.000Z",
+    payload: { summary: `retry failed with ${secret}` },
+  }];
+
+  const detail = buildNorthstarIssueDetail({
+    project,
+    snapshot,
+    history,
+    now: "2026-06-02T03:02:00.000Z",
+  });
+
+  assert.doesNotMatch(JSON.stringify(detail.snapshot), /ghp_/);
+  assert.doesNotMatch(JSON.stringify(detail.inspect), /ghp_/);
+  assert.doesNotMatch(detail.timeline[0].summary, /ghp_/);
+  assert.match(JSON.stringify(detail.snapshot), /\[REDACTED\]/);
+  assert.match(JSON.stringify(detail.inspect), /\[REDACTED\]/);
+  assert.match(detail.timeline[0].summary, /\[REDACTED\]/);
+});
+
+test("payload preview suppresses raw log fields and truncates long strings", () => {
+  const longMessage = "a".repeat(650);
+  const snapshot = newIssueSnapshot("github:preview", { lifecycle_state: "running" });
+  const history: HistoryEntry[] = [{
+    id: 3,
+    sequence: 3,
+    event_type: "child_run_heartbeat",
+    created_at: "2026-06-02T04:01:00.000Z",
+    payload: {
+      raw_transcript: "line 1\nline 2\nline 3",
+      terminal_log: "npm test output",
+      raw_browser_trace: { events: ["click", "type"] },
+      full_log: ["entry"],
+      transcript: "operator transcript",
+      raw_session_jsonl: "{\"token\":\"secret\"}",
+      message: longMessage,
+    },
+  }];
+
+  const detail = buildNorthstarIssueDetail({
+    project,
+    snapshot,
+    history,
+    now: "2026-06-02T04:02:00.000Z",
+  });
+  const preview = detail.timeline[0].payloadPreview as Record<string, unknown>;
+
+  assert.equal(preview.raw_transcript, "[redacted raw content]");
+  assert.equal(preview.terminal_log, "[redacted raw content]");
+  assert.equal(preview.raw_browser_trace, "[redacted raw content]");
+  assert.equal(preview.full_log, "[redacted raw content]");
+  assert.equal(preview.transcript, "[redacted raw content]");
+  assert.equal(preview.raw_session_jsonl, "[redacted raw content]");
+  assert.equal(typeof preview.message, "string");
+  assert.equal((preview.message as string).length, 514);
+  assert.match(preview.message as string, /\.\.\.\[truncated\]$/);
+});
+
+test("accepted artifact summaries include canonical artifact history id and bounded redacted summary", () => {
+  const secret = "ghp_abcdefghijklmnopqrstuvwxyz123456";
+  const snapshot = newIssueSnapshot("github:artifact", { lifecycle_state: "running" });
+  const history: HistoryEntry[] = [{
+    id: 8,
+    sequence: 8,
+    event_type: "child_artifact_received",
+    created_at: "2026-06-02T05:01:00.000Z",
+    payload: {
+      status: "succeeded",
+      artifact_history_id: 42,
+      artifact_kind: "verification_report",
+      summary: `Accepted artifact ${secret} ${"b".repeat(650)}`,
+    },
+  }];
+
+  const detail = buildNorthstarIssueDetail({
+    project,
+    snapshot,
+    history,
+    now: "2026-06-02T05:02:00.000Z",
+  });
+  const artifact = detail.acceptedArtifacts[0] as Record<string, unknown>;
+
+  assert.equal(detail.acceptedArtifacts.length, 1);
+  assert.equal(artifact.historyId, 8);
+  assert.equal(artifact.artifact_history_id, 42);
+  assert.equal(artifact.kind, "verification_report");
+  assert.doesNotMatch(artifact.summary as string, /ghp_/);
+  assert.match(artifact.summary as string, /\[REDACTED\]/);
+  assert.match(artifact.summary as string, /\.\.\.\[truncated\]$/);
+  assert.ok((artifact.summary as string).length <= 514);
+});
+
+test("stale retryable effect history does not override later verified release recommendation", () => {
+  const snapshot = newIssueSnapshot("github:release", { lifecycle_state: "verified" });
+  snapshot.runtime_context_json.projection_sync = [{
+    projection_target: "github_project",
+    status: "success",
+  }];
+  const history: HistoryEntry[] = [
+    {
+      id: 1,
+      sequence: 1,
+      event_type: "effect_failed_retryable",
+      created_at: "2026-06-02T06:00:00.000Z",
+      payload: {
+        effect_type: "github_project",
+        status: "failed",
+        last_error: "rate limited",
+      },
+    },
+    {
+      id: 2,
+      sequence: 2,
+      event_type: "effect_result",
+      created_at: "2026-06-02T06:01:00.000Z",
+      payload: {
+        effect_type: "github_project",
+        status: "succeeded",
+      },
+    },
+  ];
+
+  const board = buildNorthstarBoard({
+    project,
+    issues: [snapshot],
+    historiesByIssueId: new Map([[snapshot.issue_id, history]]),
+    now: "2026-06-02T06:02:00.000Z",
+  });
+
+  const card = board.groups.find((group) => group.lifecycle === "verified")?.cards[0];
+  assert.equal(card?.nextRecommendedAction, "release");
+});

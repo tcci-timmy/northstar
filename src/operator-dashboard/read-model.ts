@@ -39,11 +39,11 @@ export function buildNorthstarBoard(input: DashboardReadInput): NorthstarBoard {
 export function buildNorthstarIssueDetail(input: NorthstarIssueDetailReadInput): NorthstarIssueDetail {
   const packet = issuePacket(input.snapshot);
   return {
-    snapshot: input.snapshot,
+    snapshot: redactSecrets(input.snapshot),
     title: stringValue(packet.title) ?? input.snapshot.issue_id,
     sourceUrl: stringValue(packet.source_url ?? packet.sourceUrl),
     labels: stringArray(packet.labels),
-    inspect: inspectIssueSnapshot(input.snapshot, input.history) as unknown as Record<string, unknown>,
+    inspect: redactSecrets(inspectIssueSnapshot(input.snapshot, input.history)) as unknown as Record<string, unknown>,
     timeline: input.history.map(runEventForHistory),
     sessionLinks: sessionLinksForSnapshot(input.snapshot),
     acceptedArtifacts: acceptedArtifactsForHistory(input.history),
@@ -80,19 +80,40 @@ function issueCardForSnapshot(snapshot: IssueSnapshot, history: HistoryEntry[]):
     latestRootSessionId: latestRun?.root_session_id ?? null,
     latestChildRunId: latestRun?.child_run_id ?? null,
     lastHeartbeatAt: latestRun?.last_seen_at ?? inspect.last_heartbeat,
-    nextRecommendedAction: nextRecommendedAction(snapshot.lifecycle_state, history),
+    nextRecommendedAction: nextRecommendedAction(snapshot.lifecycle_state, history, snapshot.runtime_context_json.projection_sync ?? []),
     projectionFailure: projectionFailure(snapshot),
   };
 }
 
-function nextRecommendedAction(lifecycle: LifecycleState, history: HistoryEntry[]): string {
+function nextRecommendedAction(lifecycle: LifecycleState, history: HistoryEntry[], projectionSync: Array<Record<string, unknown>>): string {
   if (lifecycle === "completed" || lifecycle === "cancelled") return "none";
-  if (history.some((entry) => entry.event_type === "effect_failed_retryable")) return "retry-sync";
+  if (latestRetryableProjectionStatus(projectionSync) || latestRetryableEffectStatus(history)) return "retry-sync";
   if (lifecycle === "ready") return "start";
   if (lifecycle === "claimed" || lifecycle === "running" || lifecycle === "verifying") return "reconcile";
   if (lifecycle === "verified" || lifecycle === "release_pending") return "release";
   if (lifecycle === "failed" || lifecycle === "quarantined") return "inspect";
   return "inspect";
+}
+
+function latestRetryableProjectionStatus(projectionSync: Array<Record<string, unknown>>): boolean {
+  for (const row of [...projectionSync].reverse()) {
+    const status = stringValue(row.status);
+    if (status === "failed" || status === "retryable") return true;
+    if (status === "success" || status === "succeeded" || status === "pass") return false;
+  }
+  return false;
+}
+
+function latestRetryableEffectStatus(history: HistoryEntry[]): boolean {
+  for (const entry of [...history].reverse()) {
+    if (entry.event_type !== "effect_failed_retryable" && entry.event_type !== "effect_result" && entry.event_type !== "project_projection_synced") {
+      continue;
+    }
+    const status = stringValue(entry.payload.status);
+    if (status === "failed" || status === "retryable" || entry.event_type === "effect_failed_retryable") return true;
+    if (status === "success" || status === "succeeded" || status === "pass") return false;
+  }
+  return false;
 }
 
 function projectionFailure(snapshot: IssueSnapshot): boolean {
@@ -126,13 +147,15 @@ function acceptedArtifactsForHistory(history: HistoryEntry[]): NorthstarArtifact
     if (entry.event_type !== "child_artifact_received") return [];
     const status = stringValue(entry.payload.status);
     if (status !== "succeeded" && status !== "success" && status !== "pass") return [];
-    const kind = stringValue(entry.payload.artifact_kind) ?? "artifact";
+    const kind = stringValue(entry.payload.artifact_kind ?? entry.payload.kind ?? entry.event_type) ?? "artifact";
     const compact = compactPayloadPreview(maskSecretPrefixes(entry.payload));
+    const summary = boundedRedactedString(entry.payload.summary) ?? JSON.stringify(compact);
     return [{
       historyId: entry.id ?? entry.sequence ?? 0,
+      artifact_history_id: entry.payload.artifact_history_id,
       kind,
-      summary: stringValue(entry.payload.summary) ?? JSON.stringify(compact),
-    }];
+      summary,
+    } as NorthstarArtifactSummary];
   });
 }
 
@@ -143,9 +166,18 @@ function eventSeverity(eventType: string): NorthstarRunEvent["severity"] {
 }
 
 function eventSummary(entry: HistoryEntry): string {
-  const summary = stringValue(entry.payload.summary ?? entry.payload.message ?? entry.payload.last_error);
+  const summary = boundedRedactedString(entry.payload.summary ?? entry.payload.message ?? entry.payload.last_error);
   return summary ?? entry.event_type.replaceAll("_", " ");
 }
+
+const rawContentFields = new Set([
+  "raw_transcript",
+  "terminal_log",
+  "raw_browser_trace",
+  "full_log",
+  "transcript",
+  "raw_session_jsonl",
+]);
 
 function compactPayloadPreview(value: unknown): unknown {
   const redacted = redactSecrets(value);
@@ -162,8 +194,17 @@ function compactPayloadPreview(value: unknown): unknown {
     Object.entries(redacted as Record<string, unknown>)
       .sort(([left], [right]) => left.localeCompare(right))
       .slice(0, 20)
-      .map(([key, nested]) => [key, compactPayloadPreview(nested)]),
+      .map(([key, nested]) => [
+        key,
+        rawContentFields.has(key.toLowerCase()) ? "[redacted raw content]" : compactPayloadPreview(nested),
+      ]),
   );
+}
+
+function boundedRedactedString(value: unknown): string | null {
+  const redacted = stringValue(maskSecretPrefixes(redactSecrets(value)));
+  if (!redacted) return null;
+  return redacted.length > 500 ? `${redacted.slice(0, 500)}...[truncated]` : redacted;
 }
 
 function maskSecretPrefixes<T>(value: T): T {
