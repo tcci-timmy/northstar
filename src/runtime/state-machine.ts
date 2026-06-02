@@ -7,6 +7,7 @@ import type {
   OwnerLease,
   StateMachineResult,
 } from "../types/control-plane.ts";
+import type { HostCapabilityReport } from "../adapters/host/capabilities.ts";
 import { lifecycleStates } from "../types/control-plane.ts";
 import type { WorkflowDefinition } from "../types/workflow.ts";
 import { ArtifactValidationError, artifactRejectionHistory, validateArtifactPayload } from "./artifacts.ts";
@@ -30,7 +31,13 @@ export type RuntimeEvent =
   | { type: "claim_owner_lease"; lease: OwnerLease }
   | { type: "heartbeat"; lease_id: string; at: string; ttl_seconds: number }
   | { type: "artifact_submitted"; artifact_history_id: number; at: string }
-  | { type: "start_stage"; child_run_id: string; session_id: string; at: string }
+  | {
+      type: "start_stage";
+      child_run_id: string;
+      session_id: string;
+      at: string;
+      capability_report?: HostCapabilityReport;
+    }
   | {
       type: "child_artifact";
       child_run_id: string;
@@ -368,6 +375,9 @@ function startStage(
     started_at: event.at,
     last_seen_at: event.at,
   };
+  if (event.capability_report) {
+    childRun.capability_report = event.capability_report;
+  }
 
   snapshot.runtime_context_json.stage_cursor = stageName;
   snapshot.lifecycle_state = stage.lifecycle_state as LifecycleState;

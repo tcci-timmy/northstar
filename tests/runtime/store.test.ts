@@ -243,6 +243,49 @@ test("recent history returns newest relevant facts in chronological order", asyn
   }
 });
 
+test("dashboard issue listing returns every snapshot in stable issue order", async () => {
+  const { store, cleanup } = await createTempStore();
+  try {
+    store.createIssue(newIssueSnapshot("github:2", { lifecycle_state: "running" }));
+    store.createIssue(newIssueSnapshot("github:10", { lifecycle_state: "ready" }));
+    store.createIssue(newIssueSnapshot("github:abc", { lifecycle_state: "ready" }));
+    store.createIssue(newIssueSnapshot("github:1abc", { lifecycle_state: "ready" }));
+    store.createIssue(newIssueSnapshot("local:a", { lifecycle_state: "ready" }));
+
+    assert.deepEqual(
+      store.listIssues().map((issue) => issue.issue_id),
+      ["github:2", "github:10", "github:1abc", "github:abc", "local:a"],
+    );
+  } finally {
+    store.close();
+    await cleanup();
+  }
+});
+
+test("dashboard history map returns issue histories keyed by issue id", async () => {
+  const { store, cleanup } = await createTempStore();
+  try {
+    const first = store.createIssue(newIssueSnapshot("github:1"));
+    const second = store.createIssue(newIssueSnapshot("github:2"));
+    store.recordIdempotentHistory(first.id, {
+      event_type: "runtime_event",
+      payload: { idempotency_key: "first-event", value: "one" },
+    });
+    store.recordIdempotentHistory(second.id, {
+      event_type: "runtime_event",
+      payload: { idempotency_key: "second-event", value: "two" },
+    });
+
+    const histories = store.listHistoriesByIssueId(["github:1", "github:2"]);
+
+    assert.equal(histories.get("github:1")?.[0].payload.value, "one");
+    assert.equal(histories.get("github:2")?.[0].payload.value, "two");
+  } finally {
+    store.close();
+    await cleanup();
+  }
+});
+
 async function createTempStore() {
   const dir = await mkdtemp(join(tmpdir(), "northstar-store-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite3"));

@@ -42,6 +42,7 @@ test("loads and validates .northstar.yaml fixture", () => {
   assert.equal(config.credentials?.github.allowGhTokenFallback, true);
   assert.equal(config.credentials?.hostSdk.codex.mode, "sdk_default");
   assert.equal(config.credentials?.hostSdk.opencode.mode, "sdk_default");
+  assert.equal(config.credentials?.hostSdk.pi.mode, "sdk_default");
   assert.equal(config.git.baseBranch, "main");
   assert.equal(config.git.worktreesDir, ".northstar/runtime/worktrees");
   assert.equal(config.git.syncWorktreeDir, ".northstar/runtime/sync-worktrees/main");
@@ -84,8 +85,24 @@ test("rejects unknown runtime host adapter", () => {
         host_sdk: { codex: { mode: "sdk_default" }, opencode: { mode: "sdk_default" } },
       },
     }),
-    /runtime.host_adapter must be codex or opencode/,
+    /runtime.host_adapter must be codex, opencode, or pi/,
   );
+});
+
+test("runtime config accepts pi host adapter and credentials", () => {
+  const config = validateRuntimeConfig(baseConfig({
+    runtime: {
+      host_adapter: "pi",
+    },
+    credentials: {
+      host_sdk: {
+        pi: { mode: "sdk_default" },
+      },
+    },
+  }));
+
+  assert.equal(config.runtime.hostAdapter, "pi");
+  assert.equal(config.credentials?.hostSdk.pi.mode, "sdk_default");
 });
 
 test("runtime config accepts watch lock recovery and cleanup policy", () => {
@@ -209,6 +226,7 @@ test("normalizes optional production config defaults", () => {
   assert.equal(config.credentials?.github.allowGhTokenFallback, false);
   assert.equal(config.credentials?.hostSdk.codex.mode, "sdk_default");
   assert.equal(config.credentials?.hostSdk.opencode.mode, "sdk_default");
+  assert.equal(config.credentials?.hostSdk.pi.mode, "sdk_default");
 });
 
 test("normalizes github project fields and workflow overrides", () => {
@@ -269,6 +287,10 @@ test("rejects invalid production config optional sections", () => {
   assert.throws(
     () => validateRuntimeConfig(baseConfig({ credentials: { host_sdk: { codex: { mode: "cli" } } } })),
     /credentials.host_sdk.codex.mode must be sdk_default/,
+  );
+  assert.throws(
+    () => validateRuntimeConfig(baseConfig({ credentials: { host_sdk: { pi: { mode: "cli" } } } })),
+    /credentials.host_sdk.pi.mode must be sdk_default/,
   );
 });
 

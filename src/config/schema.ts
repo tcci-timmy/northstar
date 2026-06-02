@@ -1,3 +1,5 @@
+import { isProductionHostName, type ProductionHostName } from "../adapters/host/capabilities.ts";
+
 export const ALLOWED_BOOTSTRAP_ENV = [
   "NORTHSTAR_CONFIG",
   "NORTHSTAR_PROJECT_ROOT",
@@ -71,11 +73,12 @@ export interface RuntimeConfig {
     hostSdk: {
       codex: { mode: "sdk_default" };
       opencode: { mode: "sdk_default" };
+      pi: { mode: "sdk_default" };
     };
   };
 }
 
-export type HostAdapterName = "codex" | "opencode";
+export type HostAdapterName = ProductionHostName;
 
 const requiredFields = [
   "schema_version",
@@ -126,8 +129,8 @@ export function validateRuntimeConfig(value: unknown): RuntimeConfig {
     throw new Error("runtime.session_scope must be stage_root");
   }
   const hostAdapter = stringField(value, "runtime.host_adapter");
-  if (hostAdapter !== "codex" && hostAdapter !== "opencode") {
-    throw new Error("runtime.host_adapter must be codex or opencode");
+  if (!isProductionHostName(hostAdapter)) {
+    throw new Error("runtime.host_adapter must be codex, opencode, or pi");
   }
 
   return {
@@ -299,6 +302,7 @@ function normalizeCredentials(value: unknown): RuntimeConfig["credentials"] {
     hostSdk: {
       codex: { mode: normalizeSdkMode(value, "credentials.host_sdk.codex.mode") },
       opencode: { mode: normalizeSdkMode(value, "credentials.host_sdk.opencode.mode") },
+      pi: { mode: normalizeSdkMode(value, "credentials.host_sdk.pi.mode") },
     },
   };
 }

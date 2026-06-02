@@ -984,8 +984,99 @@ test("software-dev command plan uses argv arrays and avoids root checkout", () =
   assert.equal(plan.commands.some((command) => command.argv.some((part) => /&&|\|\||;/.test(part))), false);
 });
 
+test("software-dev driver passes role context and role timeout to implementation worker", async () => {
+  const host = new QueuedHostSessionBridge();
+  const seen: Array<{ roleName?: string; roleAgent?: string; timeoutMs?: number; worktree?: string }> = [];
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "pi",
+    runId: "role-context",
+    github: new RecordingGitHub(),
+    worker: {
+      async runImplementation(input) {
+        seen.push({
+          roleName: input.role_name,
+          roleAgent: input.role?.agent,
+          timeoutMs: input.timeout_ms,
+          worktree: input.worktree_path,
+        });
+        return {
+          root_session_id: "pi-root",
+          child_run_id: "pi-child",
+          session_id: "pi-session",
+          final_response: "implemented",
+          shell_fallbacks: 0,
+          capability_report: {
+            host: "pi",
+            applied: ["model"],
+            defaulted: ["agent"],
+            unsupported: ["load_skills"],
+          },
+        };
+      },
+      async runVerification() {
+        throw new Error("verification not needed for this test");
+      },
+    },
+    host,
+    metrics: emptyMetrics(),
+    baseBranch: "main",
+    worktree: {
+      async prepareIssueWorktree() {
+        return { path: "/repo/.northstar/runtime/worktrees/issue-42", branch: "northstar/42" };
+      },
+      async commitAndPush() {
+        return { commit_sha: "commit-1" };
+      },
+    },
+  });
+
+  await driver.prepareStage(domainContext({
+    roleName: "issue_worker",
+    role: {
+      run_mode: "background_child",
+      agent: "build",
+      model: "openai/gpt-5",
+      load_skills: ["tdd"],
+      timeout_seconds: 11,
+    },
+  }));
+  const root = host.startRootSession({
+    issue_id: "github:42",
+    role_name: "issue_worker",
+    role: {
+      run_mode: "background_child",
+      agent: "build",
+      model: "openai/gpt-5",
+      load_skills: ["tdd"],
+      timeout_seconds: 11,
+    },
+  });
+  const child = host.startBackgroundChild({
+    issue_id: "github:42",
+    lease_id: "lease-42",
+    root_session_id: root.root_session_id,
+    role_name: "issue_worker",
+    role: {
+      run_mode: "background_child",
+      agent: "build",
+      model: "openai/gpt-5",
+      load_skills: ["tdd"],
+      timeout_seconds: 11,
+    },
+  });
+
+  assert.deepEqual(seen, [{
+    roleName: "issue_worker",
+    roleAgent: "build",
+    timeoutMs: 11_000,
+    worktree: "/repo/.northstar/runtime/worktrees/issue-42",
+  }]);
+  assert.deepEqual(child.capability_report?.unsupported, ["load_skills"]);
+});
+
 function domainContext(roleOverride: Record<string, unknown>): DomainDriverContext {
-  const { issueBody, runtimeContext, ...roleDefinitionOverride } = roleOverride;
+  const { issueBody, runtimeContext, roleName, role, ...roleDefinitionOverride } = roleOverride;
   return {
     issue: {
       id: "github:7",
@@ -1002,12 +1093,13 @@ function domainContext(roleOverride: Record<string, unknown>): DomainDriverConte
       name: "implementation",
     },
     role: {
-      name: "issue_worker",
+      name: typeof roleName === "string" ? roleName : "issue_worker",
       definition: {
         run_mode: "background_child",
         agent: "build",
         load_skills: ["tdd"],
         timeout_seconds: 600,
+        ...(typeof role === "object" && role ? role : {}),
         ...roleDefinitionOverride,
       },
     },

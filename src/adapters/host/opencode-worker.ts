@@ -4,6 +4,7 @@ import type {
   SoftwareDevWorkerInput,
   SoftwareDevWorkerResult,
 } from "../../orchestrator/software-dev-driver.ts";
+import { buildCapabilityReport } from "./capabilities.ts";
 import { openCodeLoader } from "./sdk-loaders.ts";
 
 export class OpenCodeSdkSoftwareDevWorker implements SoftwareDevWorker {
@@ -26,27 +27,42 @@ export class OpenCodeSdkSoftwareDevWorker implements SoftwareDevWorker {
   }
 
   async runImplementation(input: SoftwareDevWorkerInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("implement", input.prompt, this.implementationTimeoutMs, input.worktree_path);
+    return await this.run("implement", input, this.implementationTimeoutMs, input.worktree_path);
   }
 
   async runVerification(input: SoftwareDevVerificationInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("verify", input.prompt, this.verificationTimeoutMs, input.worktree_path);
+    return await this.run("verify", input, this.verificationTimeoutMs);
   }
 
   async dispose(): Promise<void> {
     this.closeClient?.();
   }
 
-  private async run(role: "implement" | "verify", prompt: string, timeoutMs: number, workingDirectory = this.workingDirectory): Promise<SoftwareDevWorkerResult> {
+  private async run(
+    role: "implement" | "verify",
+    input: SoftwareDevWorkerInput | SoftwareDevVerificationInput,
+    fallbackTimeoutMs: number,
+    workingDirectory = this.workingDirectory,
+  ): Promise<SoftwareDevWorkerResult> {
+    const timeoutMs = input.timeout_ms ?? fallbackTimeoutMs;
+    const agent = input.role?.agent ?? "build";
     const client = await this.client();
-    const root = await withTimeout(client.startRoot(prompt, workingDirectory), timeoutMs, `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} root session timed out or could not authenticate`);
-    const child = await withTimeout(client.startChild(root.id, prompt, workingDirectory), timeoutMs, `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} child run timed out or could not authenticate`);
+    const root = await withTimeout(client.startRoot(input.prompt, workingDirectory, agent), timeoutMs, `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} root session timed out or could not authenticate`);
+    const child = await withTimeout(client.startChild(root.id, input.prompt, workingDirectory), timeoutMs, `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} child run timed out or could not authenticate`);
     return {
       root_session_id: root.id,
       child_run_id: child.id,
       session_id: child.sessionId,
       final_response: child.finalResponse,
       shell_fallbacks: 0,
+      capability_report: buildCapabilityReport({
+        host: "opencode",
+        applied: input.role?.agent ? ["agent"] : [],
+        unsupported: [
+          ...(input.role?.model ? ["model" as const] : []),
+          ...((input.role?.load_skills.length ?? 0) > 0 ? ["load_skills" as const] : []),
+        ],
+      }),
     };
   }
 
@@ -73,7 +89,7 @@ export class OpenCodeSdkSoftwareDevWorker implements SoftwareDevWorker {
 }
 
 interface OpenCodeClientAdapter {
-  startRoot(prompt: string, workingDirectory: string): Promise<{ id: string }>;
+  startRoot(prompt: string, workingDirectory: string, agent: string): Promise<{ id: string }>;
   startChild(rootSessionId: string, prompt: string, workingDirectory: string): Promise<{ id: string; sessionId: string; finalResponse: string }>;
 }
 
@@ -94,8 +110,8 @@ function adaptLegacyOpenCodeClient(raw: LegacyOpenCodeClient): OpenCodeClientAda
     throw new Error("HOST_SDK_CONFIG_INVALID: OpenCode SDK missing session APIs");
   }
   return {
-    async startRoot(prompt: string) {
-      const result = await raw.startSession?.({ prompt });
+    async startRoot(prompt: string, _workingDirectory: string, agent: string) {
+      const result = await raw.startSession?.({ prompt, agent });
       if (!result?.id) throw new Error("HOST_SDK_CONFIG_INVALID: OpenCode SDK root session response missing id");
       return { id: result.id };
     },
@@ -117,9 +133,9 @@ function adaptCurrentOpenCodeClient(rawClient: unknown): OpenCodeClientAdapter {
     throw new Error("HOST_SDK_CONFIG_INVALID: OpenCode SDK missing session APIs");
   }
   return {
-    async startRoot(prompt: string, workingDirectory: string) {
+    async startRoot(prompt: string, workingDirectory: string, agent: string) {
       const result = await raw.session?.create?.({
-        body: { title: prompt.slice(0, 80), agent: "build" },
+        body: { title: prompt.slice(0, 80), agent },
         query: { directory: workingDirectory },
       });
       const data = unwrapOpenCodeResponse<{ id?: string }>(result, "OpenCode SDK root session create failed");
