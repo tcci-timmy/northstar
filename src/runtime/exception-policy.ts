@@ -1,0 +1,144 @@
+import type { HistoryEntry, IssueSnapshot, LifecycleState } from "../types/control-plane.ts";
+import type {
+  ExceptionPolicyActionDefinition,
+  ExceptionPolicyRuleDefinition,
+  WorkflowDefinition,
+} from "../types/workflow.ts";
+
+export interface ResolveExceptionOptions {
+  maxRecoveryAttempts: number;
+  now: string;
+}
+
+export interface ResolveExceptionResult {
+  snapshot: IssueSnapshot;
+  history: HistoryEntry[];
+}
+
+export function resolveExceptionPolicy(
+  snapshot: IssueSnapshot,
+  workflow: WorkflowDefinition,
+  options: ResolveExceptionOptions,
+): ResolveExceptionResult {
+  const next = structuredClone(snapshot) as IssueSnapshot;
+  if (next.lifecycle_state !== "exception") {
+    return { snapshot: next, history: [] };
+  }
+
+  const exception = exceptionRecord(next);
+  const rule = firstMatchingRule(workflow.exception_policy?.rules ?? [], exception);
+  const baseAction = rule?.action ?? workflow.exception_policy?.default.action ?? { type: "quarantine" as const };
+  const attemptCount = numberValue(exception.attempt_count);
+  const exhausted = attemptCount >= options.maxRecoveryAttempts;
+  const action = exhausted && rule?.on_exhausted
+    ? exhaustedAction(rule.on_exhausted.type)
+    : baseAction;
+
+  applyAction(next, workflow, action, exception);
+  next.runtime_context_json.exception = {
+    ...next.runtime_context_json.exception,
+    state: "resolved",
+    last_reconciled_at: options.now,
+    resolved_action: action.type,
+    exhausted,
+  };
+
+  return {
+    snapshot: next,
+    history: [
+      {
+        event_type: "exception_resolved",
+        payload: {
+          exception_id: stringValue(exception.id, "unknown-exception"),
+          rule: rule?.name ?? "default",
+          action: action.type,
+          exhausted,
+          source_stage: exception.source_stage,
+          target_stage: action.target_stage,
+        },
+      },
+    ],
+  };
+}
+
+function firstMatchingRule(
+  rules: ExceptionPolicyRuleDefinition[],
+  exception: Record<string, unknown>,
+): ExceptionPolicyRuleDefinition | undefined {
+  return rules.find((rule) =>
+    Object.entries(rule.match).every(([field, expected]) => exception[field] === expected));
+}
+
+function applyAction(
+  snapshot: IssueSnapshot,
+  workflow: WorkflowDefinition,
+  action: ExceptionPolicyActionDefinition,
+  exception: Record<string, unknown>,
+): void {
+  delete snapshot.current_session_id;
+  delete snapshot.runtime_context_json.owner_lease;
+
+  if (action.type === "quarantine") {
+    snapshot.lifecycle_state = "quarantined";
+    return;
+  }
+
+  if (action.type === "fail") {
+    snapshot.lifecycle_state = "failed";
+    return;
+  }
+
+  const targetStage = action.type === "retry_same_stage"
+    ? stringValue(exception.source_stage, "")
+    : action.target_stage ?? "";
+  const stage = workflow.stages[targetStage];
+  if (!stage) {
+    snapshot.lifecycle_state = "quarantined";
+    return;
+  }
+
+  snapshot.runtime_context_json.stage_cursor = targetStage;
+  snapshot.lifecycle_state = stage.lifecycle_state as LifecycleState;
+
+  if (action.type === "return_to_stage" && action.carry_forward) {
+    const payload = objectValue(exception.payload);
+    const carry: Record<string, unknown> = {};
+    for (const field of action.carry_forward) {
+      if (payload[field] !== undefined) {
+        carry[field] = payload[field];
+      }
+    }
+    snapshot.runtime_context_json.exception_carry_forward = carry;
+  }
+}
+
+function exhaustedAction(type: "quarantine" | "fail"): ExceptionPolicyActionDefinition {
+  return {
+    type: type === "quarantine" ? "quarantine" : "fail",
+  };
+}
+
+function exceptionRecord(snapshot: IssueSnapshot): Record<string, unknown> {
+  const value = snapshot.runtime_context_json.exception;
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+function objectValue(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+function numberValue(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value
+    : 0;
+}
+
+function stringValue(value: unknown, fallback: string): string {
+  return typeof value === "string" && value.length > 0
+    ? value
+    : fallback;
+}

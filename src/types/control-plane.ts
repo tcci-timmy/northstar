@@ -7,6 +7,7 @@ export const lifecycleStates = [
   "verifying",
   "verified",
   "release_pending",
+  "exception",
   "completed",
   "cancelled",
   "failed",
@@ -20,6 +21,7 @@ export type LifecycleState =
   | "verifying"
   | "verified"
   | "release_pending"
+  | "exception"
   | "completed"
   | "cancelled"
   | "failed"
@@ -56,12 +58,37 @@ export interface ChildRun {
   capability_report?: HostCapabilityReport;
 }
 
+export interface RuntimeExceptionContext {
+  id: string;
+  state?: "pending_reconcile" | "resolved";
+  source_lifecycle?: string;
+  source_stage?: string;
+  source_role?: string;
+  source_child_run_id?: string;
+  artifact_kind?: string;
+  status?: string;
+  category?: string;
+  severity?: string;
+  retryable?: boolean;
+  summary?: string;
+  recommended_action?: string;
+  target_stage?: string;
+  attempt_count?: number;
+  max_attempts?: number;
+  payload?: Record<string, unknown>;
+  created_at?: string;
+  last_reconciled_at?: string | null;
+  [key: string]: unknown;
+}
+
 export interface RuntimeContext {
   owner_lease?: OwnerLease;
   stage_cursor?: string;
   child_runs?: ChildRun[];
   projection_sync?: Array<Record<string, unknown>>;
   release?: Record<string, unknown>;
+  exception?: RuntimeExceptionContext;
+  exception_carry_forward?: Record<string, unknown>;
   [key: string]: unknown;
 }
 

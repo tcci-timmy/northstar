@@ -15,6 +15,7 @@ import "./runtime/watch.test.ts";
 import "./runtime/store.test.ts";
 import "./runtime/engine-cycle.test.ts";
 import "./runtime/repair-inspect.test.ts";
+import "./runtime/exception-policy.test.ts";
 import "./orchestrator/dependencies.test.ts";
 import "./orchestrator/domain-driver.test.ts";
 import "./orchestrator/domain-registry.test.ts";
