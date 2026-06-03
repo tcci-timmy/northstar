@@ -863,7 +863,10 @@ export function createProductionOrchestrator(options: {
           recoverableBlockedByForSnapshot(snapshot).length === 0 &&
           (
             ((snapshot.lifecycle_state === "running" || snapshot.lifecycle_state === "verifying") &&
-              snapshot.runtime_context_json.child_runs?.some((run) => run.role === roleNameForStage(workflow, currentStageName(snapshot, workflow)))) ||
+              snapshot.runtime_context_json.child_runs?.some((run) =>
+                run.role === roleNameForStage(workflow, currentStageName(snapshot, workflow)) &&
+                (run.status === "running" || run.status === "queued")
+              )) ||
             ((snapshot.lifecycle_state === "verified" || snapshot.lifecycle_state === "release_pending") && input.autoRelease)
           )
         )

@@ -112,6 +112,36 @@ workflow:
         on_exhausted:
           type: quarantine
 
+      - name: runtime_invariant_invalid_owner_lease_retries_stage
+        match:
+          category: runtime_invariant
+          summary: active_issue_invalid_owner_lease
+        action:
+          type: retry_same_stage
+        on_exhausted:
+          type: quarantine
+
+      - name: runtime_invariant_host_liveness_loss_retries_stage
+        match:
+          category: runtime_invariant
+          summary: host_liveness_lost
+        action:
+          type: retry_same_stage
+        on_exhausted:
+          type: quarantine
+
+      - name: verifier_artifact_rejected_returns_to_implementation
+        match:
+          category: runtime_invariant
+          summary: artifact_rejected_retryable
+        action:
+          type: return_to_stage
+          target_stage: implementation
+          carry_forward:
+            - error
+        on_exhausted:
+          type: quarantine
+
       - name: blocked_requires_operator
         match:
           status: blocked

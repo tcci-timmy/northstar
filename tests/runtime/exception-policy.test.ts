@@ -89,6 +89,41 @@ const workflow: WorkflowDefinition = {
         on_exhausted: { type: "quarantine" },
       },
       {
+        name: "runtime_invariant_invalid_owner_lease_retries_stage",
+        match: {
+          category: "runtime_invariant",
+          summary: "active_issue_invalid_owner_lease",
+        },
+        action: {
+          type: "retry_same_stage",
+        },
+        on_exhausted: { type: "quarantine" },
+      },
+      {
+        name: "runtime_invariant_host_liveness_loss_retries_stage",
+        match: {
+          category: "runtime_invariant",
+          summary: "host_liveness_lost",
+        },
+        action: {
+          type: "retry_same_stage",
+        },
+        on_exhausted: { type: "quarantine" },
+      },
+      {
+        name: "verifier_artifact_rejected_returns_to_implementation",
+        match: {
+          category: "runtime_invariant",
+          summary: "artifact_rejected_retryable",
+        },
+        action: {
+          type: "return_to_stage",
+          target_stage: "implementation",
+          carry_forward: ["error"],
+        },
+        on_exhausted: { type: "quarantine" },
+      },
+      {
         name: "blocked_requires_operator",
         match: {
           status: "blocked",
@@ -196,6 +231,96 @@ test("exception resolver retries missing child-run invariant in same stage befor
   assert.equal(result.history.at(-1)?.payload.rule, "runtime_invariant_missing_child_run_retries_stage");
   assert.equal(result.history.at(-1)?.payload.action, "retry_same_stage");
   assert.equal(result.history.at(-1)?.payload.exhausted, false);
+});
+
+test("exception resolver retries invalid owner lease invariant in same stage", () => {
+  const snapshot = newIssueSnapshot("github:8d", {
+    lifecycle_state: "exception",
+    runtime_context_json: {
+      exception: {
+        id: "exc-owner-lease-1",
+        source_stage: "implementation",
+        source_lifecycle: "running",
+        source_role: "implementation_agent",
+        category: "runtime_invariant",
+        severity: "retryable",
+        retryable: true,
+        summary: "active_issue_invalid_owner_lease",
+        attempt_count: 1,
+      },
+    },
+  });
+
+  const result = resolveExceptionPolicy(snapshot, workflow, {
+    maxRecoveryAttempts: 2,
+    now: "2026-06-03T00:00:00.000Z",
+  });
+
+  assert.equal(result.snapshot.lifecycle_state, "running");
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
+  assert.equal(result.history.at(-1)?.payload.rule, "runtime_invariant_invalid_owner_lease_retries_stage");
+});
+
+test("exception resolver retries host liveness loss invariant in same stage", () => {
+  const snapshot = newIssueSnapshot("github:8e", {
+    lifecycle_state: "exception",
+    runtime_context_json: {
+      exception: {
+        id: "exc-host-loss-1",
+        source_stage: "implementation",
+        source_lifecycle: "running",
+        source_role: "implementation_agent",
+        category: "runtime_invariant",
+        severity: "retryable",
+        retryable: true,
+        summary: "host_liveness_lost",
+        attempt_count: 1,
+      },
+    },
+  });
+
+  const result = resolveExceptionPolicy(snapshot, workflow, {
+    maxRecoveryAttempts: 2,
+    now: "2026-06-03T00:00:00.000Z",
+  });
+
+  assert.equal(result.snapshot.lifecycle_state, "running");
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
+  assert.equal(result.history.at(-1)?.payload.rule, "runtime_invariant_host_liveness_loss_retries_stage");
+});
+
+test("exception resolver returns verifier artifact rejection to implementation with carry-forward", () => {
+  const snapshot = newIssueSnapshot("github:8f", {
+    lifecycle_state: "exception",
+    runtime_context_json: {
+      exception: {
+        id: "exc-verifier-reject-1",
+        source_stage: "verification",
+        source_lifecycle: "verifying",
+        source_role: "verifier_agent",
+        category: "runtime_invariant",
+        severity: "retryable",
+        retryable: true,
+        summary: "artifact_rejected_retryable",
+        attempt_count: 1,
+        payload: {
+          error: "agent result artifact_kind must be verification_result",
+        },
+      },
+    },
+  });
+
+  const result = resolveExceptionPolicy(snapshot, workflow, {
+    maxRecoveryAttempts: 2,
+    now: "2026-06-03T00:00:00.000Z",
+  });
+
+  assert.equal(result.snapshot.lifecycle_state, "running");
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
+  assert.deepEqual(result.snapshot.runtime_context_json.exception_carry_forward, {
+    error: "agent result artifact_kind must be verification_result",
+  });
+  assert.equal(result.history.at(-1)?.payload.rule, "verifier_artifact_rejected_returns_to_implementation");
 });
 
 test("exception resolver quarantines missing child-run invariant when retries exhausted", () => {

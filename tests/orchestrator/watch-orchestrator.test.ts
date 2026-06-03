@@ -1806,22 +1806,35 @@ test("run cycle releases expired active owner lease before worker reconciliation
       observability,
     });
 
-    const cycle = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
-    const snapshot = store.getIssue("github:50");
-    const history = store.listHistory("github:50");
+    const firstCycle = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    const retried = store.getIssue("github:50");
+    const firstHistory = store.listHistory("github:50");
 
-    assert.equal(snapshot.lifecycle_state, "quarantined");
-    assert.equal(snapshot.current_session_id, undefined);
-    assert.equal(snapshot.runtime_context_json.owner_lease, undefined);
-    assert.equal(snapshot.runtime_context_json.stage_cursor, "implementation");
-    assert.equal(snapshot.runtime_context_json.child_runs?.[0]?.status, "lost");
-    assert.equal(cycle.effectsStarted, 0);
-    assert.equal(history.some((entry) =>
+    assert.equal(retried.lifecycle_state, "running");
+    assert.equal(retried.current_session_id, undefined);
+    assert.equal(retried.runtime_context_json.owner_lease, undefined);
+    assert.equal(retried.runtime_context_json.stage_cursor, "implementation");
+    assert.equal(retried.runtime_context_json.child_runs?.[0]?.status, "lost");
+    assert.equal(retried.runtime_context_json.exception?.resolved_action, "retry_same_stage");
+    assert.equal(firstCycle.effectsStarted, 0);
+    assert.equal(firstHistory.some((entry) =>
       entry.event_type === "admin_action" &&
       entry.payload.action === "release_active_runtime_ownership" &&
       entry.payload.reason_code === "active_issue_invalid_owner_lease" &&
       Array.isArray(entry.payload.violations) &&
       entry.payload.violations.includes("active_issue_expired_owner_lease")
+    ), true);
+
+    const secondCycle = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    const quarantined = store.getIssue("github:50");
+    const history = store.listHistory("github:50");
+
+    assert.equal(quarantined.lifecycle_state, "quarantined");
+    assert.equal(secondCycle.effectsStarted, 0);
+    assert.equal(history.some((entry) =>
+      entry.event_type === "exception_resolved" &&
+      entry.payload.rule === "runtime_invariant_missing_child_run_retries_stage" &&
+      entry.payload.exhausted === true
     ), true);
     assert.equal(projectSyncs.at(-1)?.lifecycleState, "quarantined");
     assert.equal(projectSyncs.at(-1)?.fields?.Status, "Blocked");
@@ -1970,22 +1983,35 @@ test("run cycle releases running issue when host root session is missing", async
       },
     });
 
-    const cycle = await orchestrator.runCycle({ autoRelease: false, maxStarts: 1 });
-    const repaired = store.getIssue("github:80");
-    const history = store.listHistory("github:80");
+    const firstCycle = await orchestrator.runCycle({ autoRelease: false, maxStarts: 1 });
+    const retried = store.getIssue("github:80");
+    const firstHistory = store.listHistory("github:80");
 
-    assert.equal(repaired.lifecycle_state, "quarantined");
-    assert.equal(repaired.runtime_context_json.owner_lease, undefined);
-    assert.equal(repaired.current_session_id, undefined);
-    assert.equal(repaired.runtime_context_json.child_runs?.[0]?.status, "lost");
-    assert.equal(cycle.effectsStarted, 0);
-    assert.equal(history.some((entry) =>
+    assert.equal(retried.lifecycle_state, "running");
+    assert.equal(retried.runtime_context_json.owner_lease, undefined);
+    assert.equal(retried.current_session_id, undefined);
+    assert.equal(retried.runtime_context_json.child_runs?.[0]?.status, "lost");
+    assert.equal(retried.runtime_context_json.exception?.resolved_action, "retry_same_stage");
+    assert.equal(firstCycle.effectsStarted, 0);
+    assert.equal(firstHistory.some((entry) =>
       entry.event_type === "admin_action" &&
       entry.payload.action === "release_active_runtime_ownership" &&
       entry.payload.reason_code === "host_liveness_lost" &&
       entry.payload.host_component === "root"
     ), true);
     assert.equal(progressEvents.includes("runtime_invariant_repair"), true);
+
+    const secondCycle = await orchestrator.runCycle({ autoRelease: false, maxStarts: 1 });
+    const quarantined = store.getIssue("github:80");
+    const history = store.listHistory("github:80");
+
+    assert.equal(quarantined.lifecycle_state, "quarantined");
+    assert.equal(secondCycle.effectsStarted, 0);
+    assert.equal(history.some((entry) =>
+      entry.event_type === "exception_resolved" &&
+      entry.payload.rule === "runtime_invariant_missing_child_run_retries_stage" &&
+      entry.payload.exhausted === true
+    ), true);
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
@@ -2017,20 +2043,33 @@ test("run cycle releases running issue when expected child process is missing", 
       observability,
     });
 
-    const cycle = await orchestrator.runCycle({ autoRelease: false, maxStarts: 1 });
-    const repaired = store.getIssue("github:81");
-    const history = store.listHistory("github:81");
+    const firstCycle = await orchestrator.runCycle({ autoRelease: false, maxStarts: 1 });
+    const retried = store.getIssue("github:81");
+    const firstHistory = store.listHistory("github:81");
 
-    assert.equal(repaired.lifecycle_state, "quarantined");
-    assert.equal(repaired.runtime_context_json.owner_lease, undefined);
-    assert.equal(repaired.current_session_id, undefined);
-    assert.equal(repaired.runtime_context_json.child_runs?.[0]?.status, "lost");
-    assert.equal(cycle.effectsStarted, 0);
-    assert.equal(history.some((entry) =>
+    assert.equal(retried.lifecycle_state, "running");
+    assert.equal(retried.runtime_context_json.owner_lease, undefined);
+    assert.equal(retried.current_session_id, undefined);
+    assert.equal(retried.runtime_context_json.child_runs?.[0]?.status, "lost");
+    assert.equal(retried.runtime_context_json.exception?.resolved_action, "retry_same_stage");
+    assert.equal(firstCycle.effectsStarted, 0);
+    assert.equal(firstHistory.some((entry) =>
       entry.event_type === "admin_action" &&
       entry.payload.action === "release_active_runtime_ownership" &&
       entry.payload.reason_code === "host_liveness_lost" &&
       entry.payload.host_component === "child"
+    ), true);
+
+    const secondCycle = await orchestrator.runCycle({ autoRelease: false, maxStarts: 1 });
+    const quarantined = store.getIssue("github:81");
+    const history = store.listHistory("github:81");
+
+    assert.equal(quarantined.lifecycle_state, "quarantined");
+    assert.equal(secondCycle.effectsStarted, 0);
+    assert.equal(history.some((entry) =>
+      entry.event_type === "exception_resolved" &&
+      entry.payload.rule === "runtime_invariant_missing_child_run_retries_stage" &&
+      entry.payload.exhausted === true
     ), true);
   } finally {
     store.close();
