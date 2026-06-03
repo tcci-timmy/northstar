@@ -278,6 +278,26 @@ export function createProductionOrchestrator(options: {
         });
         return { next_action: "external_completion_reconciled", issue: externallyCompleted.snapshot };
       }
+      const readyRecovery = await recoverReadyRecoverableDispatchBlockIfAvailable({
+        snapshot,
+        store: options.store,
+        domain: options.domain,
+        workflow,
+        now: options.now(),
+      });
+      if (readyRecovery) {
+        await syncIssueProgress(options.observability, readyRecovery.snapshot, options.now(), readyRecovery.message);
+        await syncProjectProjection(options.observability, manual, options.store, readyRecovery.snapshot, workflow, options.projectId, {
+          persistSyncedMarker: true,
+          persistRetryMarker: true,
+          now: options.now(),
+          progress: options.progress,
+        });
+        return { next_action: readyRecovery.nextAction, issue: readyRecovery.snapshot };
+      }
+      if (snapshot.lifecycle_state === "ready") {
+        return { next_action: "ready_noop", issue: snapshot };
+      }
       const implementationStageName = currentStageName(snapshot, workflow);
       const implementationRoleName = roleNameForStage(workflow, implementationStageName);
       const implementationRole = workflow.roles[implementationRoleName];
@@ -798,7 +818,23 @@ export function createProductionOrchestrator(options: {
         }
       }
 
-      const activeEffects = active
+      const dispatchRecovery = await reconcileReadyRecoverableDispatchBlocks({
+        snapshots: options.store.listAllIssuesForTests(),
+        store: options.store,
+        domain: options.domain,
+        workflow,
+        now: options.now(),
+        observability: options.observability,
+        metrics: manual,
+        projectId: options.projectId,
+        progress: options.progress,
+      });
+      if (dispatchRecovery.reconciled) {
+        allIssues = options.store.listAllIssuesForTests();
+      }
+
+      const activeEffects = allIssues
+        .filter((snapshot) => ["ready", "running", "verifying", "verified", "release_pending"].includes(snapshot.lifecycle_state))
         .filter((snapshot) =>
           recoverableBlockedByForSnapshot(snapshot).length === 0 &&
           (
@@ -881,9 +917,10 @@ export function createProductionOrchestrator(options: {
           await syncIssueProgress(options.observability, updated?.snapshot ?? blockedSnapshot, options.now(), dependencyBlock.lastError);
         }
         const startableIssueIds = new Set(scheduled.startable.map((issue) => issue.issueId));
-        for (const snapshot of active) {
+        for (const snapshot of allIssues) {
           if (snapshot.lifecycle_state === "ready" && started < input.maxStarts && startableIssueIds.has(snapshot.issue_id)) {
             const current = options.store.getIssue(snapshot.issue_id);
+            if (recoverableBlockedByForSnapshot(current).length > 0) continue;
             const unblocked = clearDependencyBlockIfPresent({ snapshot: current, now: options.now() });
             if (unblocked) {
               options.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, [unblocked.history], unblocked.snapshot);
@@ -1674,6 +1711,141 @@ async function refreshCompletedBaseAfterExternalMerge(
   }
 }
 
+// Architecture decision: recovery clears blockers only; dispatch decisions remain in runCycle scheduling.
+async function recoverReadyRecoverableDispatchBlockIfAvailable(input: {
+  snapshot: IssueSnapshot;
+  store: SqliteControlPlaneStore;
+  domain: DomainDriver;
+  workflow: WorkflowDefinition;
+  now: string;
+}): Promise<{ snapshot: IssueSnapshot; nextAction: string; message: string } | undefined> {
+  if (input.snapshot.lifecycle_state !== "ready" || !input.domain.recoverDispatchBlock) {
+    return undefined;
+  }
+  const blockers = recoverableBlockedByForSnapshot(input.snapshot);
+  const blocker = blockers[0];
+  if (!blocker) return undefined;
+
+  const stageName = firstStageName(input.workflow);
+  const roleName = roleNameForStage(input.workflow, stageName);
+  const blockedErrorCode = typeof input.snapshot.runtime_context_json.blocked_error_code === "string"
+    ? input.snapshot.runtime_context_json.blocked_error_code
+    : undefined;
+
+  try {
+    const recovery = await input.domain.recoverDispatchBlock({
+      ...domainContext({
+        snapshot: input.snapshot,
+        workflow: input.workflow,
+        stageName,
+        roleName,
+      }),
+      blocker,
+      blockedErrorCode,
+    });
+    if (!recovery?.recovered) return undefined;
+
+    const recovered = clearRecoverableDispatchBlock({
+      snapshot: input.snapshot,
+      blocker,
+      now: input.now,
+    });
+    input.store.appendHistoryBatchAndUpdateSnapshot(input.snapshot.issue_id, [recovered.history], recovered.snapshot);
+    return {
+      snapshot: recovered.snapshot,
+      nextAction: "dispatch_recovery_succeeded",
+      message: recovery.note ?? "Recoverable dispatch blocker cleared",
+    };
+  } catch (error) {
+    const failed = recordRecoverableDispatchRecoveryFailure({
+      snapshot: input.snapshot,
+      blocker,
+      error,
+      now: input.now,
+    });
+    input.store.appendHistoryBatchAndUpdateSnapshot(input.snapshot.issue_id, [failed.history], failed.snapshot);
+    return {
+      snapshot: failed.snapshot,
+      nextAction: "dispatch_recovery_failed_retryable",
+      message: `Dispatch recovery blocked: ${errorMessage(error)}`,
+    };
+  }
+}
+
+async function reconcileReadyRecoverableDispatchBlocks(input: {
+  snapshots: IssueSnapshot[];
+  store: SqliteControlPlaneStore;
+  domain: DomainDriver;
+  workflow: WorkflowDefinition;
+  now: string;
+  observability?: ProductionObservability;
+  metrics: ReturnType<typeof emptyManualCliMetrics>;
+  projectId?: string;
+  progress?: ProductionProgressReporter;
+}): Promise<{ reconciled: boolean }> {
+  let reconciled = false;
+  if (!input.domain.recoverDispatchBlock) return { reconciled };
+
+  for (const snapshot of input.snapshots) {
+    if (snapshot.lifecycle_state !== "ready") continue;
+    const blockers = recoverableBlockedByForSnapshot(snapshot);
+    if (blockers.length === 0) continue;
+    const blocker = blockers[0];
+    if (!blocker) continue;
+    const stageName = firstStageName(input.workflow);
+    const roleName = roleNameForStage(input.workflow, stageName);
+    const blockedErrorCode = typeof snapshot.runtime_context_json.blocked_error_code === "string"
+      ? snapshot.runtime_context_json.blocked_error_code
+      : undefined;
+
+    try {
+      const recovery = await input.domain.recoverDispatchBlock({
+        ...domainContext({
+          snapshot,
+          workflow: input.workflow,
+          stageName,
+          roleName,
+        }),
+        blocker,
+        blockedErrorCode,
+      });
+      if (!recovery?.recovered) continue;
+
+      const recovered = clearRecoverableDispatchBlock({
+        snapshot,
+        blocker,
+        now: input.now,
+      });
+      input.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, [recovered.history], recovered.snapshot);
+      reconciled = true;
+      await syncIssueProgress(input.observability, recovered.snapshot, input.now, recovery.note ?? "Recoverable dispatch blocker cleared");
+      await syncProjectProjection(input.observability, input.metrics, input.store, recovered.snapshot, input.workflow, input.projectId, {
+        persistSyncedMarker: true,
+        persistRetryMarker: true,
+        now: input.now,
+        progress: input.progress,
+      });
+    } catch (error) {
+      const failed = recordRecoverableDispatchRecoveryFailure({
+        snapshot,
+        blocker,
+        error,
+        now: input.now,
+      });
+      input.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, [failed.history], failed.snapshot);
+      await syncIssueProgress(input.observability, failed.snapshot, input.now, `Dispatch recovery blocked: ${errorMessage(error)}`);
+      await syncProjectProjection(input.observability, input.metrics, input.store, failed.snapshot, input.workflow, input.projectId, {
+        persistSyncedMarker: true,
+        persistRetryMarker: true,
+        now: input.now,
+        progress: input.progress,
+      });
+    }
+  }
+
+  return { reconciled };
+}
+
 async function reconcileClosedReadyIssuesBeforeScheduling(input: {
   snapshots: IssueSnapshot[];
   store: SqliteControlPlaneStore;
@@ -2012,6 +2184,62 @@ function recoverableDispatchBlockedResult(input: {
     }],
     effects: [],
     operatorMessages: [],
+  };
+}
+
+function clearRecoverableDispatchBlock(input: {
+  snapshot: IssueSnapshot;
+  blocker: string;
+  now: string;
+}) {
+  const snapshot = structuredClone(input.snapshot) as IssueSnapshot;
+  const remainingBlockedBy = removeBlockedBy(snapshot.runtime_context_json.blocked_by, input.blocker);
+  if (remainingBlockedBy.length > 0) {
+    snapshot.runtime_context_json.blocked_by = remainingBlockedBy;
+  } else {
+    delete snapshot.runtime_context_json.blocked_by;
+    delete snapshot.runtime_context_json.recoverable;
+    delete snapshot.runtime_context_json.blocked_error_code;
+    delete snapshot.runtime_context_json.last_error;
+  }
+  return {
+    snapshot,
+    history: {
+      event_type: "dispatch_recovery_succeeded",
+      payload: {
+        blocked_by: input.blocker,
+        at: input.now,
+      },
+    },
+  };
+}
+
+function recordRecoverableDispatchRecoveryFailure(input: {
+  snapshot: IssueSnapshot;
+  blocker: string;
+  error: unknown;
+  now: string;
+}) {
+  const snapshot = structuredClone(input.snapshot) as IssueSnapshot;
+  const message = errorMessage(input.error);
+  snapshot.runtime_context_json = {
+    ...snapshot.runtime_context_json,
+    last_error: message,
+    blocked_by: addBlockedBy(snapshot.runtime_context_json.blocked_by, input.blocker),
+    recoverable: true,
+    blocked_error_code: errorCode(input.error) ?? snapshot.runtime_context_json.blocked_error_code,
+  };
+  return {
+    snapshot,
+    history: {
+      event_type: "dispatch_recovery_failed_retryable",
+      payload: {
+        blocked_by: input.blocker,
+        error: message,
+        code: errorCode(input.error) ?? "DISPATCH_RECOVERY_FAILED",
+        at: input.now,
+      },
+    },
   };
 }
 

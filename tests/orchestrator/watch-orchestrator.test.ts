@@ -362,6 +362,90 @@ test("production orchestrator keeps recoverable dispatch block non-terminal when
   }
 });
 
+test("production watch recovers ready sync-worktree block before retrying dispatch", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-sync-worktree-recover-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const domain = new RecoverableSyncWorktreeDomainDriver();
+
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain,
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 71,
+      title: "Recover dispatch block",
+      body: "recover sync worktree before dispatch retry",
+      sourceUrl: "https://github.test/owner/repo/issues/71",
+      labels: ["northstar:ready"],
+    });
+
+    await orchestrator.startIssue({ issueId: "github:71" });
+    const blocked = store.getIssue("github:71");
+    assert.equal(blocked.lifecycle_state, "ready");
+    assert.deepEqual(blocked.runtime_context_json.blocked_by, ["sync_worktree"]);
+
+    await orchestrator.runCycle({ maxStarts: 1, autoRelease: false });
+    const recovered = store.getIssue("github:71");
+    const history = store.listHistory("github:71").map((entry) => entry.event_type);
+
+    assert.equal(recovered.lifecycle_state, "running");
+    assert.equal(recovered.runtime_context_json.blocked_by, undefined);
+    assert.equal(recovered.runtime_context_json.blocked_error_code, undefined);
+    assert.equal(history.includes("dispatch_recovery_succeeded"), true);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("reconcile on ready issue clears dispatch blocker without running finalize", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-ready-recovery-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const domain = new RecoverableSyncWorktreeDomainDriver();
+
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain,
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 72,
+      title: "Reconcile ready recovery",
+      body: "ready reconcile should clear blocker only",
+      sourceUrl: "https://github.test/owner/repo/issues/72",
+      labels: ["northstar:ready"],
+    });
+
+    await orchestrator.startIssue({ issueId: "github:72" });
+    const result = await orchestrator.reconcileIssue({ issueId: "github:72" }) as { next_action?: string };
+    const snapshot = store.getIssue("github:72");
+    const history = store.listHistory("github:72").map((entry) => entry.event_type);
+
+    assert.equal(result.next_action, "dispatch_recovery_succeeded");
+    assert.equal(snapshot.lifecycle_state, "ready");
+    assert.equal(snapshot.runtime_context_json.blocked_by, undefined);
+    assert.equal(snapshot.runtime_context_json.blocked_error_code, undefined);
+    assert.equal(history.includes("dispatch_recovery_succeeded"), true);
+    assert.equal(history.includes("child_artifact_received"), false);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("production orchestrator records post-release sync worktree refresh failures as recoverable readiness errors", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-watch-release-sync-worktree-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
@@ -2336,6 +2420,27 @@ class BlockingPrepareDomainDriver extends FakeDomainDriver {
 class SyncWorktreeFailureDomainDriver extends FakeDomainDriver {
   override async prepareStage(): Promise<never> {
     throw Object.assign(new Error("sync worktree dirty"), { code: "SYNC_WORKTREE_DIRTY" });
+  }
+}
+
+class RecoverableSyncWorktreeDomainDriver extends FakeDomainDriver {
+  blocked = true;
+
+  override async prepareStage() {
+    if (this.blocked) throw Object.assign(new Error("sync worktree dirty"), { code: "SYNC_WORKTREE_DIRTY" });
+    return {
+      worktreePath: "/tmp/northstar/recovered-sync-worktree",
+      branch: "northstar/recovered-sync-worktree",
+    };
+  }
+
+  override async finalizeWorkerArtifact(): Promise<never> {
+    throw new Error("finalize should not run while issue is still ready");
+  }
+
+  async recoverDispatchBlock() {
+    this.blocked = false;
+    return { recovered: true };
   }
 }
 

@@ -21,6 +21,7 @@ test("plans issue worktree outside consumer root and uses argv arrays", async ()
     runCommand: async (command) => {
       calls.push(command);
       if (command.args.includes("rev-parse")) return { exitCode: 0, stdout: "origin-main-sha\n", stderr: "" };
+      if (command.args.includes("show-ref")) return { exitCode: 1, stdout: "", stderr: "" };
       return { exitCode: 0, stdout: "", stderr: "" };
     },
   });
@@ -46,6 +47,14 @@ test("plans issue worktree outside consumer root and uses argv arrays", async ()
     args: ["-C", "/repo/.northstar/runtime/sync-worktrees/main", "rev-parse", "HEAD"],
   });
   assert.deepEqual(calls[4], {
+    command: "git",
+    args: ["-C", "/repo", "worktree", "list", "--porcelain"],
+  });
+  assert.deepEqual(calls[5], {
+    command: "git",
+    args: ["-C", "/repo", "show-ref", "--verify", "--quiet", "refs/heads/northstar/issue-42-build-report"],
+  });
+  assert.deepEqual(calls[6], {
     command: "git",
     args: ["-C", "/repo", "worktree", "add", "-b", "northstar/issue-42-build-report", "/repo/.northstar/runtime/worktrees/issue-42-build-report", "origin-main-sha"],
   });
@@ -117,6 +126,35 @@ test("prepare issue worktree blocks dispatch when sync worktree is dirty", async
     (error) => error instanceof Error && "code" in error && error.code === "SYNC_WORKTREE_DIRTY",
   );
   assert.equal(calls.some((command) => command.args.includes("worktree") && command.args.includes("add") && command.args.includes("-b")), false);
+});
+
+test("recover sync base branch discards dirty sync worktree before refresh", async () => {
+  const calls: Array<{ command: string; args: string[] }> = [];
+  const operator = new SoftwareDevWorktreeOperator({
+    projectRoot: "/repo",
+    worktreesDir: ".northstar/runtime/worktrees",
+    syncWorktreeDir: ".northstar/runtime/sync-worktrees/main",
+    baseBranch: "main",
+    pathExists: async () => true,
+    runCommand: async (command) => {
+      calls.push(command);
+      if (command.args.includes("status")) return { exitCode: 0, stdout: "", stderr: "" };
+      if (command.args.includes("rev-parse")) return { exitCode: 0, stdout: "recovered-main\n", stderr: "" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const recovered = await operator.recoverSyncBaseBranch({ blockedErrorCode: "SYNC_WORKTREE_DIRTY" });
+
+  assert.equal(recovered.commitSha, "recovered-main");
+  assert.deepEqual(calls.map((command) => command.args.join(" ")), [
+    "-C /repo/.northstar/runtime/sync-worktrees/main reset --hard HEAD",
+    "-C /repo/.northstar/runtime/sync-worktrees/main clean -fd",
+    "-C /repo/.northstar/runtime/sync-worktrees/main status --porcelain",
+    "-C /repo/.northstar/runtime/sync-worktrees/main fetch origin main",
+    "-C /repo/.northstar/runtime/sync-worktrees/main merge --ff-only origin/main",
+    "-C /repo/.northstar/runtime/sync-worktrees/main rev-parse HEAD",
+  ]);
 });
 
 test("prepare issue worktree blocks dispatch when sync worktree cannot fast-forward", async () => {
@@ -229,7 +267,8 @@ test("commit and push reuses remote branch when worker already pushed", async ()
   assert.ok(calls.some((command) => command.args.join(" ") === "-C /repo/.northstar/runtime/worktrees/issue-42-change ls-remote origin refs/heads/northstar/issue-42-change"));
 });
 
-test("prepare issue worktree reuses existing worktree instead of failing", async () => {
+test("prepare issue worktree reuses existing worktree mapped to issue branch", async () => {
+  const calls: Array<{ command: string; args: string[] }> = [];
   const operator = new SoftwareDevWorktreeOperator({
     projectRoot: "/repo",
     worktreesDir: ".northstar/runtime/worktrees",
@@ -237,8 +276,20 @@ test("prepare issue worktree reuses existing worktree instead of failing", async
     baseBranch: "main",
     pathExists: async () => true,
     runCommand: async (command) => {
+      calls.push(command);
       if (command.args.includes("rev-parse")) return { exitCode: 0, stdout: "base-sha\n", stderr: "" };
-      if (command.args.includes("worktree") && command.args.includes("add")) return { exitCode: 128, stdout: "", stderr: "fatal: already exists" };
+      if (command.args.includes("worktree") && command.args.includes("list")) {
+        return {
+          exitCode: 0,
+          stdout: [
+            "worktree /repo/.northstar/runtime/worktrees/issue-7-existing-branch",
+            "HEAD 1234567",
+            "branch refs/heads/northstar/issue-7-existing-branch",
+            "",
+          ].join("\n"),
+          stderr: "",
+        };
+      }
       return { exitCode: 0, stdout: "", stderr: "" };
     },
   });
@@ -246,7 +297,33 @@ test("prepare issue worktree reuses existing worktree instead of failing", async
   const worktree = await operator.prepareIssueWorktree({ issueNumber: 7, slug: "Existing Branch!" });
 
   assert.equal(worktree.reused, true);
-  assert.equal(worktree.branch, "northstar/issue-7-existing-branch");
+  assert.equal(worktree.path, "/repo/.northstar/runtime/worktrees/issue-7-existing-branch");
+  assert.equal(calls.some((command) => command.args.includes("worktree") && command.args.includes("add")), false);
+});
+
+test("prepare issue worktree attaches existing branch without creating a new branch", async () => {
+  const calls: Array<{ command: string; args: string[] }> = [];
+  const operator = new SoftwareDevWorktreeOperator({
+    projectRoot: "/repo",
+    worktreesDir: ".northstar/runtime/worktrees",
+    syncWorktreeDir: ".northstar/runtime/sync-worktrees/main",
+    baseBranch: "main",
+    pathExists: async () => true,
+    runCommand: async (command) => {
+      calls.push(command);
+      if (command.args.includes("rev-parse")) return { exitCode: 0, stdout: "base-sha\n", stderr: "" };
+      if (command.args.includes("worktree") && command.args.includes("list")) return { exitCode: 0, stdout: "", stderr: "" };
+      if (command.args.includes("show-ref")) return { exitCode: 0, stdout: "", stderr: "" };
+      if (command.args.includes("worktree") && command.args.includes("add")) return { exitCode: 0, stdout: "", stderr: "" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const worktree = await operator.prepareIssueWorktree({ issueNumber: 69, slug: "Task 1" });
+
+  assert.equal(worktree.reused, true);
+  assert.ok(calls.some((command) => command.args.join(" ") === "-C /repo worktree add /repo/.northstar/runtime/worktrees/issue-69-task-1 northstar/issue-69-task-1"));
+  assert.equal(calls.some((command) => command.args.includes("-b") && command.args.includes("northstar/issue-69-task-1")), false);
 });
 
 test("worktree command failures are redacted and surfaced with stable codes", async () => {

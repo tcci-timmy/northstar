@@ -89,6 +89,11 @@ export interface RecoverVerifierArtifactInput extends DomainDriverContext {
   pullRequest: PullRequestResult;
 }
 
+export interface RecoverDispatchBlockInput extends DomainDriverContext {
+  blocker: string;
+  blockedErrorCode?: string;
+}
+
 export interface RefreshCompletedBaseInput extends DomainDriverContext {
   mergeSha: string;
 }
@@ -98,6 +103,7 @@ export interface DomainDriver {
   finalizeWorkerArtifact(input: FinalizeWorkerArtifactInput): Promise<PullRequestResult>;
   releaseVerifiedItem(input: ReleaseVerifiedItemInput): Promise<ReleaseResult>;
   recoverVerifierArtifact?(input: RecoverVerifierArtifactInput): Promise<PullRequestResult>;
+  recoverDispatchBlock?(input: RecoverDispatchBlockInput): Promise<{ recovered: boolean; note?: string } | undefined>;
   reconcileExternalCompletion?(input: DomainDriverContext): Promise<ExternalCompletionResult | undefined>;
   refreshCompletedBase?(input: RefreshCompletedBaseInput): Promise<ReleaseSyncWorktreeResult | undefined>;
 }

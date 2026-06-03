@@ -883,8 +883,15 @@ test("software-dev driver rejects malformed worker output and records metric", (
   const metrics = emptyMetrics();
 
   assert.throws(() => validateWorkerOutput("codex", "implementation", "", metrics), /empty response/);
-  assert.throws(() => validateWorkerOutput("codex", "implementation", "token sk-test-secret", metrics), /secret-shaped/);
+  assert.throws(() => validateWorkerOutput("codex", "implementation", "token sk-test-secret-value-123456", metrics), /secret-shaped/);
   assert.equal(metrics.software_dev_malformed_artifacts_rejected, 2);
+});
+
+test("software-dev worker output secret detector ignores task slug text", () => {
+  const metrics = emptyMetrics();
+  validateWorkerOutput("pi", "implementation", JSON.stringify({ branch: "northstar/issue-69-task-1-add-completion-workflow" }), metrics);
+  assert.equal(metrics.software_dev_malformed_artifacts_rejected, 0);
+  assert.equal(metrics.software_dev_driver_secret_leaks, 0);
 });
 
 test("software-dev driver wraps retryable GitHub failures", async () => {

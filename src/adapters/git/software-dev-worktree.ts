@@ -48,12 +48,24 @@ export class SoftwareDevWorktreeOperator {
     const branch = `northstar/issue-${input.issueNumber}-${safeSlug}`;
     const path = resolve(this.options.projectRoot, this.options.worktreesDir, `issue-${input.issueNumber}-${safeSlug}`);
     const base = await this.syncBaseBranch();
-    const command = gitCommand(["-C", this.options.projectRoot, "worktree", "add", "-b", branch, path, base.commitSha]);
-    const result = await this.options.runCommand(command);
-    if (result.exitCode !== 0 && !/already exists/i.test(result.stderr)) {
-      throw new GitOperationError("WORKTREE_CREATE_FAILED", redactSecrets(result.stderr));
+    const attachedPath = await this.worktreePathForBranch(branch);
+    if (attachedPath) {
+      return { path: attachedPath, branch, reused: true, baseCommit: base.commitSha };
     }
-    return { path, branch, reused: result.exitCode !== 0, baseCommit: base.commitSha };
+
+    const branchExists = await this.branchExists(branch);
+    const command = branchExists
+      ? gitCommand(["-C", this.options.projectRoot, "worktree", "add", path, branch])
+      : gitCommand(["-C", this.options.projectRoot, "worktree", "add", "-b", branch, path, base.commitSha]);
+    const result = await this.options.runCommand(command);
+    if (result.exitCode !== 0) {
+      const recoveredPath = await this.worktreePathForBranch(branch);
+      if (recoveredPath) {
+        return { path: recoveredPath, branch, reused: true, baseCommit: base.commitSha };
+      }
+      throw new GitOperationError("WORKTREE_CREATE_FAILED", redactSecrets(result.stderr || result.stdout));
+    }
+    return { path, branch, reused: branchExists, baseCommit: base.commitSha };
   }
 
   async syncBaseBranch(): Promise<{ path: string; commitSha: string }> {
@@ -66,6 +78,24 @@ export class SoftwareDevWorktreeOperator {
     } else {
       await this.createSyncWorktree(syncWorktreePath);
     }
+    return { path: syncWorktreePath, commitSha: await this.readCommit(syncWorktreePath, "HEAD") };
+  }
+
+  async recoverSyncBaseBranch(input: { blockedErrorCode?: string } = {}): Promise<{ path: string; commitSha: string }> {
+    const syncWorktreePath = resolve(this.options.projectRoot, this.options.syncWorktreeDir);
+    const exists = await this.options.pathExists(syncWorktreePath);
+    if (!exists) {
+      await this.createSyncWorktree(syncWorktreePath);
+      return { path: syncWorktreePath, commitSha: await this.readCommit(syncWorktreePath, "HEAD") };
+    }
+
+    if (input.blockedErrorCode === "SYNC_WORKTREE_DIRTY") {
+      await this.resetDirtySyncWorktree(syncWorktreePath);
+    }
+
+    await this.assertCleanSyncWorktree(syncWorktreePath);
+    await this.fetchSyncWorktree(syncWorktreePath);
+    await this.fastForwardSyncWorktree(syncWorktreePath);
     return { path: syncWorktreePath, commitSha: await this.readCommit(syncWorktreePath, "HEAD") };
   }
 
@@ -137,6 +167,46 @@ export class SoftwareDevWorktreeOperator {
     return result.stdout.trim();
   }
 
+  private async branchExists(branch: string): Promise<boolean> {
+    const result = await this.options.runCommand(gitCommand([
+      "-C",
+      this.options.projectRoot,
+      "show-ref",
+      "--verify",
+      "--quiet",
+      `refs/heads/${branch}`,
+    ]));
+    if (result.exitCode === 0) return true;
+    if (result.exitCode === 1) return false;
+    throw new GitOperationError("WORKTREE_GIT_FAILED", redactSecrets(result.stderr || result.stdout));
+  }
+
+  private async worktreePathForBranch(branch: string): Promise<string | undefined> {
+    const result = await this.options.runCommand(gitCommand(["-C", this.options.projectRoot, "worktree", "list", "--porcelain"]));
+    if (result.exitCode !== 0) {
+      throw new GitOperationError("WORKTREE_GIT_FAILED", redactSecrets(result.stderr || result.stdout));
+    }
+    const wantedRef = `refs/heads/${branch}`;
+    const lines = result.stdout.split(/\r?\n/);
+    let currentPath: string | undefined;
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (line.length === 0) {
+        currentPath = undefined;
+        continue;
+      }
+      if (line.startsWith("worktree ")) {
+        currentPath = line.slice("worktree ".length).trim();
+        continue;
+      }
+      if (line.startsWith("branch ") && currentPath) {
+        const ref = line.slice("branch ".length).trim();
+        if (ref === wantedRef) return currentPath;
+      }
+    }
+    return undefined;
+  }
+
   private async assertCleanSyncWorktree(syncWorktreePath: string): Promise<void> {
     const status = await this.options.runCommand(gitCommand(["-C", syncWorktreePath, "status", "--porcelain"]));
     if (status.exitCode !== 0) {
@@ -170,6 +240,17 @@ export class SoftwareDevWorktreeOperator {
     const add = await this.options.runCommand(gitCommand(["-C", this.options.projectRoot, "worktree", "add", "--detach", syncWorktreePath, `origin/${this.options.baseBranch}`]));
     if (add.exitCode !== 0) {
       throw new GitOperationError("SYNC_WORKTREE_CREATE_FAILED", redactSecrets(add.stderr), { retryable: true });
+    }
+  }
+
+  private async resetDirtySyncWorktree(syncWorktreePath: string): Promise<void> {
+    const reset = await this.options.runCommand(gitCommand(["-C", syncWorktreePath, "reset", "--hard", "HEAD"]));
+    if (reset.exitCode !== 0) {
+      throw new GitOperationError("SYNC_WORKTREE_RECOVERY_FAILED", redactSecrets(reset.stderr), { retryable: true });
+    }
+    const clean = await this.options.runCommand(gitCommand(["-C", syncWorktreePath, "clean", "-fd"]));
+    if (clean.exitCode !== 0) {
+      throw new GitOperationError("SYNC_WORKTREE_RECOVERY_FAILED", redactSecrets(clean.stderr), { retryable: true });
     }
   }
 

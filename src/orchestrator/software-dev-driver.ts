@@ -9,6 +9,7 @@ import type {
   DomainDriverContext,
   FinalizeWorkerArtifactInput,
   PullRequestResult,
+  RecoverDispatchBlockInput,
   RecoverVerifierArtifactInput,
   RefreshCompletedBaseInput,
   ReleaseResult,
@@ -344,6 +345,17 @@ export class SoftwareDevDomainDriver implements DomainDriver {
     ].join("\n");
     await this.runAndValidateVerification(input, input.pullRequest, prompt);
     return input.pullRequest;
+  }
+
+  async recoverDispatchBlock(input: RecoverDispatchBlockInput): Promise<{ recovered: boolean; note?: string } | undefined> {
+    if (!this.worktree) return undefined;
+    if (input.blocker !== "sync_worktree") return undefined;
+    const code = input.blockedErrorCode;
+    if (code && !code.startsWith("SYNC_WORKTREE_") && code !== "WORKTREE_BASE_SYNC_FAILED") {
+      return { recovered: false, note: `unsupported blocked error code: ${code}` };
+    }
+    await this.worktree.recoverSyncBaseBranch({ blockedErrorCode: code });
+    return { recovered: true };
   }
 
   private async runImplementationWorker(input: DomainDriverContext): Promise<Record<string, unknown>> {
@@ -1022,7 +1034,7 @@ export function validateWorkerOutput(kind: string, role: string, finalResponse: 
     metrics.software_dev_malformed_artifacts_rejected += 1;
     throw new Error(`${kind} ${role} worker returned an empty response`);
   }
-  if (/gh[opsu]_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+/i.test(finalResponse)) {
+  if (/(^|[^A-Za-z0-9])(gh[opsu]_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,})($|[^A-Za-z0-9_-])/i.test(finalResponse)) {
     metrics.software_dev_malformed_artifacts_rejected += 1;
     metrics.software_dev_driver_secret_leaks += 1;
     throw new Error(`${kind} ${role} worker response contained a secret-shaped value`);
