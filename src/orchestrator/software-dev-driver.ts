@@ -1,5 +1,10 @@
 import { commandSpec, type CommandSpec } from "../adapters/platform/process.ts";
-import type { SoftwareDevAgentTaskInput } from "./software-dev-contract.ts";
+import {
+  buildSoftwareDevAgentPrompt,
+  buildSoftwareDevAgentTask,
+  parseSoftwareDevAgentResult,
+  type SoftwareDevAgentTaskInput,
+} from "./software-dev-contract.ts";
 import type { HostCapabilityReport } from "../adapters/host/capabilities.ts";
 import { ArtifactValidationError, validateArtifactPayload } from "../runtime/artifacts.ts";
 import { redactSecrets } from "../runtime/redaction.ts";
@@ -272,6 +277,14 @@ export class SoftwareDevDomainDriver implements DomainDriver {
   }
 
   async prepareStage(input: DomainDriverContext): Promise<StagePreparation> {
+    if (input.role.name === "implementation_agent") {
+      this.fixturePath = "";
+      this.fixtureContent = "";
+      this.branch = "";
+      this.worktreePath = `agent-owned://${this.kind}/${this.runId}/issue-${input.issue.number}`;
+      return { worktreePath: this.worktreePath, branch: "" };
+    }
+
     this.fixturePath = `northstar-production-live/${this.runId}/issue-${input.issue.number}.json`;
     this.fixtureContent = JSON.stringify({
       run_id: this.runId,
@@ -289,6 +302,18 @@ export class SoftwareDevDomainDriver implements DomainDriver {
 
   async finalizeWorkerArtifact(input: FinalizeWorkerArtifactInput): Promise<PullRequestResult> {
     const implementationArtifact = await this.runImplementationWorker(input);
+
+    if (isImplementationResultArtifact(implementationArtifact)) {
+      const prResult = prFromImplementationArtifact(implementationArtifact);
+      this.prNumber = prResult.prNumber;
+      const verifierArtifact = await this.runAndValidateVerification(input, prResult);
+      return {
+        ...prResult,
+        workerArtifact: implementationArtifact,
+        verifierArtifact,
+      };
+    }
+
     const branch = this.worktree ? await this.commitPreparedWorktree(input) : await this.ensureFixtureBranch(input);
     const workerArtifact = {
       ...implementationArtifact,
@@ -372,33 +397,34 @@ export class SoftwareDevDomainDriver implements DomainDriver {
   }
 
   private async runImplementationWorker(input: DomainDriverContext): Promise<Record<string, unknown>> {
-    const branch = this.branch || String(input.runtimeContext.branch ?? `${this.runId}-issue-${input.issue.number}`);
-    const worktreePath = this.worktreePath || (typeof input.runtimeContext.worktree_path === "string" ? input.runtimeContext.worktree_path : undefined);
-    const prompt = buildSoftwareDevPrompt({
-      context: input,
-      worktreePath: worktreePath ?? `live://${this.kind}/${this.runId}`,
-      branch,
-      expectedArtifactFields: ["branch", "commit_sha", "changed_files"],
-      artifactMetadata: { baseBranch: this.baseBranch },
+    const task = buildSoftwareDevAgentTask({
+      taskKind: "implementation",
+      runId: this.runId,
+      issueId: input.issue.id,
+      stage: input.stage.name,
+      attempt: numericRuntimeAttempt(input.runtimeContext),
+      repo: repoTaskMetadata(this.repo, this.baseBranch),
+      issue: issueTaskMetadata(input),
+      expectedArtifactKind: "implementation_result",
     });
+    const prompt = buildSoftwareDevAgentPrompt(task);
     const implementation = await this.worker.runImplementation({
       ...softwareDevWorkerRoleContext(input.role),
       issue_number: input.issue.number,
       issue_url: input.issue.sourceUrl,
       repo: this.repo,
-      branch,
-      worktree_path: worktreePath,
+      branch: this.branch,
+      worktree_path: this.worktreePath,
       fixture_path: this.fixturePath,
       fixture_content: this.fixtureContent,
       prompt,
+      task_json: task,
+      expected_artifact_kind: "implementation_result",
     });
     validateWorkerOutput(this.kind, "implementation", implementation.final_response, this.metrics);
-    const artifact = parseCanonicalArtifact(implementation.final_response, this.metrics, {
-      role: "implementation",
-      expectedKind: "worker_result",
-    });
-    validateArtifactBinding(artifact, this.metrics, {
+    const artifact = parseImplementationArtifact(implementation.final_response, this.metrics, {
       issueNumber: input.issue.number,
+      roleName: input.role.name,
       baseBranch: this.baseBranch,
     });
     this.metrics.software_dev_driver_shell_fallbacks += implementation.shell_fallbacks;
@@ -432,8 +458,53 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       throw new SoftwareDevRetryableError(`Failed to commit and push worktree: ${retryableCauseSummary(error)}`, error);
     }
   }
-
   async releaseVerifiedItem(input: ReleaseVerifiedItemInput): Promise<ReleaseResult> {
+    const supportsAgentOwnedRelease = input.role.name === "release_agent" && typeof this.worker.runRelease === "function";
+    if (supportsAgentOwnedRelease) {
+      const task = buildSoftwareDevAgentTask({
+        taskKind: "release",
+        runId: this.runId,
+        issueId: input.issue.id,
+        stage: input.stage.name,
+        attempt: numericRuntimeAttempt(input.runtimeContext),
+        repo: repoTaskMetadata(this.repo, this.baseBranch),
+        issue: issueTaskMetadata(input),
+        expectedArtifactKind: "release_result",
+      });
+      const prompt = buildSoftwareDevAgentPrompt(task);
+      const release = await this.worker.runRelease({
+        ...softwareDevWorkerRoleContext(input.role),
+        prompt,
+        worktree_path: this.worktreePath,
+        task_json: task,
+        expected_artifact_kind: "release_result",
+      });
+      validateWorkerOutput(this.kind, "release", release.final_response, this.metrics);
+      const artifact = parseReleaseArtifact(release.final_response, {
+        issueNumber: input.issue.number,
+        roleName: input.role.name,
+      });
+      this.metrics.software_dev_driver_shell_fallbacks += release.shell_fallbacks;
+      this.host.enqueue({
+        rootSessionId: release.root_session_id,
+        childRunId: release.child_run_id,
+        sessionId: release.session_id ?? release.child_run_id,
+        capabilityReport: release.capability_report,
+      });
+      const releasePayload = objectRecord(artifact.release, "release");
+      const issueUpdate = objectRecord(artifact.issue_update, "issue_update");
+      return {
+        confirmed: releasePayload.confirmed === true,
+        mergeSha: stringFieldRequired(releasePayload.merge_commit, "release.merge_commit"),
+        releaseArtifact: artifact,
+        issueUpdate,
+      };
+    }
+
+    return await this.releaseViaLegacyMergeFlow(input);
+  }
+
+  private async releaseViaLegacyMergeFlow(input: ReleaseVerifiedItemInput): Promise<ReleaseResult> {
     const prNumber = Number(input.releaseMetadata?.prNumber ?? this.prNumber);
     if (!Number.isInteger(prNumber) || prNumber <= 0) {
       throw new SoftwareDevRetryableError("Cannot release software-dev item without PR metadata");
@@ -525,28 +596,8 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       };
     }
   }
-
-  async reconcileExternalCompletion(input: DomainDriverContext): Promise<ExternalCompletionResult | undefined> {
-    if (!this.github.findMergedPullRequestForIssue) {
-      return undefined;
-    }
-    const branch = this.branch || String(input.runtimeContext.branch ?? `${this.runId}-issue-${input.issue.number}`);
-    const merged = await this.github.findMergedPullRequestForIssue({
-      issueNumber: input.issue.number,
-      branch,
-      base: this.baseBranch,
-    });
-    if (!merged?.merge_commit_sha) {
-      return undefined;
-    }
-    return {
-      completed: true,
-      prNumber: merged.number,
-      prUrl: merged.html_url,
-      branch,
-      commitSha: merged.head_sha,
-      mergeSha: merged.merge_commit_sha,
-    };
+  async reconcileExternalCompletion(_input: DomainDriverContext): Promise<ExternalCompletionResult | undefined> {
+    return undefined;
   }
 
   private async recoverMergeConflict(
@@ -641,24 +692,34 @@ export class SoftwareDevDomainDriver implements DomainDriver {
   private async runAndValidateVerification(
     input: DomainDriverContext,
     pullRequest: PullRequestResult,
-    prompt: string,
+    promptOverride?: string,
   ): Promise<Record<string, unknown>> {
+    const task = buildSoftwareDevAgentTask({
+      taskKind: "verification",
+      runId: this.runId,
+      issueId: input.issue.id,
+      stage: "verification",
+      attempt: numericRuntimeAttempt(input.runtimeContext),
+      repo: repoTaskMetadata(this.repo, this.baseBranch),
+      issue: issueTaskMetadata(input),
+      expectedArtifactKind: "verification_result",
+    });
+    const prompt = promptOverride ?? buildSoftwareDevAgentPrompt(task);
     const verification = await this.worker.runVerification({
       ...softwareDevWorkerRoleContext(input.role),
       pr_number: pullRequest.prNumber,
       pr_url: pullRequest.prUrl,
       expected_fixture_path: this.fixturePath,
-      worktree_path: (this.worktreePath || (input.runtimeContext.worktree_path as string | undefined)) ?? undefined,
+      worktree_path: this.worktreePath,
       prompt,
+      task_json: task,
+      expected_artifact_kind: "verification_result",
     });
     try {
       validateWorkerOutput(this.kind, "verification", verification.final_response, this.metrics);
-      const artifact = parseCanonicalArtifact(verification.final_response, this.metrics, {
-        role: "verification",
-        expectedKind: "evidence_packet",
-      });
-      validateArtifactBinding(artifact, this.metrics, {
+      const artifact = parseVerificationArtifact(verification.final_response, this.metrics, {
         issueNumber: input.issue.number,
+        roleName: input.role.name,
         prNumber: pullRequest.prNumber,
         baseBranch: this.baseBranch,
       });
@@ -753,6 +814,71 @@ export function buildSoftwareDevPrompt(input: {
     "- Only Northstar's release stage may merge PRs or close issues. Treat acceptance criteria mentioning merged PRs or closed issues as release-stage responsibilities.",
     "- Before final response, stop any server process you started and summarize the terminating verification commands you ran.",
   ].join("\n");
+}
+
+function prFromImplementationArtifact(payload: Record<string, unknown>): PullRequestResult {
+  const pr = objectRecord(payload.pr, "pr");
+  return {
+    prNumber: numberFieldRequired(pr.number, "pr.number"),
+    prUrl: stringFieldRequired(pr.url, "pr.url"),
+    branch: typeof pr.head_ref === "string" ? pr.head_ref : "",
+    commitSha: typeof pr.head_sha === "string" ? pr.head_sha : "",
+  };
+}
+
+function isImplementationResultArtifact(payload: Record<string, unknown>): boolean {
+  const pr = payload.pr;
+  return typeof pr === "object" && pr !== null && !Array.isArray(pr);
+}
+
+function objectRecord(value: unknown, path: string): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`${path} must be an object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function numberFieldRequired(value: unknown, path: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+    throw new Error(`${path} must be a positive integer`);
+  }
+  return value;
+}
+
+function stringFieldRequired(value: unknown, path: string): string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new Error(`${path} must be a non-empty string`);
+  }
+  return value;
+}
+
+function numericRuntimeAttempt(runtimeContext: Record<string, unknown>): number {
+  const exception = runtimeContext.exception;
+  if (typeof exception === "object" && exception !== null && !Array.isArray(exception)) {
+    const attempt = (exception as Record<string, unknown>).attempt_count;
+    if (typeof attempt === "number" && Number.isFinite(attempt) && attempt >= 1) {
+      return attempt;
+    }
+  }
+  return 1;
+}
+
+function repoTaskMetadata(repo: string, baseBranch: string) {
+  return {
+    provider: "github" as const,
+    name: repo,
+    url: `https://github.com/${repo}`,
+    base_branch: baseBranch,
+  };
+}
+
+function issueTaskMetadata(input: DomainDriverContext) {
+  return {
+    number: input.issue.number,
+    title: input.issue.title,
+    body: input.issue.body,
+    url: input.issue.sourceUrl,
+  };
 }
 
 function softwareDevWorkerRoleContext(role: DomainDriverContext["role"]): SoftwareDevWorkerRoleContext {
@@ -1148,6 +1274,66 @@ function parseCanonicalArtifact(
     throw new ArtifactValidationError("ARTIFACT_UNKNOWN_KIND", "artifact_kind", `${input.role} worker must return ${input.expectedKind}`);
   }
   return record;
+}
+
+function parseImplementationArtifact(
+  finalResponse: string,
+  metrics: SoftwareDevMetrics,
+  expected: { issueNumber: number; roleName: string; baseBranch: string },
+): Record<string, unknown> {
+  try {
+    return parseSoftwareDevAgentResult(finalResponse, {
+      expectedArtifactKind: "implementation_result",
+      issueNumber: expected.issueNumber,
+      role: expected.roleName,
+    }).payload;
+  } catch {
+    const legacy = parseCanonicalArtifact(finalResponse, metrics, {
+      role: "implementation",
+      expectedKind: "worker_result",
+    });
+    validateArtifactBinding(legacy, metrics, {
+      issueNumber: expected.issueNumber,
+      baseBranch: expected.baseBranch,
+    });
+    return legacy;
+  }
+}
+
+function parseVerificationArtifact(
+  finalResponse: string,
+  metrics: SoftwareDevMetrics,
+  expected: { issueNumber: number; roleName: string; prNumber: number; baseBranch: string },
+): Record<string, unknown> {
+  try {
+    return parseSoftwareDevAgentResult(finalResponse, {
+      expectedArtifactKind: "verification_result",
+      issueNumber: expected.issueNumber,
+      role: expected.roleName,
+    }).payload;
+  } catch {
+    const legacy = parseCanonicalArtifact(finalResponse, metrics, {
+      role: "verification",
+      expectedKind: "evidence_packet",
+    });
+    validateArtifactBinding(legacy, metrics, {
+      issueNumber: expected.issueNumber,
+      prNumber: expected.prNumber,
+      baseBranch: expected.baseBranch,
+    });
+    return legacy;
+  }
+}
+
+function parseReleaseArtifact(
+  finalResponse: string,
+  expected: { issueNumber: number; roleName: string },
+): Record<string, unknown> {
+  return parseSoftwareDevAgentResult(finalResponse, {
+    expectedArtifactKind: "release_result",
+    issueNumber: expected.issueNumber,
+    role: expected.roleName,
+  }).payload;
 }
 
 function attachPullRequestToError(error: unknown, pullRequest: PullRequestResult): VerifierArtifactErrorWithPullRequest {

@@ -156,3 +156,147 @@ test("exception resolver exhausts retry budget to quarantined", () => {
   assert.equal(result.history.at(-1)?.event_type, "exception_resolved");
   assert.equal(result.history.at(-1)?.payload.exhausted, true);
 });
+
+test("exception resolver is no-op for non-exception lifecycle", () => {
+  const snapshot = newIssueSnapshot("github:9", {
+    lifecycle_state: "running",
+    runtime_context_json: {
+      stage_cursor: "implementation",
+      exception: {
+        id: "exc-noop",
+      },
+    },
+  });
+
+  const result = resolveExceptionPolicy(snapshot, workflow, {
+    maxRecoveryAttempts: 2,
+    now: "2026-06-03T00:00:00.000Z",
+  });
+
+  assert.equal(result.snapshot.lifecycle_state, "running");
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
+  assert.deepEqual(result.history, []);
+});
+
+test("exception resolver supports fail action on exhausted policy", () => {
+  const failPolicyWorkflow: WorkflowDefinition = {
+    ...workflow,
+    exception_policy: {
+      ...workflow.exception_policy!,
+      rules: [
+        {
+          name: "verification_terminal_on_exhausted_fails",
+          match: {
+            source_stage: "verification",
+            status: "failed_retryable",
+          },
+          action: {
+            type: "retry_stage",
+            target_stage: "verification",
+          },
+          on_exhausted: { type: "fail" },
+        },
+      ],
+      default: {
+        action: {
+          type: "fail",
+        },
+      },
+    },
+  };
+  const snapshot = newIssueSnapshot("github:10", {
+    lifecycle_state: "exception",
+    runtime_context_json: {
+      exception: {
+        id: "exc-fail",
+        source_stage: "verification",
+        status: "failed_retryable",
+        attempt_count: 3,
+      },
+    },
+  });
+
+  const result = resolveExceptionPolicy(snapshot, failPolicyWorkflow, {
+    maxRecoveryAttempts: 2,
+    now: "2026-06-03T00:00:00.000Z",
+  });
+
+  assert.equal(result.snapshot.lifecycle_state, "failed");
+  assert.equal(result.history.at(-1)?.payload.action, "fail");
+  assert.equal(result.history.at(-1)?.payload.exhausted, true);
+});
+
+test("exception resolver quarantines retry_same_stage when source stage is missing", () => {
+  const retrySameStageWorkflow: WorkflowDefinition = {
+    ...workflow,
+    exception_policy: {
+      ...workflow.exception_policy!,
+      rules: [
+        {
+          name: "artifact_validation_retry_same_stage",
+          match: {
+            category: "artifact_validation",
+          },
+          action: {
+            type: "retry_same_stage",
+          },
+          on_exhausted: { type: "quarantine" },
+        },
+      ],
+      default: {
+        action: {
+          type: "quarantine",
+        },
+      },
+    },
+  };
+  const snapshot = newIssueSnapshot("github:11", {
+    lifecycle_state: "exception",
+    runtime_context_json: {
+      exception: {
+        category: "artifact_validation",
+        id: "",
+        attempt_count: "not-a-number" as unknown as number,
+      },
+    },
+  });
+
+  const result = resolveExceptionPolicy(snapshot, retrySameStageWorkflow, {
+    maxRecoveryAttempts: 2,
+    now: "2026-06-03T00:00:00.000Z",
+  });
+
+  assert.equal(result.snapshot.lifecycle_state, "quarantined");
+  assert.equal(result.history.at(-1)?.payload.exception_id, "unknown-exception");
+  assert.equal(result.history.at(-1)?.payload.rule, "artifact_validation_retry_same_stage");
+});
+
+test("exception resolver tolerates non-object carry-forward payload", () => {
+  const snapshot = newIssueSnapshot("github:12", {
+    lifecycle_state: "exception",
+    runtime_context_json: {
+      exception: {
+        id: "exc-carry-forward",
+        source_stage: "verification",
+        source_lifecycle: "verifying",
+        source_role: "verifier_agent",
+        artifact_kind: "verification_result",
+        status: "failed_retryable",
+        category: "agent_reported_failure",
+        severity: "retryable",
+        retryable: true,
+        attempt_count: 1,
+        payload: "not-an-object",
+      },
+    },
+  });
+
+  const result = resolveExceptionPolicy(snapshot, workflow, {
+    maxRecoveryAttempts: 2,
+    now: "2026-06-03T00:00:00.000Z",
+  });
+
+  assert.equal(result.snapshot.lifecycle_state, "running");
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
+  assert.deepEqual(result.snapshot.runtime_context_json.exception_carry_forward, {});
+});

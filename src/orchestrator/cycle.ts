@@ -5,6 +5,7 @@ import type { RuntimeConfig } from "../config/schema.ts";
 import { issuePacketId, type IssuePacket } from "../intake/types.ts";
 import { ArtifactValidationError } from "../runtime/artifacts.ts";
 import { releaseActiveRuntimeOwnership, repairSnapshot } from "../runtime/repair.ts";
+import { resolveExceptionPolicy } from "../runtime/exception-policy.ts";
 import { activeLifecycleStates, applyRuntimeEvents, type RuntimeEvent } from "../runtime/state-machine.ts";
 import { SqliteControlPlaneStore } from "../runtime/store.ts";
 import type { HistoryEntry, IssueSnapshot, RuntimeContext } from "../types/control-plane.ts";
@@ -44,6 +45,7 @@ export function createProductionOrchestrator(options: {
   cleanup?: ManagedWorktreeCleanup;
   projectRoot?: string;
   worktreesDir?: string;
+  maxRecoveryAttempts?: number;
 }) {
   const workflow = loadWorkflow(options.workflowPath);
   const manual = emptyManualCliMetrics();
@@ -605,14 +607,25 @@ export function createProductionOrchestrator(options: {
         snapshot = refreshed.snapshot;
         options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, refreshed.history, snapshot);
       }
-      result = submitConfirmedRelease({
-        snapshot,
-        workflow,
-        mergeSha: release.mergeSha,
-        syncWorktree: release.syncWorktree,
-        now: options.now(),
-      });
+      result = release.releaseArtifact
+        ? submitChildArtifactPayload({
+            snapshot,
+            workflow,
+            childRunId: snapshot.runtime_context_json.child_runs?.at(-1)?.child_run_id ?? `release-${input.issueId}`,
+            artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
+            artifact: release.releaseArtifact,
+            now: options.now(),
+          })
+        : submitConfirmedRelease({
+            snapshot,
+            workflow,
+            mergeSha: release.mergeSha,
+            syncWorktree: release.syncWorktree,
+            now: options.now(),
+          });
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
+      const releaseIssueUpdate = releaseIssueUpdateFromSnapshot(result.snapshot);
+      const releaseProgressMessage = releaseIssueUpdate?.comment_summary ?? `Release completed with merge ${release.mergeSha}`;
       result.snapshot = await cleanupTerminalWorktreeIfConfigured({
         snapshot: result.snapshot,
         store: options.store,
@@ -622,13 +635,13 @@ export function createProductionOrchestrator(options: {
         projectRoot: options.projectRoot,
         worktreesDir: options.worktreesDir,
       });
-      await syncIssueProgress(options.observability, result.snapshot, options.now(), `Release completed with merge ${release.mergeSha}`);
+      await syncIssueProgress(options.observability, result.snapshot, options.now(), releaseProgressMessage);
       await emitProgress(options.progress, {
         event: "completed",
         issue_id: result.snapshot.issue_id,
         issue_number: issueNumberFromSnapshot(result.snapshot),
         lifecycle_state: result.snapshot.lifecycle_state,
-        message: `Release completed with merge ${release.mergeSha}`,
+        message: releaseProgressMessage,
       });
       await syncProjectProjection(options.observability, manual, options.store, result.snapshot, workflow, options.projectId, {
         progress: options.progress,
@@ -757,6 +770,16 @@ export function createProductionOrchestrator(options: {
       if (repairedRuntimeInvariants) {
         allIssues = options.store.listAllIssuesForTests();
       }
+      const exceptionResolved = reconcileWorkflowExceptions({
+        snapshots: allIssues,
+        store: options.store,
+        workflow,
+        maxRecoveryAttempts: options.maxRecoveryAttempts ?? 2,
+        now: options.now(),
+      });
+      if (exceptionResolved) {
+        allIssues = options.store.listAllIssuesForTests();
+      }
       const active = allIssues.filter((snapshot) =>
         ["ready", "running", "verifying", "verified", "release_pending"].includes(snapshot.lifecycle_state)
       );
@@ -787,6 +810,7 @@ export function createProductionOrchestrator(options: {
       const historyRows = active.reduce((total, snapshot) => total + options.store.listRecentHistory(snapshot.issue_id, 20).length, 0);
       let progressed = externalCompletionReconciledBeforeRepair ||
         repairedRuntimeInvariants ||
+        exceptionResolved ||
         completedSyncRecovery.reconciled ||
         completedSyncRecovery.blockedDispatch;
 
@@ -1082,6 +1106,7 @@ export function createProductionOrchestratorFromConfig(input: {
     cleanupPolicy: input.config.cleanup,
     projectRoot: input.config.project.root,
     worktreesDir: input.config.git.worktreesDir,
+    maxRecoveryAttempts: input.config.runtime.maxRecoveryAttempts,
   });
 }
 
@@ -1219,6 +1244,27 @@ async function repairRuntimeInvariantsBeforeScheduling(input: {
     });
   }
   return repaired;
+}
+
+function reconcileWorkflowExceptions(input: {
+  snapshots: IssueSnapshot[];
+  store: SqliteControlPlaneStore;
+  workflow: WorkflowDefinition;
+  maxRecoveryAttempts: number;
+  now: string;
+}): boolean {
+  let changed = false;
+  for (const snapshot of input.snapshots) {
+    if (snapshot.lifecycle_state !== "exception") continue;
+    const resolved = resolveExceptionPolicy(snapshot, input.workflow, {
+      maxRecoveryAttempts: input.maxRecoveryAttempts,
+      now: input.now,
+    });
+    if (resolved.history.length === 0) continue;
+    input.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, resolved.history, resolved.snapshot);
+    changed = true;
+  }
+  return changed;
 }
 
 async function reconcileExternalCompletionsBeforeRuntimeRepair(input: {
@@ -2311,6 +2357,27 @@ function pullRequestFromReleaseResult(release: ReleaseResult): PullRequestResult
     prUrl: release.prUrl,
     branch: release.branch,
     commitSha: release.commitSha,
+  };
+}
+
+function releaseIssueUpdateFromSnapshot(snapshot: IssueSnapshot): {
+  comment_summary?: string;
+  close_issue?: boolean;
+  labels_to_add?: string[];
+  labels_to_remove?: string[];
+} | undefined {
+  const release = snapshot.runtime_context_json.release;
+  if (typeof release !== "object" || release === null || Array.isArray(release)) return undefined;
+  const issueUpdate = (release as Record<string, unknown>).issue_update;
+  if (typeof issueUpdate !== "object" || issueUpdate === null || Array.isArray(issueUpdate)) return undefined;
+  const record = issueUpdate as Record<string, unknown>;
+  return {
+    ...(typeof record.comment_summary === "string" ? { comment_summary: record.comment_summary } : {}),
+    ...(typeof record.close_issue === "boolean" ? { close_issue: record.close_issue } : {}),
+    ...(Array.isArray(record.labels_to_add) ? { labels_to_add: record.labels_to_add.filter((label): label is string => typeof label === "string") } : {}),
+    ...(Array.isArray(record.labels_to_remove)
+      ? { labels_to_remove: record.labels_to_remove.filter((label): label is string => typeof label === "string") }
+      : {}),
   };
 }
 

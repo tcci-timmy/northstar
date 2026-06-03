@@ -35,6 +35,8 @@ export interface ReleaseResult {
   prUrl?: string;
   branch?: string;
   commitSha?: string;
+  releaseArtifact?: Record<string, unknown>;
+  issueUpdate?: Record<string, unknown>;
 }
 
 export interface ExternalCompletionResult {

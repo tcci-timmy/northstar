@@ -491,6 +491,110 @@ test("reclaim publish link contention returns not acquired instead of throwing",
   }
 });
 
+
+test("default pid liveness reclaims stale heartbeat when pid is alive", async () => {
+  const root = await tmpRoot("default-pid-alive");
+  const lockPath = join(root, "watch.lock");
+  const configPath = join(root, ".northstar.yaml");
+  try {
+    await writeFile(lockPath, JSON.stringify({
+      pid: process.pid,
+      started_at: "2026-05-31T00:00:00.000Z",
+      heartbeat_at: "2026-05-31T00:00:00.000Z",
+      project_root: root,
+      config_path: configPath,
+      host: "existing-host",
+    }));
+
+    const result = await acquireFileWatchWriter({
+      path: lockPath,
+      projectRoot: root,
+      configPath,
+      staleAfterSeconds: 120,
+      now: () => "2026-05-31T01:00:00.000Z",
+    });
+
+    assert.equal(result.acquired, true);
+    assert.equal(result.reclaimed, true);
+    assert.equal(result.reason, "heartbeat_stale");
+    await result.lease!.release();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("default pid liveness treats zero or missing process ids as not running", async () => {
+  const root = await tmpRoot("default-pid-missing");
+  const lockPath = join(root, "watch.lock");
+  const configPath = join(root, ".northstar.yaml");
+  try {
+    await writeFile(lockPath, JSON.stringify({
+      pid: 0,
+      started_at: "2026-05-31T00:00:00.000Z",
+      heartbeat_at: "2026-05-31T00:00:00.000Z",
+      project_root: root,
+      config_path: configPath,
+      host: "existing-host",
+    }));
+
+    const zeroPid = await acquireFileWatchWriter({
+      path: lockPath,
+      projectRoot: root,
+      configPath,
+      staleAfterSeconds: 120,
+      now: () => "2026-05-31T01:00:00.000Z",
+    });
+    assert.equal(zeroPid.reason, "pid_not_running");
+    await zeroPid.lease!.release();
+
+    await writeFile(lockPath, JSON.stringify({
+      pid: 999_999_999,
+      started_at: "2026-05-31T00:00:00.000Z",
+      heartbeat_at: "2026-05-31T00:00:00.000Z",
+      project_root: root,
+      config_path: configPath,
+      host: "existing-host",
+    }));
+
+    const unknownPid = await acquireFileWatchWriter({
+      path: lockPath,
+      projectRoot: root,
+      configPath,
+      staleAfterSeconds: 120,
+      now: () => "2026-05-31T01:00:00.000Z",
+    });
+    assert.equal(unknownPid.reason, "pid_not_running");
+    await unknownPid.lease!.release();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("release tolerates directory removal during owner cleanup", async () => {
+  const root = await tmpRoot("cleanup-missing-dir");
+  const lockPath = join(root, "watch.lock");
+  try {
+    const result = await acquireFileWatchWriter({
+      path: lockPath,
+      projectRoot: root,
+      configPath: join(root, ".northstar.yaml"),
+      staleAfterSeconds: 120,
+      now: () => "2026-05-31T01:00:00.000Z",
+      isPidAlive: () => true,
+      testHooks: {
+        beforeReleaseRemove: async () => {
+          await rm(root, { recursive: true, force: true });
+        },
+      },
+    });
+
+    assert.equal(result.acquired, true);
+    await result.lease!.release();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 async function ownerFiles(root: string): Promise<string[]> {
   return (await readdir(root)).filter((file) => file.endsWith(".owner"));
 }

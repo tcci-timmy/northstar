@@ -26,11 +26,13 @@ The core lifecycle set is intentionally fixed:
 - `verifying`
 - `verified`
 - `release_pending`
+- `exception`
 - `completed`
+- `cancelled`
 - `failed`
 - `quarantined`
 
-These states are runtime invariants used by scheduling, lease ownership, repair, inspection, active issue listing, capacity control, and operator dashboards. Workflow packages must not add new core lifecycle states.
+These states are runtime invariants used by scheduling, lease ownership, repair, inspection, active issue listing, capacity control, and operator dashboards. Workflow packages must not add new core lifecycle states. `exception` is a non-active automatic recovery state resolved by policy; `quarantined` is the human-intervention state.
 
 Workflow-specific state belongs in workflow metadata:
 
@@ -443,7 +445,9 @@ Northstar keeps a small lifecycle set:
 - `verifying`
 - `verified`
 - `release_pending`
+- `exception`
 - `completed`
+- `cancelled`
 - `failed`
 - `quarantined`
 
@@ -553,13 +557,14 @@ Stats projection must read from SQLite snapshots/history and write projection at
 
 Release lifecycle is separate from local projection cleanup.
 
-For non-coding workflow families, `release_pending` represents delivery pending rather than PR release specifically. Coding workflows use PR merge confirmation as the delivery policy. Content workflows may use publish confirmation, and office workflows may use document/email delivery confirmation. In all cases, completion requires a confirmed delivery effect result, not merely a child role reporting success.
+For non-coding workflow families, `release_pending` represents delivery pending rather than PR release specifically. Coding workflows consume schema-valid `release_result` artifacts as delivery truth. Content workflows may use publish confirmation, and office workflows may use document/email delivery confirmation.
 
 Rules:
 
 - `verified -> release_pending` requires release owner lease.
-- `release_result status=success` with confirmed PR merge may transition to `completed`.
-- Once PR merge is confirmed, local sync, issue close, project sync, or cleanup failure must not reverse `completed`.
+- For software-development workflows, `release_result status=completed` with `release.confirmed=true` may transition to `completed`.
+- Northstar validates artifact schema and required fields only; PR existence, branch state, and merge-commit existence are not lifecycle truth.
+- Once completion is confirmed, local sync, issue close, project sync, or cleanup failure must not reverse `completed`.
 - Failed local sync is a retryable projection/effect failure.
 
 Local main sync uses a dedicated sync worktree:
@@ -580,7 +585,7 @@ The command normalizes older or inconsistent DB snapshots into new invariants wi
 
 Repair behaviors:
 
-- active issue without valid owner lease becomes `quarantined` unless latest artifacts prove a stable later state
+- active issue without valid owner lease becomes `exception` with structured recovery context unless latest artifacts prove a stable later state
 - terminal issue with stale session/cursor projections has those projections cleared
 - ready issue with stale session fence has session fence cleared
 - merged release with failed local sync is normalized to `completed` plus retryable projection failure

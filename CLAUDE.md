@@ -46,11 +46,11 @@ Data flows **bottom-up**: a pure state machine decides transitions, the engine c
 
 ### Core invariants (enforced by tests; don't break casually)
 
-- **Fixed lifecycle set**: `ready, claimed, running, verifying, verified, release_pending, completed, failed, quarantined`. Workflow packages map their stages onto these but must **not** add lifecycle states. Domain-specific names (`drafting`, `publishing`) are rejected by workflow validation.
+- **Fixed lifecycle set**: `ready, claimed, running, verifying, verified, release_pending, exception, completed, cancelled, failed, quarantined`. Workflow packages map their stages onto these but must **not** add lifecycle states. Domain-specific names (`drafting`, `publishing`) are rejected by workflow validation. `exception` is a non-active automatic recovery state driven by `workflow.exception_policy`; `quarantined` remains the human-intervention state.
 - **Owner lease**: every *active* issue (`claimed/running/verifying/release_pending`) must hold one valid `owner_lease` in `runtime_context_json`. `resume quarantined -> running` requires a new or host-confirmed live lease. Heartbeat updates lease liveness only — artifact submission must **not** refresh the heartbeat.
 - **Effects after commit**: external effects run only after the DB transaction; effect results become history rows next cycle. The state machine advances from child events + persisted artifact facts, never from foreground task return.
 - **Projection is eventual**: GitHub labels/body/comments/Projects/close and stats are projections. Projection failure records retryable `issue_history` but must **never** move an issue to `failed`/`quarantined`. `inspect` shows lifecycle state separately from projection state.
-- **Release semantics**: completion requires a confirmed delivery effect (e.g. PR merge), not a child reporting success. Once merge is confirmed, local-sync/cleanup/close failures are retryable effects and must **not** reverse `completed`. Local main sync uses a dedicated worktree `.northstar/runtime/sync-worktrees/main` — never `git checkout main` in the consumer root worktree.
+- **Release semantics**: for the software-development workflow, completion is driven by a schema-valid `release_result` artifact with `status=completed` and `release.confirmed=true`. Northstar validates artifact shape and required fields only; PR existence, branch state, and merge-commit existence are not lifecycle truth. Post-completion sync/cleanup/close failures are retryable effects and must **not** reverse `completed`.
 - **Cross-platform**: Windows + Linux. Represent external commands as **argv arrays**, never shell-chain strings (`&&`/`||`/`;`). Keep OS process handling behind `platform/`, git behind `git/`.
 - **Config-only**: all runtime config comes from schema-validated `.northstar.yaml` → `RuntimeConfig`. Runtime modules may read **only** `NORTHSTAR_CONFIG`, `NORTHSTAR_PROJECT_ROOT`, `NORTHSTAR_DEBUG` from `process.env` (a test enforces this).
 - **Secrets/size**: redact token-shaped values in logs/history/inspect; reject artifact payloads carrying raw transcripts/large logs.
@@ -59,7 +59,7 @@ Data flows **bottom-up**: a pure state machine decides transitions, the engine c
 
 Workflows are YAML, not code. A package declares `id, version, roles, stages` (+ optional `domain, gates, artifact_schemas, event_mappings, effects, projection_targets, policies`). Stages carry a `lifecycle_state` + a `role` + success/blocked/retryable/terminal transitions. Validation (`workflow-validation.ts`) emits stable machine-readable error codes and rejects: missing role/stage targets, unknown lifecycle states, role artifacts without a schema, domain lifecycle names, retry cycles without a policy, and host fields unsupported by the adapter.
 
-Built-in artifact kinds: `worker_result`, `evidence_packet`, `release_result`. Fixtures live in `tests/fixtures/workflows/` (valid families incl. `content-creation-publish`, `office-report-delivery`; invalid cases under `invalid/`). When adding/altering workflow behavior, add a fixture rather than a runtime branch.
+Built-in artifact kinds: `worker_result`, `evidence_packet`, `implementation_result`, `verification_result`, `release_result`. Fixtures live in `tests/fixtures/workflows/` (valid families incl. `content-creation-publish`, `office-report-delivery`; invalid cases under `invalid/`). When adding/altering workflow behavior, add a fixture rather than a runtime branch.
 
 ## Operator skill
 

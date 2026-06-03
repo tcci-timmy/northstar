@@ -511,7 +511,7 @@ test("software-dev driver reuses existing PR and does not duplicate", async () =
   assert.equal(github.createdPrCount, 0);
 });
 
-test("software-dev driver reports externally merged same-branch PR for duplicate dispatch guard", async () => {
+test("software-dev driver disables external merge lifecycle truth in domain reconciliation", async () => {
   const github = new RecordingGitHub({ mergedPr: true });
   const driver = new SoftwareDevDomainDriver({
     repo: "owner/repo",
@@ -527,15 +527,8 @@ test("software-dev driver reports externally merged same-branch PR for duplicate
     runtimeContext: { branch: "northstar/issue-7-template-issue" },
   }));
 
-  assert.deepEqual(completion, {
-    completed: true,
-    prNumber: 10,
-    prUrl: "https://github.test/pull/10",
-    branch: "northstar/issue-7-template-issue",
-    commitSha: "head-sha-10",
-    mergeSha: "merge-sha-10",
-  });
-  assert.deepEqual(github.calls, ["findMergedPullRequestForIssue"]);
+  assert.equal(completion, undefined);
+  assert.deepEqual(github.calls, []);
   assert.equal(github.createdPrCount, 0);
 });
 

@@ -15,7 +15,7 @@ test("dispatches current stage role with stage_root binding", () => {
     stageName: "implementation",
     leaseId: "lease-42",
     roleOverrides: {
-      issue_worker: {
+      implementation_agent: {
         agent: "build",
         model: "gpt-5.3",
         load_skills: ["tdd", "playwright"],
@@ -25,10 +25,10 @@ test("dispatches current stage role with stage_root binding", () => {
     },
   });
 
-  assert.equal(result.roleName, "issue_worker");
-  assert.equal(result.rootSessionId, "fake-root-github:42-issue_worker");
-  assert.equal(result.childRun.root_session_id, "fake-root-github:42-issue_worker");
+  assert.equal(result.roleName, "implementation_agent");
+  assert.equal(result.rootSessionId, "fake-root-github:42-implementation_agent");
+  assert.equal(result.childRun.root_session_id, "fake-root-github:42-implementation_agent");
   assert.equal(result.childRun.lease_id, "lease-42");
-  assert.equal(result.childRun.role, "issue_worker");
+  assert.equal(result.childRun.role, "implementation_agent");
   assert.equal(result.childRun.agent, "build");
 });

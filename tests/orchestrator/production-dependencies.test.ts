@@ -103,8 +103,29 @@ test("production factory wires pi worker symmetrically with codex and opencode",
     worker: { factory: { resolveHostForRole(roleName: string): string; workerForRole(roleName: string): { kind: string } } };
   };
 
-  assert.equal(driver.worker.factory.resolveHostForRole("issue_worker"), "pi");
-  assert.equal(driver.worker.factory.workerForRole("issue_worker").kind, "pi");
+  assert.equal(driver.worker.factory.resolveHostForRole("implementation_agent"), "pi");
+  assert.equal(driver.worker.factory.workerForRole("implementation_agent").kind, "pi");
+});
+
+test("software development production path does not wire git delivery into domain driver", async () => {
+  const config = fixtureConfig({ projectRoot: "/repo", repo: "owner/repo", hostAdapter: "codex" });
+  const created = await createProductionDependencies({
+    config,
+    usage: "watch",
+    env: { GITHUB_TOKEN: "ghp_token" },
+    runCommand: async (command) => {
+      throw new Error(`git delivery command must not run: ${command.command} ${command.args.join(" ")}`);
+    },
+    fetch: async () => jsonResponse([]),
+    sdkWorkers: { codex: () => agentOwnedFakeWorker("codex") },
+  });
+
+  const driver = created.registry.resolve({
+    workflow: loadWorkflow("tests/fixtures/workflows/issue-to-pr-release.yaml"),
+    config,
+    dependencies: {},
+  }) as unknown as { worktree?: unknown };
+  assert.equal(driver.worktree, undefined);
 });
 
 function fixtureConfig(input: {
@@ -132,6 +153,63 @@ function fakeWorker(kind: "codex" | "opencode" | "pi"): SoftwareDevWorker & { ki
     },
     async runRelease() {
       return { root_session_id: `${kind}-root`, child_run_id: `${kind}-child`, final_response: "ok", shell_fallbacks: 0 };
+    },
+  };
+}
+
+function agentOwnedFakeWorker(kind: "codex" | "opencode" | "pi"): SoftwareDevWorker & { kind: "codex" | "opencode" | "pi" } {
+  const implementationResponse = JSON.stringify({
+    schema_version: "1.0",
+    artifact_kind: "implementation_result",
+    status: "ready_for_verification",
+    retryable: false,
+    issue_number: 1,
+    role: "implementation_agent",
+    observed_at: "2026-06-03T00:00:00.000Z",
+    summary: "implementation complete",
+    pr: { url: "https://github.test/pull/1", number: 1, head_ref: "northstar/1", head_sha: "head-sha-1" },
+    changed_files: ["src/index.ts"],
+    commands_run: [{ command: "npm test", status: "passed" }],
+    self_check_summary: "ok",
+    evidence: [{ type: "test", value: "npm test" }],
+  });
+  const verificationResponse = JSON.stringify({
+    schema_version: "1.0",
+    artifact_kind: "verification_result",
+    status: "pass",
+    retryable: false,
+    issue_number: 1,
+    role: "verifier_agent",
+    observed_at: "2026-06-03T00:00:00.000Z",
+    summary: "verification passed",
+    review: { requirements_passed: true, code_review_passed: true },
+    functional_review: { required: false, status: "pass" },
+    browser_evidence: { required: false, ran: false },
+    release_recommendation: "ready_for_release",
+  });
+  const releaseResponse = JSON.stringify({
+    schema_version: "1.0",
+    artifact_kind: "release_result",
+    status: "completed",
+    retryable: false,
+    issue_number: 1,
+    role: "release_agent",
+    observed_at: "2026-06-03T00:00:00.000Z",
+    summary: "release completed",
+    release: { confirmed: true, merge_commit: "merge-sha-1" },
+    issue_update: { comment_summary: "Released", close_issue: true, labels_to_add: ["northstar:released"], labels_to_remove: ["northstar:ready"] },
+    evidence: [{ type: "merge_commit", value: "merge-sha-1" }],
+  });
+  return {
+    kind,
+    async runImplementation() {
+      return { root_session_id: `${kind}-root`, child_run_id: `${kind}-child`, final_response: implementationResponse, shell_fallbacks: 0 };
+    },
+    async runVerification() {
+      return { root_session_id: `${kind}-root-v`, child_run_id: `${kind}-child-v`, final_response: verificationResponse, shell_fallbacks: 0 };
+    },
+    async runRelease() {
+      return { root_session_id: `${kind}-root-r`, child_run_id: `${kind}-child-r`, final_response: releaseResponse, shell_fallbacks: 0 };
     },
   };
 }

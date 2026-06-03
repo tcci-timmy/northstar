@@ -12,6 +12,7 @@ import "./runtime/redaction.test.ts";
 import "./runtime/credential-provider.test.ts";
 import "./runtime/events-effects-policy.test.ts";
 import "./runtime/watch.test.ts";
+import "./runtime/watch-lock.test.ts";
 import "./runtime/store.test.ts";
 import "./runtime/engine-cycle.test.ts";
 import "./runtime/repair-inspect.test.ts";

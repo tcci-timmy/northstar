@@ -20,7 +20,7 @@ const now = "2026-05-29T03:00:00.000Z";
 const lease = createOwnerLease({
   lease_id: "lease-1",
   root_session_id: "root-1",
-  role: "issue_worker",
+  role: "implementation_agent",
   now,
   ttl_seconds: 180,
 });
@@ -89,7 +89,7 @@ const transitionCases = [
       lifecycle_state: "running",
       owner_lease: lease,
       stage_cursor: "implementation",
-      child_runs: [{ child_run_id: "child-1", lease_id: "lease-1", role: "issue_worker", status: "running", session_id: "s1", started_at: now, last_seen_at: now }],
+      child_runs: [{ child_run_id: "child-1", lease_id: "lease-1", role: "implementation_agent", status: "running", session_id: "s1", started_at: now, last_seen_at: now }],
     }),
     events: [{ type: "child_artifact", child_run_id: "child-1", status: "succeeded", artifact_history_id: 10, at: now }],
     expectedLifecycle: "verifying",
@@ -122,13 +122,13 @@ const transitionCases = [
   },
   {
     name: "release merge success completes issue",
-    snapshot: newIssueSnapshot("13", { lifecycle_state: "release_pending", owner_lease: { ...lease, role: "release_worker" }, stage_cursor: "release" }),
+    snapshot: newIssueSnapshot("13", { lifecycle_state: "release_pending", owner_lease: { ...lease, role: "release_agent" }, stage_cursor: "release" }),
     events: [{ type: "release_result", status: "success", pr_merged: true, at: now }],
     expectedLifecycle: "completed",
   },
   {
     name: "release success without merge confirmation is rejected",
-    snapshot: newIssueSnapshot("14", { lifecycle_state: "release_pending", owner_lease: { ...lease, role: "release_worker" }, stage_cursor: "release" }),
+    snapshot: newIssueSnapshot("14", { lifecycle_state: "release_pending", owner_lease: { ...lease, role: "release_agent" }, stage_cursor: "release" }),
     events: [{ type: "release_result", status: "success", pr_merged: false, at: now }],
     expectedLifecycle: "release_pending",
     expectedMessage: "release_merge_not_confirmed",
@@ -199,7 +199,7 @@ const transitionCases = [
     name: "verified issue enters release pending with release owner lease",
     snapshot: newIssueSnapshot("21c", {
       lifecycle_state: "verified",
-      owner_lease: { ...lease, role: "release_worker" },
+      owner_lease: { ...lease, role: "release_agent" },
       stage_cursor: "release",
     }),
     events: [{ type: "start_release", at: now }],
@@ -214,17 +214,16 @@ const transitionCases = [
     expectedLifecycle: "completed",
   },
   {
-    name: "verification retryable fail returns to implementation",
+    name: "verification retryable gate result without fail transition stays verifying",
     snapshot: newIssueSnapshot("23", { lifecycle_state: "verifying", owner_lease: lease, stage_cursor: "verification" }),
     events: [{ type: "gate_result", status: "fail_retryable", at: now }],
-    expectedLifecycle: "running",
-    expectedStage: "implementation",
+    expectedLifecycle: "verifying",
   },
   {
-    name: "verification terminal fail moves failed",
+    name: "verification terminal gate result without fail transition stays verifying",
     snapshot: newIssueSnapshot("24", { lifecycle_state: "verifying", owner_lease: lease, stage_cursor: "verification" }),
     events: [{ type: "gate_result", status: "fail_terminal", at: now }],
-    expectedLifecycle: "failed",
+    expectedLifecycle: "verifying",
   },
   {
     name: "operator quarantine moves active issue to quarantined",
@@ -279,7 +278,7 @@ test("child run binding explicitly records root session, lease, and stage role",
     child_run_id: "child-binding-1",
     lease_id: "lease-1",
     root_session_id: "root-1",
-    role: "issue_worker",
+    role: "implementation_agent",
     status: "running",
     session_id: "child-session-binding-1",
     started_at: now,
@@ -323,7 +322,7 @@ test("child artifact submission records artifact history id on the child run", (
         child_run_id: "child-1",
         lease_id: "lease-1",
         root_session_id: "root-1",
-        role: "issue_worker",
+        role: "implementation_agent",
         status: "running",
         session_id: "child-session-1",
         started_at: now,
@@ -346,7 +345,7 @@ test("invalid child artifact records rejection and raises exception", () => {
         child_run_id: "child-1",
         lease_id: "lease-1",
         root_session_id: "root-1",
-        role: "issue_worker",
+        role: "implementation_agent",
         status: "running",
         session_id: "session-1",
         started_at: now,
@@ -357,7 +356,7 @@ test("invalid child artifact records rejection and raises exception", () => {
     [{
       type: "child_artifact",
       child_run_id: "child-1",
-      role: "issue_worker",
+      role: "implementation_agent",
       artifact_kind: "worker_result",
       status: "succeeded",
       artifact_history_id: 999,
@@ -390,7 +389,7 @@ test("child artifact validation keeps runtime envelope fields canonical over wor
         child_run_id: "child-1",
         lease_id: "lease-1",
         root_session_id: "root-1",
-        role: "issue_worker",
+        role: "implementation_agent",
         status: "running",
         session_id: "session-1",
         started_at: now,
@@ -401,7 +400,7 @@ test("child artifact validation keeps runtime envelope fields canonical over wor
     [{
       type: "child_artifact",
       child_run_id: "child-1",
-      role: "issue_worker",
+      role: "implementation_agent",
       artifact_kind: "worker_result",
       status: "succeeded",
       artifact_history_id: 1000,
@@ -443,7 +442,7 @@ test("child artifact validation rejects explicit payload issue mismatch", () => 
           child_run_id: "child-42",
           lease_id: "lease-42",
           root_session_id: "root-42",
-          role: "issue_worker",
+          role: "implementation_agent",
           status: "running",
           session_id: "session-42",
           started_at: now,
@@ -455,7 +454,7 @@ test("child artifact validation rejects explicit payload issue mismatch", () => 
     [{
       type: "child_artifact",
       child_run_id: "child-42",
-      role: "issue_worker",
+      role: "implementation_agent",
       artifact_kind: "worker_result",
       status: "succeeded",
       artifact_history_id: 1042,
@@ -466,7 +465,7 @@ test("child artifact validation rejects explicit payload issue mismatch", () => 
         schema_version: "1.0",
         artifact_kind: "worker_result",
         issue_number: 99,
-        role: "issue_worker",
+        role: "implementation_agent",
         status: "success",
         observed_at: now,
         summary: "wrong issue",
@@ -502,7 +501,7 @@ test("external closed GitHub issue becomes cancelled terminal runtime", () => {
         child_run_id: "child-1",
         lease_id: "lease-1",
         root_session_id: "root-1",
-        role: "issue_worker",
+        role: "implementation_agent",
         status: "running",
         session_id: "session-1",
         started_at: now,
@@ -578,13 +577,13 @@ test("domain workflow advances by canonical child artifacts without coding role 
 test("retryable verification failure raises exception instead of immediate stage retry", () => {
   const snapshot = newIssueSnapshot("retry-budget-1", {
     lifecycle_state: "verifying",
-    owner_lease: { ...lease, role: "pr_verifier" },
+    owner_lease: { ...lease, role: "verifier_agent" },
     stage_cursor: "verification",
     child_runs: [{
       child_run_id: "verify-child-1",
       lease_id: "lease-1",
       root_session_id: "root-1",
-      role: "pr_verifier",
+      role: "verifier_agent",
       status: "running",
       session_id: "verify-session-1",
       started_at: now,
@@ -608,7 +607,7 @@ test("retryable verification failure raises exception instead of immediate stage
 test("retryable verification failure increments exception attempts across repeated raises", () => {
   const snapshot = newIssueSnapshot("retry-budget-2", {
     lifecycle_state: "verifying",
-    owner_lease: { ...lease, role: "pr_verifier" },
+    owner_lease: { ...lease, role: "verifier_agent" },
     stage_cursor: "verification",
     runtime_context_json: {
       exception: {
@@ -620,7 +619,7 @@ test("retryable verification failure increments exception attempts across repeat
       child_run_id: "verify-child-2",
       lease_id: "lease-1",
       root_session_id: "root-1",
-      role: "pr_verifier",
+      role: "verifier_agent",
       status: "running",
       session_id: "verify-session-2",
       started_at: now,
@@ -690,7 +689,7 @@ test("validated child artifacts derive issue number from intake packet for prefi
     owner_lease: createOwnerLease({
       lease_id: "lease-prefixed-1",
       root_session_id: "root-prefixed-1",
-      role: "issue_worker",
+      role: "implementation_agent",
       now,
       ttl_seconds: 180,
     }),
@@ -701,7 +700,7 @@ test("validated child artifacts derive issue number from intake packet for prefi
         child_run_id: "child-prefixed-1",
         lease_id: "lease-prefixed-1",
         root_session_id: "root-prefixed-1",
-        role: "issue_worker",
+        role: "implementation_agent",
         status: "running",
         session_id: "session-prefixed-1",
         started_at: now,
@@ -744,7 +743,7 @@ test("verified issue can acquire release owner lease without leaving verified", 
   const releaseLease = createOwnerLease({
     lease_id: "release-lease-1",
     root_session_id: "release-root-1",
-    role: "release_worker",
+    role: "release_agent",
     now,
     ttl_seconds: 180,
   });
@@ -752,7 +751,7 @@ test("verified issue can acquire release owner lease without leaving verified", 
   const result = applyRuntimeEvents(snapshot, workflow, [{ type: "claim_owner_lease", lease: releaseLease }]);
 
   assert.equal(result.snapshot.lifecycle_state, "verified");
-  assert.equal(result.snapshot.runtime_context_json.owner_lease?.role, "release_worker");
+  assert.equal(result.snapshot.runtime_context_json.owner_lease?.role, "release_agent");
   assert.equal(result.history.at(-1)?.event_type, "owner_lease_acquired");
 });
 
@@ -766,7 +765,7 @@ test("terminal lifecycle clears active runtime ownership and resolves running ch
       child_run_id: "child-1",
       lease_id: "lease-1",
       root_session_id: "root-1",
-      role: "issue_worker",
+      role: "implementation_agent",
       status: "running",
       session_id: "session-1",
       started_at: now,
@@ -799,7 +798,7 @@ test("release result records successful sync worktree refresh audit after comple
   const result = applyRuntimeEvents(
     newIssueSnapshot("sync-worktree-success-1", {
       lifecycle_state: "release_pending",
-      owner_lease: { ...lease, role: "release_worker" },
+      owner_lease: { ...lease, role: "release_agent" },
       stage_cursor: "release",
     }),
     workflow,
@@ -867,7 +866,7 @@ test("release result records failed sync worktree refresh as recoverable audit w
   const result = applyRuntimeEvents(
     newIssueSnapshot("sync-worktree-failed-1", {
       lifecycle_state: "release_pending",
-      owner_lease: { ...lease, role: "release_worker" },
+      owner_lease: { ...lease, role: "release_agent" },
       stage_cursor: "release",
     }),
     workflow,
@@ -944,7 +943,7 @@ test("release result records skipped sync worktree refresh audit after completio
   const result = applyRuntimeEvents(
     newIssueSnapshot("sync-worktree-skipped-1", {
       lifecycle_state: "release_pending",
-      owner_lease: { ...lease, role: "release_worker" },
+      owner_lease: { ...lease, role: "release_agent" },
       stage_cursor: "release",
     }),
     workflow,

@@ -91,6 +91,22 @@ export function releaseActiveRuntimeOwnership(
   }
 
   next.lifecycle_state = nextLifecycle;
+  if (nextLifecycle === "exception") {
+    next.runtime_context_json.exception = {
+      id: `exc_repair_${Date.parse(input.now) || 0}`,
+      state: "pending_reconcile",
+      source_lifecycle: previousLifecycle,
+      source_stage: previousStage,
+      category: "runtime_invariant",
+      severity: "retryable",
+      retryable: true,
+      summary: input.reasonCode,
+      attempt_count: 1,
+      payload: input.details ?? {},
+      created_at: input.now,
+      last_reconciled_at: null,
+    };
+  }
   if (nextLifecycle === "ready") {
     delete next.runtime_context_json.stage_cursor;
   }
@@ -115,8 +131,8 @@ export function releaseActiveRuntimeOwnership(
 }
 
 function lifecycleAfterOwnershipRelease(previousLifecycle: LifecycleState): LifecycleState {
-  if (previousLifecycle === "release_pending") {
-    return "verified";
+  if (["claimed", "running", "verifying", "release_pending"].includes(previousLifecycle)) {
+    return "exception";
   }
   return "ready";
 }

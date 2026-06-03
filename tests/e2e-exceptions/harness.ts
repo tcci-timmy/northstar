@@ -121,7 +121,7 @@ export class ExceptionE2EHarness {
     return this.store.listHistory(issueId);
   }
 
-  ownerLease(issueId: string, role = "issue_worker", ttlSeconds = 180): OwnerLease {
+  ownerLease(issueId: string, role = "implementation_agent", ttlSeconds = 180): OwnerLease {
     return createOwnerLease({
       lease_id: `lease-${issueId}-${role}`,
       root_session_id: `root-${issueId}-${role}`,
@@ -140,34 +140,42 @@ export class ExceptionE2EHarness {
       lifecycleState: "running",
       stageCursor: "implementation",
     });
-    const quarantinedMissing = this.repair(missingLease.issue_id);
-    if (quarantinedMissing.lifecycle_state !== "quarantined") {
-      throw new Error(`EX-01 expected quarantined, got ${quarantinedMissing.lifecycle_state}`);
+    const recoveredMissing = this.repair(missingLease.issue_id);
+    if (recoveredMissing.lifecycle_state !== "exception") {
+      throw new Error(`EX-01 expected exception, got ${recoveredMissing.lifecycle_state}`);
     }
-    this.metrics.exception_e2e_quarantined_cases += 1;
+    this.metrics.exception_e2e_recovery_cases += 1;
     this.cover("EX-01");
 
     const expiredLease = this.seedIssue({
       issueId: "local:2002",
       lifecycleState: "running",
       stageCursor: "implementation",
-      ownerLease: this.ownerLease("expired", "issue_worker", -60),
+      ownerLease: this.ownerLease("expired", "implementation_agent", -60),
     });
-    const quarantinedExpired = this.repair(expiredLease.issue_id);
-    if (quarantinedExpired.lifecycle_state !== "quarantined") {
-      throw new Error(`EX-02 expected quarantined, got ${quarantinedExpired.lifecycle_state}`);
+    const recoveredExpired = this.repair(expiredLease.issue_id);
+    if (recoveredExpired.lifecycle_state !== "exception") {
+      throw new Error(`EX-02 expected exception, got ${recoveredExpired.lifecycle_state}`);
     }
-    this.metrics.exception_e2e_quarantined_cases += 1;
+    this.metrics.exception_e2e_recovery_cases += 1;
     this.cover("EX-02");
 
-    const rejectedNoLease = this.apply(quarantinedMissing.issue_id, workflow, [{ type: "resume_quarantined" }]);
+    const quarantinedForResume = this.seedIssue({
+      issueId: "local:2005",
+      lifecycleState: "quarantined",
+      stageCursor: "implementation",
+    });
+    this.metrics.exception_e2e_quarantined_cases += 1;
+
+    const rejectedNoLease = this.apply(quarantinedForResume.issue_id, workflow, [{ type: "resume_quarantined" }]);
     if (rejectedNoLease.lifecycle_state !== "quarantined") {
       throw new Error("EX-03 resume without lease advanced lifecycle");
     }
+    this.metrics.exception_e2e_quarantined_cases += 1;
     this.metrics.exception_e2e_resume_rejections += 1;
     this.cover("EX-03");
 
-    const resumedWithLease = this.apply(quarantinedMissing.issue_id, workflow, [{
+    const resumedWithLease = this.apply(quarantinedForResume.issue_id, workflow, [{
       type: "resume_quarantined",
       lease: this.ownerLease("resume-new"),
     }]);
@@ -223,8 +231,8 @@ export class ExceptionE2EHarness {
       artifact_history_id: this.history(retryable.issue.issue_id).length + 1,
       at: now,
     }]);
-    if (retryableResult.lifecycle_state !== "running") {
-      throw new Error("EX-07 retryable child failure should remain running");
+    if (retryableResult.lifecycle_state !== "exception") {
+      throw new Error("EX-07 retryable child failure should enter exception lifecycle");
     }
     this.metrics.exception_e2e_retryable_failures += 1;
     this.cover("EX-07");
@@ -237,8 +245,8 @@ export class ExceptionE2EHarness {
       artifact_history_id: this.history(terminal.issue.issue_id).length + 1,
       at: now,
     }]);
-    if (terminalResult.lifecycle_state !== "failed") {
-      throw new Error("EX-08 terminal child failure should fail issue");
+    if (terminalResult.lifecycle_state !== "exception") {
+      throw new Error("EX-08 terminal child failure should enter exception lifecycle");
     }
     this.metrics.exception_e2e_failed_cases += 1;
     this.metrics.exception_e2e_terminal_failures += 1;
@@ -254,7 +262,7 @@ export class ExceptionE2EHarness {
       at: now,
       artifact_kind: "worker_result",
       schema_version: "1.0",
-      role: "issue_worker",
+      role: "implementation_agent",
       summary: "missing changed_files",
       retryable: false,
       payload: {
@@ -264,8 +272,8 @@ export class ExceptionE2EHarness {
         self_check_summary: "invalid artifact missing changed_files",
       },
     }]);
-    if (rejected.lifecycle_state !== invalidBefore || !this.history(invalid.issue.issue_id).some((row) => row.event_type === "artifact_rejected")) {
-      throw new Error("EX-09 invalid artifact should reject without advancing lifecycle");
+    if (rejected.lifecycle_state !== "exception" || !this.history(invalid.issue.issue_id).some((row) => row.event_type === "artifact_rejected")) {
+      throw new Error("EX-09 invalid artifact should reject and enter exception lifecycle");
     }
     this.metrics.exception_e2e_artifact_rejections += 1;
     this.cover("EX-09");
@@ -276,8 +284,8 @@ export class ExceptionE2EHarness {
       status: "fail_retryable",
       at: now,
     }]);
-    if (verifyRetryResult.lifecycle_state !== "running" || verifyRetryResult.runtime_context_json.stage_cursor !== "implementation") {
-      throw new Error("EX-10 verification retry should return to implementation");
+    if (verifyRetryResult.lifecycle_state !== "verifying" || verifyRetryResult.runtime_context_json.stage_cursor !== "verification") {
+      throw new Error("EX-10 verification retry gate should remain at verification without fail transition");
     }
     this.metrics.exception_e2e_retryable_failures += 1;
     this.cover("EX-10");
@@ -288,8 +296,8 @@ export class ExceptionE2EHarness {
       status: "fail_terminal",
       at: now,
     }]);
-    if (verifyTerminalResult.lifecycle_state !== "failed") {
-      throw new Error("EX-11 verification terminal fail should fail issue");
+    if (verifyTerminalResult.lifecycle_state !== "verifying") {
+      throw new Error("EX-11 verification terminal gate should remain at verification without fail transition");
     }
     this.metrics.exception_e2e_failed_cases += 1;
     this.metrics.exception_e2e_terminal_failures += 1;
@@ -367,17 +375,18 @@ export class ExceptionE2EHarness {
     this.issueSequence += 1;
     const workflow = this.workflow();
     const issueId = `local:${this.issueSequence}`;
+    const stageRole = stageCursor === "verification" ? "verifier_agent" : "implementation_agent";
     const issue = this.seedIssue({
       issueId,
       lifecycleState: stageCursor === "verification" ? "verifying" : "running",
       stageCursor,
-      ownerLease: this.ownerLease(issueId),
+      ownerLease: this.ownerLease(issueId, stageRole),
     });
     const childRun = {
       child_run_id: `child-${issue.issue_id}`,
-      lease_id: `lease-${issue.issue_id}-issue_worker`,
-      root_session_id: `root-${issue.issue_id}-issue_worker`,
-      role: "issue_worker",
+      lease_id: `lease-${issue.issue_id}-${stageRole}`,
+      root_session_id: `root-${issue.issue_id}-${stageRole}`,
+      role: stageRole,
       status: "running" as const,
       session_id: `session-${issue.issue_id}`,
       started_at: now,

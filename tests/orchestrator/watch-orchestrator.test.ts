@@ -850,14 +850,14 @@ test("reconcile treats verifier artifact ingestion failure as retryable without 
     const snapshot = store.getIssue("github:59");
     const history = store.listHistory("github:59");
 
-    assert.equal(result.issue.lifecycle_state, "ready");
-    assert.equal(snapshot.lifecycle_state, "ready");
+    assert.equal(result.issue.lifecycle_state, "exception");
+    assert.equal(snapshot.lifecycle_state, "exception");
     assert.equal(snapshot.runtime_context_json.last_error, "browser acceptance requires a structured verifier evidence artifact");
     assert.equal(snapshot.runtime_context_json.blocked_by, undefined);
     assert.equal(snapshot.runtime_context_json.runtime_recovery?.reason_code, "artifact_rejected_retryable");
     assert.equal(history.some((entry) => entry.event_type === "verifier_artifact_rejected"), true);
-    assert.equal(projectSyncs.at(-1)?.lifecycleState, "ready");
-    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Todo");
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "exception");
+    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Blocked");
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
@@ -883,8 +883,8 @@ test("reconcile treats typed artifact validation failures as retryable issue rec
     const result = await orchestrator.reconcileIssue({ issueId: "github:60" });
     const snapshot = store.getIssue("github:60");
 
-    assert.equal(result.issue.lifecycle_state, "ready");
-    assert.equal(snapshot.lifecycle_state, "ready");
+    assert.equal(result.issue.lifecycle_state, "exception");
+    assert.equal(snapshot.lifecycle_state, "exception");
     assert.equal(snapshot.runtime_context_json.blocked_by, undefined);
     assert.equal(snapshot.runtime_context_json.runtime_recovery?.reason_code, "artifact_rejected_retryable");
     assert.equal(store.listHistory("github:60").some((entry) => entry.event_type === "verifier_artifact_rejected"), true);
@@ -926,16 +926,16 @@ test("reconcile preserves PR metadata when verifier artifact validation fails af
     const snapshot = store.getIssue("github:61");
     const history = store.listHistory("github:61");
 
-    assert.equal(result.issue.lifecycle_state, "ready");
-    assert.equal(snapshot.lifecycle_state, "ready");
+    assert.equal(result.issue.lifecycle_state, "exception");
+    assert.equal(snapshot.lifecycle_state, "exception");
     assert.equal((snapshot.runtime_context_json.pr as { prNumber?: number }).prNumber, 41);
     assert.equal((snapshot.runtime_context_json.pr as { prUrl?: string }).prUrl, "https://github.test/owner/repo/pull/41");
     assert.equal((snapshot.runtime_context_json.pr as { commitSha?: string }).commitSha, "head-41");
     assert.equal(history.some((entry) => entry.event_type === "pull_request_recorded"), true);
     assert.equal(history.some((entry) => entry.event_type === "verifier_artifact_rejected"), true);
-    assert.equal(projectSyncs.at(-1)?.lifecycleState, "ready");
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "exception");
     assert.equal(projectSyncs.at(-1)?.fields?.["PR URL"], "https://github.test/owner/repo/pull/41");
-    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Todo");
+    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Blocked");
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
@@ -1810,10 +1810,10 @@ test("run cycle releases expired active owner lease before worker reconciliation
     const snapshot = store.getIssue("github:50");
     const history = store.listHistory("github:50");
 
-    assert.equal(snapshot.lifecycle_state, "ready");
+    assert.equal(snapshot.lifecycle_state, "quarantined");
     assert.equal(snapshot.current_session_id, undefined);
     assert.equal(snapshot.runtime_context_json.owner_lease, undefined);
-    assert.equal(snapshot.runtime_context_json.stage_cursor, undefined);
+    assert.equal(snapshot.runtime_context_json.stage_cursor, "implementation");
     assert.equal(snapshot.runtime_context_json.child_runs?.[0]?.status, "lost");
     assert.equal(cycle.effectsStarted, 0);
     assert.equal(history.some((entry) =>
@@ -1823,8 +1823,8 @@ test("run cycle releases expired active owner lease before worker reconciliation
       Array.isArray(entry.payload.violations) &&
       entry.payload.violations.includes("active_issue_expired_owner_lease")
     ), true);
-    assert.equal(projectSyncs.at(-1)?.lifecycleState, "ready");
-    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Todo");
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "quarantined");
+    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Blocked");
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
@@ -1864,7 +1864,7 @@ test("run cycle releases running issue missing expected child run", async () => 
     const repaired = store.getIssue("github:60");
     const history = store.listHistory("github:60");
 
-    assert.equal(repaired.lifecycle_state, "ready");
+    assert.equal(repaired.lifecycle_state, "quarantined");
     assert.equal(repaired.runtime_context_json.owner_lease, undefined);
     assert.equal(repaired.current_session_id, undefined);
     assert.equal(cycle.effectsStarted, 0);
@@ -1873,7 +1873,7 @@ test("run cycle releases running issue missing expected child run", async () => 
       entry.payload.action === "release_active_runtime_ownership" &&
       entry.payload.reason_code === "active_issue_missing_child_run"
     ), true);
-    assert.equal(projectSyncs.at(-1)?.lifecycleState, "ready");
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "quarantined");
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
@@ -1960,7 +1960,7 @@ test("run cycle releases running issue when host root session is missing", async
     const repaired = store.getIssue("github:80");
     const history = store.listHistory("github:80");
 
-    assert.equal(repaired.lifecycle_state, "ready");
+    assert.equal(repaired.lifecycle_state, "quarantined");
     assert.equal(repaired.runtime_context_json.owner_lease, undefined);
     assert.equal(repaired.current_session_id, undefined);
     assert.equal(repaired.runtime_context_json.child_runs?.[0]?.status, "lost");
@@ -2007,7 +2007,7 @@ test("run cycle releases running issue when expected child process is missing", 
     const repaired = store.getIssue("github:81");
     const history = store.listHistory("github:81");
 
-    assert.equal(repaired.lifecycle_state, "ready");
+    assert.equal(repaired.lifecycle_state, "quarantined");
     assert.equal(repaired.runtime_context_json.owner_lease, undefined);
     assert.equal(repaired.current_session_id, undefined);
     assert.equal(repaired.runtime_context_json.child_runs?.[0]?.status, "lost");

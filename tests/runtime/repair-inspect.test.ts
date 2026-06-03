@@ -15,10 +15,10 @@ const lease = createOwnerLease({
 });
 const workflow = loadWorkflow("tests/fixtures/workflows/issue-to-pr-release.yaml");
 
-test("repair releases active issue without valid owner lease back to ready", () => {
+test("repair releases active issue without valid owner lease into exception", () => {
   const repaired = repairSnapshot(newIssueSnapshot("repair-1", { lifecycle_state: "running" }), now);
 
-  assert.equal(repaired.snapshot.lifecycle_state, "ready");
+  assert.equal(repaired.snapshot.lifecycle_state, "exception");
   assert.equal(repaired.history[0].event_type, "admin_action");
   assert.equal(repaired.history[0].payload.action, "release_active_runtime_ownership");
 });
@@ -38,6 +38,40 @@ test("runtime ownership release removes only host liveness blocker", () => {
   });
 
   assert.deepEqual(released.snapshot.runtime_context_json.blocked_by, ["dependency:39:quarantined"]);
+});
+
+test("runtime ownership release clears singleton host blocker and stage cursor on ready recovery", () => {
+  const released = releaseActiveRuntimeOwnership(newIssueSnapshot("repair-host-blocker-2", {
+    lifecycle_state: "failed",
+    stage_cursor: "verification",
+    current_session_id: "root-2",
+    owner_lease: lease,
+    runtime_context_json: {
+      blocked_by: ["host_liveness"],
+      last_error: "host liveness lost",
+    },
+  }), workflow, {
+    now,
+    reasonCode: "host_liveness_lost",
+  });
+
+  assert.equal(released.snapshot.lifecycle_state, "ready");
+  assert.equal(released.snapshot.runtime_context_json.blocked_by, undefined);
+  assert.equal(released.snapshot.runtime_context_json.stage_cursor, undefined);
+});
+
+test("runtime ownership release removes empty blocked list", () => {
+  const released = releaseActiveRuntimeOwnership(newIssueSnapshot("repair-host-blocker-3", {
+    lifecycle_state: "failed",
+    runtime_context_json: {
+      blocked_by: [],
+    },
+  }), workflow, {
+    now,
+    reasonCode: "host_liveness_lost",
+  });
+
+  assert.equal(released.snapshot.runtime_context_json.blocked_by, undefined);
 });
 
 test("repair clears terminal stale session projections", () => {
@@ -137,7 +171,7 @@ test("vocab1 issue 35 style repair does not oscillate over three cycles", () => 
     states.push(snapshot.lifecycle_state);
   }
 
-  assert.deepEqual(states, ["ready", "ready", "ready"]);
+  assert.deepEqual(states, ["exception", "exception", "exception"]);
 });
 
 test("vocab1 issue 64 style release/local-sync failure preserves completed", () => {
@@ -153,7 +187,7 @@ test("vocab1 issue 64 style release/local-sync failure preserves completed", () 
   assert.equal(repaired.snapshot.lifecycle_state, "completed");
 });
 
-test("repair releases running issue missing expected child run back to ready", () => {
+test("repair releases running issue missing expected child run into exception", () => {
   const repaired = repairSnapshot(newIssueSnapshot("repair-missing-child-1", {
     lifecycle_state: "running",
     current_session_id: "root-missing",
@@ -162,7 +196,7 @@ test("repair releases running issue missing expected child run back to ready", (
     child_runs: [],
   }), now, workflow);
 
-  assert.equal(repaired.snapshot.lifecycle_state, "ready");
+  assert.equal(repaired.snapshot.lifecycle_state, "exception");
   assert.equal(repaired.snapshot.runtime_context_json.owner_lease, undefined);
   assert.equal(repaired.snapshot.current_session_id, undefined);
   assert.equal(
@@ -192,7 +226,7 @@ test("repair releases running issue with wrong stage child and marks stale child
     }],
   }), now, workflow);
 
-  assert.equal(repaired.snapshot.lifecycle_state, "ready");
+  assert.equal(repaired.snapshot.lifecycle_state, "exception");
   assert.equal(repaired.snapshot.runtime_context_json.child_runs?.[0]?.status, "lost");
   assert.equal(
     repaired.history.some((entry) =>
@@ -203,7 +237,7 @@ test("repair releases running issue with wrong stage child and marks stale child
   );
 });
 
-test("repair releases stale release owner back to verified for release retry", () => {
+test("repair releases stale release owner into exception for policy-driven retry", () => {
   const repaired = repairSnapshot(newIssueSnapshot("repair-release-owner-1", {
     lifecycle_state: "release_pending",
     current_session_id: "root-release",
@@ -227,7 +261,7 @@ test("repair releases stale release owner back to verified for release retry", (
     }],
   }), now, workflow);
 
-  assert.equal(repaired.snapshot.lifecycle_state, "verified");
+  assert.equal(repaired.snapshot.lifecycle_state, "exception");
   assert.equal(repaired.snapshot.runtime_context_json.stage_cursor, "release");
   assert.equal(repaired.snapshot.runtime_context_json.owner_lease, undefined);
   assert.equal(repaired.snapshot.current_session_id, undefined);
@@ -250,4 +284,38 @@ test("inspect separates lifecycle, lease, child runs, and projection sync", () =
   assert.match(report, /root=root-1/);
   assert.match(report, /Projection Sync/);
   assert.match(report, /Invariant Violations/);
+});
+
+test("inspect renders none sections when child runs and projections are absent", () => {
+  const report = inspectSnapshot(newIssueSnapshot("inspect-empty", {
+    lifecycle_state: "ready",
+  }), now);
+
+  assert.match(report, /Child Runs\n  none/);
+  assert.match(report, /Projection Sync\n  none/);
+  assert.match(report, /Invariant Violations\n  none/);
+});
+
+test("inspect reports unknown child root and redacts projection secrets", () => {
+  const secret = "ghp_1234567890ABCDEFGHIJ";
+  const report = inspectSnapshot(newIssueSnapshot("inspect-redaction", {
+    lifecycle_state: "running",
+    child_runs: [{
+      child_run_id: "child-unknown",
+      lease_id: "other-lease",
+      role: "implementation_agent",
+      status: "running",
+      session_id: "session-unknown",
+      started_at: now,
+      last_seen_at: now,
+    }],
+    runtime_context_json: {
+      projection_sync: [{ projection_target: "label", status: "failed", last_error: `token ${secret}` }],
+    },
+  }), now);
+
+  assert.match(report, /child-unknown: implementation_agent running root=unknown/);
+  assert.match(report, /\[REDACTED\]/);
+  assert.doesNotMatch(report, new RegExp(secret));
+  assert.match(report, /Invariant Violations\n  active_issue_missing_owner_lease/);
 });

@@ -74,18 +74,18 @@ test("fake host start request includes configured role agent and skills", () => 
   assert.deepEqual(host.capabilities(), ["root-session", "background-child", "heartbeat"]);
   assert.deepEqual(host.startRootSession({
     issue_id: "issue-1",
-    role_name: "issue_worker",
-    role: roles.issue_worker,
+    role_name: "implementation_agent",
+    role: roles.implementation_agent,
   }), {
-    root_session_id: "fake-root-issue-1-issue_worker",
+    root_session_id: "fake-root-issue-1-implementation_agent",
   });
   assert.deepEqual(host.recordHeartbeat("lease-1"), { status: "recorded" });
   const child = host.startBackgroundChild({
     issue_id: "issue-1",
     lease_id: "lease-1",
     root_session_id: "root-1",
-    role_name: "issue_worker",
-    role: roles.issue_worker,
+    role_name: "implementation_agent",
+    role: roles.implementation_agent,
   });
 
   assert.equal(child.root_session_id, "root-1");
@@ -124,13 +124,13 @@ test("opencode adapter is SDK-first and passes full configured role payload", ()
   });
 
   assert.deepEqual(adapter.capabilities(), ["sdk", "root-session", "background-child", "heartbeat"]);
-  assert.equal(adapter.startRootSession({ issue_id: "issue-1", role_name: "issue_worker", role: roles.issue_worker }).root_session_id, "opencode-root-1");
+  assert.equal(adapter.startRootSession({ issue_id: "issue-1", role_name: "implementation_agent", role: roles.implementation_agent }).root_session_id, "opencode-root-1");
   assert.deepEqual(adapter.startBackgroundChild({
     issue_id: "issue-1",
     lease_id: "lease-1",
     root_session_id: "opencode-root-1",
-    role_name: "issue_worker",
-    role: roles.issue_worker,
+    role_name: "implementation_agent",
+    role: roles.implementation_agent,
   }), {
     child_run_id: "opencode-child-1",
     root_session_id: "opencode-root-1",
@@ -145,7 +145,7 @@ test("opencode adapter is SDK-first and passes full configured role payload", ()
   assert.equal(adapter.readRootStatus("opencode-root-1").status, "live");
   assert.equal(adapter.readChildStatus("opencode-child-1").status, "running");
   assert.equal(adapter.resumeHint("opencode-root-1"), "opencode resume opencode-root-1");
-  assert.deepEqual((observed.child as { role: unknown }).role, roles.issue_worker);
+  assert.deepEqual((observed.child as { role: unknown }).role, roles.implementation_agent);
 });
 
 test("codex adapter is SDK-first and passes full configured role payload", () => {
@@ -175,13 +175,13 @@ test("codex adapter is SDK-first and passes full configured role payload", () =>
   });
 
   assert.deepEqual(adapter.capabilities(), ["sdk", "root-session", "background-child", "heartbeat"]);
-  assert.equal(adapter.startRootSession({ issue_id: "issue-1", role_name: "issue_worker", role: roles.issue_worker }).root_session_id, "codex-root-1");
+  assert.equal(adapter.startRootSession({ issue_id: "issue-1", role_name: "implementation_agent", role: roles.implementation_agent }).root_session_id, "codex-root-1");
   assert.deepEqual(adapter.startBackgroundChild({
     issue_id: "issue-1",
     lease_id: "lease-1",
     root_session_id: "codex-root-1",
-    role_name: "issue_worker",
-    role: roles.issue_worker,
+    role_name: "implementation_agent",
+    role: roles.implementation_agent,
   }), {
     child_run_id: "codex-child-1",
     root_session_id: "codex-root-1",
@@ -196,7 +196,7 @@ test("codex adapter is SDK-first and passes full configured role payload", () =>
   assert.equal(adapter.readRootStatus("codex-root-1").status, "live");
   assert.equal(adapter.readChildStatus("codex-child-1").status, "running");
   assert.equal(adapter.resumeHint("codex-root-1"), "codex resume codex-root-1");
-  assert.deepEqual((observed.child as { role: unknown }).role, roles.issue_worker);
+  assert.deepEqual((observed.child as { role: unknown }).role, roles.implementation_agent);
 });
 
 test("host SDK loaders pin concrete package names behind dynamic import boundaries", () => {

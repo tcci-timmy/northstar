@@ -1001,15 +1001,6 @@ function childTarget(stage: ReturnType<typeof currentStage>, status: string): st
   if (status === "succeeded") {
     return stage.on_success ?? stage.on_pass;
   }
-  if (status === "blocked") {
-    return stage.on_blocked;
-  }
-  if (status === "failed_retryable") {
-    return stage.on_failed_retryable ?? stage.on_fail_retryable;
-  }
-  if (status === "failed_terminal") {
-    return stage.on_failed_terminal ?? stage.on_fail_terminal;
-  }
   return undefined;
 }
 

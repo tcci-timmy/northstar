@@ -124,7 +124,6 @@ export async function createProductionDependencies(input: {
       host,
       metrics: softwareMetrics,
       baseBranch: input.config.git.baseBranch,
-      worktree,
     }),
   });
 

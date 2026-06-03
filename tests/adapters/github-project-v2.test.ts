@@ -17,6 +17,7 @@ test("exports viewer status mapping for every Northstar lifecycle state", () => 
     release_pending: "Releasing",
     completed: "Done",
     cancelled: "Cancelled",
+    exception: "Blocked",
     failed: "Failed",
     quarantined: "Blocked",
   });

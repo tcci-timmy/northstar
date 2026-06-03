@@ -19,6 +19,22 @@ test("suggested runtime source files exist", async () => {
   }
 });
 
+test("runtime specs and contracts document exception lifecycle and agent-owned release", async () => {
+  const claude = await readFile(join(repoRoot, "CLAUDE.md"), "utf8");
+  const runtimeSpec = await readFile(join(repoRoot, "docs/specs/2026-05-29-northstar-clean-slate-runtime-design.md"), "utf8");
+  const exceptionPolicySource = await readFile(join(repoRoot, "src/runtime/exception-policy.ts"), "utf8");
+  const contractSource = await readFile(join(repoRoot, "src/orchestrator/software-dev-contract.ts"), "utf8");
+
+  assert.match(
+    claude,
+    /ready, claimed, running, verifying, verified, release_pending, exception, completed, cancelled, failed, quarantined/,
+  );
+  assert.match(runtimeSpec, /release_result status=completed/);
+  assert.match(runtimeSpec, /release\.confirmed=true/);
+  assert.match(exceptionPolicySource, /resolveExceptionPolicy/);
+  assert.match(contractSource, /git_is_agent_owned/);
+});
+
 test("production source does not construct shell-chain runtime commands", async () => {
   const violations: string[] = [];
   for (const file of await listSourceFiles(join(repoRoot, "src"))) {
