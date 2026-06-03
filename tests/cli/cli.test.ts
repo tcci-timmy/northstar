@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { main } from "../../src/cli/entrypoint.ts";
@@ -126,6 +128,52 @@ test("watch command is part of the CLI surface", () => {
   const parsed = runNorthstarCli(["watch"]);
   assert.equal(parsed.command, "watch");
   assert.match(formatNorthstarHelp(), /northstar watch/);
+});
+
+test("planning commands are part of the CLI surface", () => {
+  for (const command of ["plan-grill", "plan-spec", "plan-implementation", "plan-issues"]) {
+    const parsed = runNorthstarCli([command, "--config", configPath]);
+    assert.equal(parsed.command, command);
+    assert.match(formatNorthstarHelp(), new RegExp(`northstar ${command}`));
+  }
+});
+
+test("planning commands read inputs and produce connected artifacts", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-plan-cli-"));
+  const briefPath = join(dir, "brief.md");
+  const answersPath = join(dir, "answers.md");
+  const specPath = join(dir, "spec.md");
+  const planPath = join(dir, "plan.md");
+  const output: string[] = [];
+  const originalLog = console.log;
+  console.log = (value?: unknown) => {
+    output.push(String(value ?? ""));
+  };
+
+  try {
+    await writeFile(briefPath, [
+      "# Todo Planning Workflow",
+      "Build a browser-verified daily planning workflow.",
+      "Acceptance Criteria:",
+      "- Users can add daily planning tasks.",
+      "Required Tests:",
+      "- npm test",
+    ].join("\n"));
+    await writeFile(answersPath, "Browser evidence is required.\n");
+
+    assert.equal(await main(["plan-grill", "--config", configPath, "--brief", briefPath, "--json"]), 0);
+    assert.equal(await main(["plan-spec", "--config", configPath, "--brief", briefPath, "--answers", answersPath, "--out", specPath]), 0);
+    assert.equal(await main(["plan-implementation", "--config", configPath, "--spec", specPath, "--out", planPath]), 0);
+    assert.equal(await main(["plan-issues", "--config", configPath, "--spec", specPath, "--plan", planPath, "--dry-run"]), 0);
+
+    assert.match(output.join("\n"), /planning_grill_questions_generated/);
+    assert.match(await readFile(specPath, "utf8"), /# Todo Planning Workflow Spec/);
+    assert.match(await readFile(planPath, "utf8"), /## Task 1:/);
+    assert.match(output.at(-1) ?? "", /"issueDrafts"/);
+  } finally {
+    console.log = originalLog;
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("watch help documents daemon e2e safe bounded flags", () => {

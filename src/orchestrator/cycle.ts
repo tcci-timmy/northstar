@@ -637,6 +637,27 @@ export function createProductionOrchestrator(options: {
       );
     },
 
+    async repairRuntime(input: { issueId?: string } = {}) {
+      const snapshots = input.issueId === undefined
+        ? options.store.listAllIssuesForTests()
+        : [options.store.getIssue(input.issueId)];
+      const repaired = await repairRuntimeInvariantsBeforeScheduling({
+        snapshots,
+        store: options.store,
+        workflow,
+        host: options.host,
+        observability: options.observability,
+        metrics: manual,
+        projectId: options.projectId,
+        now: options.now(),
+        progress: options.progress,
+      });
+      return {
+        repaired,
+        issues: snapshots.map((snapshot) => snapshot.issue_id),
+      };
+    },
+
     async retrySyncIssue(input: { issueId: string }) {
       const snapshot = options.store.getIssue(input.issueId);
       const issueProgressStatus = await syncIssueProgressRepair(

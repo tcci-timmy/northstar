@@ -65,10 +65,25 @@ export const northstarProjectViews = [
 
 export function projectSetupPlan({ mode, confirmed }) {
   const wantsMutation = mode === "existing" || mode === "create_new";
+  const fieldRepairPlan = northstarProjectFields.map((field) => ({
+    action: "ensure_field",
+    ...field,
+  }));
+  const viewRepairPlan = northstarProjectViews.map((view) => ({
+    action: "ensure_view",
+    ...view,
+  }));
 
   return {
     mode,
     canMutate: wantsMutation && confirmed === true,
+    fieldRepairPlan,
+    viewRepairPlan,
+    browserFallback: {
+      requiredWhenApiUnavailable: true,
+      verificationGate: "browser_verification",
+      instructions: "Use Chrome automation to create or verify Project fields and views when GitHub Project APIs cannot mutate views.",
+    },
     skill_project_setup_requires_confirmation: 1,
     skill_project_fields_defined: northstarProjectFields.length,
     skill_project_views_defined: northstarProjectViews.length,

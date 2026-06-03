@@ -50,6 +50,20 @@ test("northstar skill documents phase commands and aliases", async () => {
   assert.match(skill, /phase workflow first/i);
   assert.match(skill, /Guided auto/i);
   assert.match(skill, /aggressive recovery with guards/i);
+  for (const command of ["plan-grill", "plan-spec", "plan-implementation", "plan-issues"]) {
+    assert.match(skill, new RegExp(command));
+  }
+
+  for (const contract of [
+    "mattpocock:grill-me",
+    "mattpocock:grill-with-docs",
+    "mattpocock:to-prd",
+    "mattpocock:to-issues",
+    "superpowers:brainstorming",
+    "northstar:implementation-planning",
+  ]) {
+    assert.match(skill, new RegExp(contract.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  }
 });
 
 test("northstar skill defines an interactive ask-question workflow from init to completion", async () => {
@@ -106,6 +120,9 @@ test("northstar skill requires Chrome automation when Project view APIs are unav
   assert.match(skill, /use Chrome automation to operate the GitHub UI/);
   assert.match(skill, /Do not tell the user to create the views manually/);
   assert.match(skill, /Browser Verification Gate/);
+  assert.match(skill, /Project viewer setup uses `Northstar Lifecycle`, `Status`, `PR URL`, `Merge SHA`, `Current Stage`, `Last Error`, `Retry Count`, and `Blocked By`/);
+  assert.doesNotMatch(skill, /Northstar PR/);
+  assert.doesNotMatch(skill, /Northstar Merge SHA/);
 
   for (const expectedView of [
     "Northstar Board: board layout grouped by Status",

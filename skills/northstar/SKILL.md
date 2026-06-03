@@ -29,10 +29,17 @@ Common aliases:
 
 Planning aliases:
 
-- `/northstar-grill` maps to `/northstar-plan` grill mode.
-- `/northstar-to-spec` maps to `/northstar-plan` spec mode.
-- `/northstar-to-plan` maps to `/northstar-plan` implementation-plan mode.
-- `/northstar-to-issues` maps to `/northstar-plan` issue-table mode.
+- `/northstar-grill` maps to `/northstar-plan` grill mode and CLI `plan-grill --brief <path> --dry-run`.
+- `/northstar-to-spec` maps to `/northstar-plan` spec mode and CLI `plan-spec --brief <path> --answers <path> --out <spec>`.
+- `/northstar-to-plan` maps to `/northstar-plan` implementation-plan mode and CLI `plan-implementation --spec <path> --out <plan>`.
+- `/northstar-to-issues` maps to `/northstar-plan` issue-table mode and CLI `plan-issues --spec <path> --plan <path> --dry-run`.
+
+Planning content contracts:
+
+- `/northstar-grill` follows `mattpocock:grill-me`, `mattpocock:grill-with-docs`, and `superpowers:brainstorming`: ask exactly one question at a time, walk the decision tree branch-by-branch, inspect code/docs instead of asking when the answer is discoverable, and wait for user approval before moving to PRD/spec or implementation.
+- `/northstar-to-spec` follows `mattpocock:to-prd`: synthesize the already resolved context into a PRD/spec; do not interview the user again. The PRD/spec must include problem/objective, solution, numbered user stories, implementation decisions, testing decisions, out-of-scope items, major modules, and deep-module opportunities.
+- `/northstar-to-plan` follows `northstar:implementation-planning`: create a runtime-ready execution contract from the PRD/spec. The plan must include checkbox steps, exact commands, expected outcomes, focused verification, commit boundaries, workflow-stage mapping, issue-slicing hints, and runtime/Project evidence expectations. It may use proven implementation-planning practices as reference material, but it must not require another agent-specific planning skill.
+- `/northstar-to-issues` follows `mattpocock:to-issues`: convert the PRD/spec and implementation plan into independently grabbable tracer-bullet vertical slices. Each issue must be narrow, end-to-end, classified as AFK or HITL, dependency-aware, and reviewed for granularity/dependencies before `--apply --confirmed`.
 
 `/northstar-execute` must use Guided auto by default: show the issue queue, dependency order, workflow, role, host adapter, release mode, and expected effects before starting watch.
 
@@ -126,7 +133,7 @@ Ask:
 - B. Use an existing Project
 - C. Disable Project viewer for now
 
-If enabled, plan fields and views before mutation. Required fields are `Status`, `Northstar Lifecycle`, `Current Stage`, `Northstar PR`, `Northstar Merge SHA`, `Last Error`, `Retry Count`, and `Blocked By`. Required views are `Northstar Board`, `Active Runs`, `Blocked Recovery`, and `Release Evidence`.
+If enabled, plan fields and views before mutation. Required fields are `Status`, `Northstar Lifecycle`, `Current Stage`, `PR URL`, `Merge SHA`, `Last Error`, `Retry Count`, and `Blocked By`. Required views are `Northstar Board`, `Active Runs`, `Blocked Recovery`, and `Release Evidence`.
 
 If the GitHub Project field API works but the Project view API is unavailable or incomplete, use Chrome automation to operate the GitHub UI after the user confirms the Project mutation plan. Do not tell the user to create the views manually. Use the logged-in browser session, keep secrets out of screenshots/logs, and verify the visible Project UI after each view is created or updated.
 
@@ -229,11 +236,14 @@ Map issue operations to Northstar CLI command plans:
 
 ### Plan Issues
 
-1. Read the design spec and implementation plan named by the user.
-2. Generate issue drafts with the Spec-To-Issues intake helper in `dry-run` mode by default.
-3. Review generated titles, source spec/plan paths, dependency markers, acceptance criteria, quantitative metrics, required tests, and secret-scan results.
-4. Ask for explicit confirmation before `apply`; only proceed when `confirmed === true`.
-5. Stop before mutation if the dependency graph has a cycle or generated issue content contains secret-shaped values.
+1. For `/northstar-grill`, read the brief and run `plan-grill --config <config> --brief <brief> --dry-run`. Use the returned `nextQuestion` as the only user-facing question. Do not dump the entire question queue unless the user asks for an audit view.
+2. Continue grilling until decisions that affect architecture, dependency order, verification, and Project/GitHub mutation gates are resolved. If a question can be answered by reading source, docs, config, history, or runtime state, inspect those instead of asking.
+3. For `/northstar-to-spec`, run `plan-spec --config <config> --brief <brief> --answers <answers> --out <spec>` only after the grill direction is approved. This stage synthesizes known context; it must not ask fresh interview questions.
+4. For `/northstar-to-plan`, run `plan-implementation --config <config> --spec <spec> --out <plan>`. The plan must be a `northstar:implementation-planning` execution contract with checkbox steps, exact commands, expected results, commit boundaries, workflow-stage mapping, issue-slicing hints, and runtime/Project evidence expectations.
+5. For `/northstar-to-issues`, read the design spec and implementation plan named by the user, then run `plan-issues --config <config> --spec <spec> --plan <plan> --dry-run` by default.
+6. Review generated titles, source spec/plan paths, dependency markers, AFK/HITL classification, vertical-slice scope, acceptance criteria, quantitative metrics, required tests, and secret-scan results.
+7. Ask for explicit confirmation before issue creation; only run `plan-issues --apply --confirmed` after the GitHub Mutation Gate is approved.
+8. Stop before mutation if the dependency graph has a cycle, an issue is a horizontal layer-only slice, granularity/dependencies are unapproved, or generated issue content contains secret-shaped values.
 
 ### Recover
 

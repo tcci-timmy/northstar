@@ -109,6 +109,44 @@ test("wizard create issues plan is blocked when production plan-issues cli is ab
   assert.equal(normalGate, undefined);
 });
 
+test("wizard create issues plan is confirmation-gated when production plan-issues cli is available", () => {
+  const state = buildInitialWizardState({
+    projectId: "northstar-test",
+    configPath: "/repo/.northstar.yaml",
+    hasConfig: true,
+    hostAdapter: "codex",
+    issueCount: 0,
+    activeIssueCount: 0,
+    hasRetryableFailures: false,
+    planIssuesCliAvailable: true,
+  });
+
+  const next = reduceWizardAction(state, {
+    action: "generate_command_plan",
+    phase: "plan",
+    options: { mode: "create_issues", specPath: "docs/spec.md", planPath: "docs/plan.md" },
+  });
+
+  assert.equal(next.phases.find((phase) => phase.phase === "plan")?.status, "waiting_for_confirmation");
+  assert.equal(next.commandPlans[0].id, "plan:create-issues");
+  assert.deepEqual(next.commandPlans[0].argv, [
+    "node",
+    "--run",
+    "northstar",
+    "--",
+    "plan-issues",
+    "--config",
+    "/repo/.northstar.yaml",
+    "--spec",
+    "docs/spec.md",
+    "--plan",
+    "docs/plan.md",
+    "--apply",
+    "--confirmed",
+  ]);
+  assert.equal(next.confirmationGates[0].id, "plan:create-issues:confirmation");
+});
+
 test("wizard execute plan requires confirmation before dispatching workers", () => {
   const plan = generateWizardCommandPlan({
     phase: "execute",

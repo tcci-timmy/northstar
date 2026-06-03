@@ -76,6 +76,7 @@ const ENUM_CONFIG_FIELDS = Object.freeze({
   "cleanup.completed_worktrees": ["archive", "delete", "keep"],
   "cleanup.failed_or_quarantined": ["keep", "archive"],
 });
+const DEFAULT_MANAGED_LABELS = Object.freeze(["northstar:blocked", "northstar:quarantined"]);
 
 function sensitiveEnvValues(env) {
   return Object.entries(env)
@@ -247,7 +248,7 @@ export async function runDoctor(options = {}) {
   const config = await checkNorthstarConfig({ configPath, fileExists, readFile, redact });
   checks.push(config.check);
   checks.push(await checkGitHubRepoAccess({ config: config.config, credentialOk: githubCredential.available, runCommand, redact }));
-  checks.push(await checkGitHubReadyLabel({ config: config.config, credentialOk: githubCredential.available, runCommand, redact }));
+  checks.push(await checkGitHubManagedLabels({ config: config.config, credentialOk: githubCredential.available, runCommand, redact }));
   checks.push(await checkGitHubProject({
     config: config.config,
     credentialOk: githubCredential.available,
@@ -363,15 +364,16 @@ async function checkGitHubRepoAccess({ config, credentialOk, runCommand, redact 
   }, redact);
 }
 
-async function checkGitHubReadyLabel({ config, credentialOk, runCommand, redact }) {
+async function checkGitHubManagedLabels({ config, credentialOk, runCommand, redact }) {
   if (!config) {
-    return skippedCheck("github_ready_label", "GitHub ready label check requires valid config", {}, redact);
+    return skippedCheck("github_labels", "GitHub managed label check requires valid config", {}, redact);
   }
 
+  const requiredLabels = managedLabels(config);
   if (!credentialOk) {
-    return skippedCheck("github_ready_label", "GitHub ready label check requires credentials", {
+    return skippedCheck("github_labels", "GitHub managed label check requires credentials", {
       githubRepo: config.githubRepo,
-      readyLabel: config.readyLabel,
+      requiredLabels,
     }, redact);
   }
 
@@ -380,23 +382,26 @@ async function checkGitHubReadyLabel({ config, credentialOk, runCommand, redact 
     "list",
     "--repo",
     config.githubRepo,
-    "--search",
-    config.readyLabel,
     "--json",
     "name",
   ]));
-  if (result.exitCode === 0 && labelListContains(result.stdout, config.readyLabel)) {
-    return okCheck("github_ready_label", `GitHub ready label exists: ${config.readyLabel}`, {
+  const missingLabels = result.exitCode === 0 ? labelsMissing(result.stdout, requiredLabels) : requiredLabels;
+  if (result.exitCode === 0 && missingLabels.length === 0) {
+    return okCheck("github_labels", `GitHub managed labels exist: ${requiredLabels.join(", ")}`, {
       githubRepo: config.githubRepo,
-      readyLabel: config.readyLabel,
+      requiredLabels,
     }, redact);
   }
 
   const detail = commandMessage(result, redact);
-  return problemCheck("github_ready_label", "missing", detail ? `GitHub ready label is missing: ${detail}` : `GitHub ready label is missing: ${config.readyLabel}`, {
-    code: "NORTHSTAR_GITHUB_READY_LABEL_MISSING",
+  const message = detail
+    ? `GitHub managed labels are missing: ${detail}`
+    : `GitHub managed labels are missing: ${missingLabels.join(", ")}`;
+  return problemCheck("github_labels", "missing", message, {
+    code: "NORTHSTAR_GITHUB_LABELS_MISSING",
     githubRepo: config.githubRepo,
-    readyLabel: config.readyLabel,
+    requiredLabels,
+    missingLabels,
   }, redact);
 }
 
@@ -676,13 +681,19 @@ function snakeToCamel(value) {
   return value.replace(/_([a-z])/g, (_match, letter) => letter.toUpperCase());
 }
 
-function labelListContains(stdout, label) {
+function labelsMissing(stdout, labels) {
   try {
     const parsed = JSON.parse(String(stdout ?? "[]"));
-    return Array.isArray(parsed) && parsed.some((item) => item?.name === label);
+    const names = new Set(Array.isArray(parsed) ? parsed.map((item) => item?.name).filter((name) => typeof name === "string") : []);
+    return labels.filter((label) => !names.has(label));
   } catch {
-    return String(stdout ?? "").includes(label);
+    const text = String(stdout ?? "");
+    return labels.filter((label) => !text.includes(label));
   }
+}
+
+function managedLabels(config) {
+  return [...new Set([config.readyLabel, ...DEFAULT_MANAGED_LABELS])];
 }
 
 function projectGraphqlResponseContainsProject(stdout, projectId) {

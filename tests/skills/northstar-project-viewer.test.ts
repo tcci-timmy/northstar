@@ -22,6 +22,10 @@ test("northstar skill defines project fields and views for progress monitoring",
   assert.equal(plan.canMutate, false);
   assert.equal(plan.skill_project_fields_defined, northstarProjectFields.length);
   assert.equal(plan.skill_project_views_defined, northstarProjectViews.length);
+  assert.deepEqual(plan.fieldRepairPlan.map((item) => item.name), northstarProjectFields.map((field) => field.name));
+  assert.deepEqual(plan.viewRepairPlan.map((item) => item.name), northstarProjectViews.map((view) => view.name));
+  assert.equal(plan.browserFallback.requiredWhenApiUnavailable, true);
+  assert.equal(plan.browserFallback.verificationGate, "browser_verification");
 });
 
 test("northstar project viewer includes exact monitoring fields from product hardening plan", async () => {

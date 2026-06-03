@@ -5,7 +5,7 @@ export const recoveryRiskPolicy = Object.freeze({
   }),
   medium: Object.freeze({
     confirmation: "confirm",
-    actions: Object.freeze(["resume", "create_pr", "update_runtime_metadata", "release"]),
+    actions: Object.freeze(["repair_runtime", "create_pr", "update_runtime_metadata", "release"]),
   }),
   high: Object.freeze({
     confirmation: "second_confirmation",
@@ -77,8 +77,8 @@ function diagnoseSimpleInput(input) {
       issueNumber,
       state,
       diagnosis: "expired lease",
-      action: "resume",
-      commandPlan: commandPlan("resume", issueNumber, [], configPath),
+      action: "repair_runtime",
+      commandPlan: commandPlan("repair-runtime", issueNumber, [], configPath),
     });
   }
 
@@ -98,7 +98,7 @@ function diagnoseSimpleInput(input) {
       state,
       diagnosis: "retryable projection",
       action: "projection_retry",
-      commandPlan: commandPlan("reconcile", issueNumber, [], configPath),
+      commandPlan: commandPlan("retry-sync", issueNumber, [], configPath),
     });
   }
 
@@ -245,9 +245,9 @@ function diagnoseIssue(issue, now, configPath) {
       issueNumber,
       state,
       diagnosis: "quarantined_expired_lease",
-      action: "resume",
-      commandPlan: commandPlan("resume", issueNumber, [], configPath),
-      detail: "Quarantined issue has an expired owner lease and needs an operator-confirmed resume.",
+      action: "repair_runtime",
+      commandPlan: commandPlan("repair-runtime", issueNumber, [], configPath),
+      detail: "Quarantined issue has an expired owner lease and needs operator-confirmed runtime repair.",
     }));
   }
 
@@ -267,8 +267,8 @@ function diagnoseIssue(issue, now, configPath) {
       issueNumber,
       state,
       diagnosis: "retryable_projection_failure",
-      action: "reconcile",
-      commandPlan: commandPlan("reconcile", issueNumber, ["--projection", String(projection.projection_target)], configPath),
+      action: "projection_retry",
+      commandPlan: commandPlan("retry-sync", issueNumber, ["--projection", String(projection.projection_target)], configPath),
       detail: `Projection ${String(projection.projection_target)} failed and is ready for retry.`,
     }));
   }

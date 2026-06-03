@@ -138,7 +138,7 @@ test("northstar skill doctor reports platform, node sqlite, git, gh, northstar C
       "sdk",
       "config",
       "github_repo_access",
-      "github_ready_label",
+      "github_labels",
       "github_project",
     ],
   );
@@ -185,7 +185,7 @@ test("northstar skill doctor accepts gh auth token fallback and checks consumer 
         return { exitCode: 0, stdout: '{"nameWithOwner":"owner/repo"}', stderr: "" };
       }
       if (spec.command === "gh" && spec.args?.[0] === "label") {
-        return { exitCode: 0, stdout: '[{"name":"northstar:ready"}]', stderr: "" };
+        return { exitCode: 0, stdout: '[{"name":"northstar:ready"},{"name":"northstar:blocked"},{"name":"northstar:quarantined"}]', stderr: "" };
       }
       return { exitCode: 0, stdout: "ok", stderr: "" };
     },
@@ -195,11 +195,44 @@ test("northstar skill doctor accepts gh auth token fallback and checks consumer 
   assert.match(byId(result, "github_credential").message, /gh auth token fallback/);
   assert.equal(byId(result, "config").status, "ok");
   assert.equal(byId(result, "github_repo_access").status, "ok");
-  assert.equal(byId(result, "github_ready_label").status, "ok");
+  assert.equal(byId(result, "github_labels").status, "ok");
   assert.equal(byId(result, "github_project").status, "skipped");
   assert.equal(result.ready, true);
   assert.doesNotMatch(JSON.stringify(result), /gho_secret-fallback-token/);
   assert.ok(commands.some(({ spec }) => spec.command === "gh" && spec.args?.join(" ") === "auth token"));
+});
+
+test("northstar skill doctor requires all managed GitHub labels", async () => {
+  const { runDoctor } = await import(doctorLib);
+
+  const result = await runDoctor({
+    cwd: "/consumer",
+    env: { GITHUB_TOKEN: "ghp_secret-token", NORTHSTAR_ROOT: "/northstar" },
+    importModule: async () => ({}),
+    fileExists: async (path: string) => path === "/northstar/package.json" || path === "/consumer/.northstar.yaml",
+    readFile: async () => validConsumerConfig,
+    runCommand: async (spec: CommandSpec) => {
+      if (spec.command === "gh" && spec.args?.[0] === "repo") {
+        return { exitCode: 0, stdout: '{"nameWithOwner":"owner/repo"}', stderr: "" };
+      }
+      if (spec.command === "gh" && spec.args?.[0] === "label") {
+        return { exitCode: 0, stdout: '[{"name":"northstar:ready"}]', stderr: "" };
+      }
+      return { exitCode: 0, stdout: "ok", stderr: "" };
+    },
+  });
+
+  const labels = byId(result, "github_labels") as {
+    status: string;
+    code?: string;
+    requiredLabels?: string[];
+    missingLabels?: string[];
+  };
+  assert.equal(labels.status, "missing");
+  assert.equal(labels.code, "NORTHSTAR_GITHUB_LABELS_MISSING");
+  assert.deepEqual(labels.requiredLabels, ["northstar:ready", "northstar:blocked", "northstar:quarantined"]);
+  assert.deepEqual(labels.missingLabels, ["northstar:blocked", "northstar:quarantined"]);
+  assert.equal(result.ready, false);
 });
 
 test("northstar skill doctor reports missing consumer config as not ready", async () => {
@@ -339,7 +372,7 @@ test("northstar skill doctor verifies configured GitHub Project access", async (
         return { exitCode: 0, stdout: '{"nameWithOwner":"owner/repo"}', stderr: "" };
       }
       if (spec.command === "gh" && spec.args?.[0] === "label") {
-        return { exitCode: 0, stdout: '[{"name":"northstar:ready"}]', stderr: "" };
+        return { exitCode: 0, stdout: '[{"name":"northstar:ready"},{"name":"northstar:blocked"},{"name":"northstar:quarantined"}]', stderr: "" };
       }
       if (spec.command === "gh" && spec.args?.join(" ").includes("PROJECT_NODE_ID")) {
         return { exitCode: 0, stdout: '{"data":{"node":{"id":"PROJECT_NODE_ID","title":"Northstar"}}}', stderr: "" };
@@ -367,7 +400,7 @@ test("northstar skill doctor rejects GitHub Project GraphQL responses without a 
         return { exitCode: 0, stdout: '{"nameWithOwner":"owner/repo"}', stderr: "" };
       }
       if (spec.command === "gh" && spec.args?.[0] === "label") {
-        return { exitCode: 0, stdout: '[{"name":"northstar:ready"}]', stderr: "" };
+        return { exitCode: 0, stdout: '[{"name":"northstar:ready"},{"name":"northstar:blocked"},{"name":"northstar:quarantined"}]', stderr: "" };
       }
       if (spec.command === "gh" && spec.args?.[0] === "api") {
         return { exitCode: 0, stdout: '{"data":{"node":null}}', stderr: "" };
@@ -470,13 +503,22 @@ test("northstar skill doctor wrapper accepts --json and exits zero without requi
   const dir = await mkdtemp(join(tmpdir(), "northstar-doctor-json-"));
 
   try {
-    assert.deepEqual(parseDoctorArgs(["--json"]), { requireReady: false });
+    assert.deepEqual(parseDoctorArgs(["--json"]), { configPath: undefined, requireReady: false });
     const result = await runDoctor({ env: isolatedDoctorEnv(dir), cwd: dir });
     assert.equal(typeof result.ready, "boolean");
     assert.ok(Array.isArray(result.checks));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("northstar skill doctor wrapper accepts explicit config path", async () => {
+  const { parseDoctorArgs } = await import("../../skills/northstar/scripts/doctor.mjs");
+
+  assert.deepEqual(parseDoctorArgs(["--config", "/consumer/.northstar.yaml", "--require-ready"]), {
+    configPath: "/consumer/.northstar.yaml",
+    requireReady: true,
+  });
 });
 
 test("northstar skill doctor wrapper exits nonzero for unknown arguments", async () => {

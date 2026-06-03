@@ -40,6 +40,7 @@ test("manual command runner dispatches non-dry-run commands to orchestrator", as
       },
       reconcileIssue: async () => ({ ok: true }),
       releaseIssue: async () => ({ ok: true }),
+      repairRuntime: async () => ({ ok: true }),
       retrySyncIssue: async () => ({ ok: true }),
       inspectIssue: () => ({ ok: true }),
     }),
@@ -57,6 +58,7 @@ test("manual command runner covers dry-run fallback and intake guard", async () 
       startIssue: async () => ({ ok: true }),
       reconcileIssue: async () => ({ ok: true }),
       releaseIssue: async () => ({ ok: true }),
+      repairRuntime: async () => ({ ok: true }),
       retrySyncIssue: async () => ({ ok: true }),
       inspectIssue: () => ({ ok: true }),
     }),
@@ -80,6 +82,7 @@ test("retry-sync dispatches pending projection repair for the selected issue", a
       startIssue: async () => ({ ok: true }),
       reconcileIssue: async () => ({ ok: true }),
       releaseIssue: async () => ({ ok: true }),
+      repairRuntime: async () => ({ ok: true }),
       retrySyncIssue: async (input) => {
         calls.push(`retry-sync:${input.issueId}`);
         return { synced: ["github_project"], skipped: [], failed: [] };
@@ -111,6 +114,10 @@ test("manual command runner dispatches reconcile release inspect and labeled int
         calls.push(`release:${input.issueId}:${input.autoRelease}`);
         return { ok: true };
       },
+      repairRuntime: async (input) => {
+        calls.push(`repair-runtime:${input.issueId}`);
+        return { repaired: true };
+      },
       retrySyncIssue: async () => ({ ok: true }),
       inspectIssue: (input) => {
         calls.push(`inspect:${input.issueId}`);
@@ -121,12 +128,14 @@ test("manual command runner dispatches reconcile release inspect and labeled int
 
   await runner(["reconcile", "--issue", "101", "--config", "tests/fixtures/.northstar.yaml"]);
   await runner(["release", "--issue", "102", "--config", "tests/fixtures/.northstar.yaml"]);
+  await runner(["repair-runtime", "--issue", "104", "--config", "tests/fixtures/.northstar.yaml"]);
   await runner(["inspect", "--issue", "103", "--config", "tests/fixtures/.northstar.yaml"]);
   await runner(["intake", "--label", "northstar:ready", "--title", "Fallback title", "--body", "Fallback body", "--config", "tests/fixtures/.northstar.yaml"]);
 
   assert.deepEqual(calls, [
     "reconcile:github:101",
     "release:github:102:false",
+    "repair-runtime:github:104",
     "inspect:github:103",
     "intake:Fallback title:northstar:ready",
   ]);
@@ -143,6 +152,7 @@ test("manual intake reads issue details from production github intake adapter", 
       startIssue: async () => ({ ok: true }),
       reconcileIssue: async () => ({ ok: true }),
       releaseIssue: async () => ({ ok: true }),
+      repairRuntime: async () => ({ ok: true }),
       retrySyncIssue: async () => ({ ok: true }),
       inspectIssue: () => ({ ok: true }),
     }),

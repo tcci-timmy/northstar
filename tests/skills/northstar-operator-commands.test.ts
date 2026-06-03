@@ -48,9 +48,27 @@ test("northstar operator commands map setup, run, status, and recover intents to
 
 test("northstar operator commands map plan issues without shell strings", async () => {
   const { commandPlanForIntent } = await import(operatorCommandsModule);
-  const plan = commandPlanForIntent({ intent: "plan issues", configPath: "/repo/.northstar.yaml" });
+  const plan = commandPlanForIntent({
+    intent: "plan issues",
+    configPath: "/repo/.northstar.yaml",
+    specPath: "docs/specs/example.md",
+    planPath: "docs/plans/example.md",
+  });
 
-  assert.deepEqual(plan.argv, ["node", "--run", "northstar", "--", "plan-issues", "--config", "/repo/.northstar.yaml", "--dry-run"]);
+  assert.deepEqual(plan.argv, [
+    "node",
+    "--run",
+    "northstar",
+    "--",
+    "plan-issues",
+    "--config",
+    "/repo/.northstar.yaml",
+    "--spec",
+    "docs/specs/example.md",
+    "--plan",
+    "docs/plans/example.md",
+    "--dry-run",
+  ]);
   assert.ok(plan.argv.every((part) => !part.includes(" ")), "argv parts must not be shell command strings");
 });
 
@@ -164,16 +182,24 @@ test("northstar operator commands map planning aliases to planning modes", async
   const { commandPlanForIntent } = await import(operatorCommandsModule);
   const configPath = "/repo/.northstar.yaml";
 
-  for (const [intent, mode] of [
-    ["/northstar-plan", "interactive"],
-    ["/northstar-grill", "grill"],
-    ["/northstar-to-spec", "spec"],
-    ["/northstar-to-plan", "implementation-plan"],
+  for (const [intent, mode, argv] of [
+    ["/northstar-plan", "interactive", ["node", "--run", "northstar", "--", "plan-grill", "--config", configPath, "--brief", "docs/briefs/example.md", "--dry-run"]],
+    ["/northstar-grill", "grill", ["node", "--run", "northstar", "--", "plan-grill", "--config", configPath, "--brief", "docs/briefs/example.md", "--dry-run"]],
+    ["/northstar-to-spec", "spec", ["node", "--run", "northstar", "--", "plan-spec", "--config", configPath, "--brief", "docs/briefs/example.md", "--answers", "docs/briefs/example-answers.md", "--out", "docs/specs/example.md"]],
+    ["/northstar-to-plan", "implementation-plan", ["node", "--run", "northstar", "--", "plan-implementation", "--config", configPath, "--spec", "docs/specs/example.md", "--out", "docs/plans/example.md"]],
   ]) {
-    const plan = commandPlanForIntent({ intent, configPath });
-    assert.deepEqual(plan.argv, []);
+    const plan = commandPlanForIntent({
+      intent,
+      configPath,
+      briefPath: "docs/briefs/example.md",
+      answersPath: "docs/briefs/example-answers.md",
+      specPath: "docs/specs/example.md",
+      planPath: "docs/plans/example.md",
+    });
+    assert.deepEqual(plan.argv, argv);
     assert.equal(plan.metadata.phase, "plan");
     assert.equal(plan.metadata.planning_mode, mode);
+    assert.equal(Array.isArray(plan.metadata.skill_lineage), true);
   }
 
   const issuePlan = commandPlanForIntent({
@@ -197,6 +223,15 @@ test("northstar operator commands map planning aliases to planning modes", async
     "--dry-run",
   ]);
   assert.equal(issuePlan.metadata.planning_mode, "issue-table");
+  assert.deepEqual(issuePlan.metadata.skill_lineage, ["mattpocock:to-issues"]);
+
+  const implementationPlan = commandPlanForIntent({
+    intent: "/northstar-to-plan",
+    configPath,
+    specPath: "docs/specs/example.md",
+    planPath: "docs/plans/example.md",
+  });
+  assert.deepEqual(implementationPlan.metadata.skill_lineage, ["northstar:implementation-planning"]);
 });
 
 test("northstar operator command validation is isolated from exported intent mutations", async () => {

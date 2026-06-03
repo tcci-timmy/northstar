@@ -1,16 +1,25 @@
 import { projectSetupPlan } from "./project-viewer.mjs";
+import { renderNorthstarConfigDraft } from "./config-renderer.mjs";
 
 const defaultLabels = Object.freeze(["northstar:ready", "northstar:blocked", "northstar:quarantined"]);
 
-export function setupPlan(input = {}) {
+export async function setupPlan(input = {}) {
   const githubRepo = stringOr(input.githubRepo, "owner/repo");
   const gitRoot = stringOr(input.gitRoot, ".");
   const defaultBranch = stringOr(input.defaultBranch, "main");
   const projectMode = stringOr(input.projectMode, "none");
   const projectPlan = projectSetupPlan({ mode: projectMode, confirmed: input.confirmedProjectMutation });
+  const configDraft = await renderNorthstarConfigDraft({
+    path: `${gitRoot}/.northstar.yaml`,
+    projectName: stringOr(input.projectName, "northstar-consumer"),
+    projectRoot: gitRoot,
+    githubRepo,
+    baseBranch: defaultBranch,
+  });
 
   return {
-    configDraft: renderConfigDraft({ githubRepo, defaultBranch }),
+    configDraft: configDraft.content,
+    configPath: configDraft.path,
     labelPlan: {
       labels: [...defaultLabels],
       canMutate: input.confirmedLabelMutation === true,
@@ -18,8 +27,8 @@ export function setupPlan(input = {}) {
     },
     projectPlan,
     doctorCommands: [
-      { description: "Check Northstar CLI availability", argv: ["node", "--run", "northstar", "--", "doctor"] },
-      { description: "Validate generated config draft", argv: ["node", "--run", "northstar", "--", "doctor", "--config", `${gitRoot}/.northstar.yaml`] },
+      { description: "Run Northstar skill doctor", argv: ["npm", "run", "skill:doctor", "--", "--require-ready"] },
+      { description: "Validate generated consumer config", argv: ["npm", "run", "skill:doctor", "--", "--config", configDraft.path, "--require-ready"] },
     ],
     canWriteConfig: input.confirmedConfigWrite === true,
     canMutateProject: projectPlan.canMutate,
@@ -68,6 +77,7 @@ export function statusSummary(input = {}) {
 
 export function recoverPlan(input = {}) {
   const confirmed = input.confirmed === true;
+  const configPath = stringOr(input.configPath, ".northstar.yaml");
   const commands = [];
   const metrics = {};
 
@@ -77,6 +87,8 @@ export function recoverPlan(input = {}) {
       description: `Recover stale watch lock at ${input.staleLock.path ?? "unknown path"}`,
       risk: "medium",
       confirmed,
+      command: "repair-runtime",
+      configPath,
     }));
     metrics.skill_recover_detects_stale_lock = 1;
   }
@@ -87,6 +99,9 @@ export function recoverPlan(input = {}) {
       description: `Recover merge conflict for issue #${input.mergeConflict.issue ?? "unknown"}`,
       risk: "high",
       confirmed,
+      command: "release",
+      issue: input.mergeConflict.issue,
+      configPath,
     }));
   }
 
@@ -96,6 +111,9 @@ export function recoverPlan(input = {}) {
       description: `Recover ${input.failedOrQuarantined.state ?? "failed"} issue #${input.failedOrQuarantined.issue ?? "unknown"}`,
       risk: "medium",
       confirmed,
+      command: "repair-runtime",
+      issue: input.failedOrQuarantined.issue,
+      configPath,
     }));
   }
 
@@ -105,6 +123,9 @@ export function recoverPlan(input = {}) {
       description: `Recover stale branch or PR for issue #${input.staleBranchPr.issue ?? "unknown"}`,
       risk: "medium",
       confirmed,
+      command: "reconcile",
+      issue: input.staleBranchPr.issue,
+      configPath,
     }));
   }
 
@@ -114,6 +135,9 @@ export function recoverPlan(input = {}) {
       description: `Recover Project projection failure for issue #${input.projectionFailure.issue ?? "unknown"}`,
       risk: "medium",
       confirmed,
+      command: "retry-sync",
+      issue: input.projectionFailure.issue,
+      configPath,
     }));
   }
 
@@ -126,60 +150,21 @@ export function recoverPlan(input = {}) {
   };
 }
 
-function renderConfigDraft({ githubRepo, defaultBranch }) {
-  return [
-    "schema_version: \"1\"",
-    "project:",
-    "  name: northstar-consumer",
-    "  root: .",
-    "runtime:",
-    "  db_path: .northstar/runtime/northstar.sqlite",
-    "  host_adapter: codex",
-    "  development_capacity: 2",
-    "  release_capacity: 1",
-    "  heartbeat_interval_seconds: 30",
-    "  lease_timeout_seconds: 300",
-    "  child_timeout_seconds: 900",
-    "  watch_lock_stale_seconds: 120",
-    "  max_recovery_attempts: 2",
-    "  auto_release: true",
-    "  session_scope: stage_root",
-    "workflow:",
-    "  package: builtin",
-    "  id: issue_to_pr_release",
-    "  version: \"1\"",
-    "github:",
-    `  repo: ${githubRepo}`,
-    "  intake:",
-    "    enabled: true",
-    "    label: northstar:ready",
-    "  sync:",
-    "    enabled: true",
-    "    retry_backoff_seconds: [60, 300]",
-    "  project:",
-    "    enabled: false",
-    "git:",
-    `  base_branch: ${defaultBranch}`,
-    "  worktrees_dir: .northstar/runtime/worktrees",
-    "  sync_worktree_dir: .northstar/runtime/sync-worktrees/main",
-    "cleanup:",
-    "  completed_worktrees: archive",
-    "  keep_last: 5",
-    "  failed_or_quarantined: keep",
-    "policy:",
-    "  github_sync_blocks_lifecycle: false",
-    "  quarantine_requires_operator: true",
-    "",
-  ].join("\n");
-}
+function recoveryCommand({ kind, description, risk, confirmed, command, issue, configPath }) {
+  const argv = ["node", "--run", "northstar", "--", command];
+  if (configPath) {
+    argv.push("--config", configPath);
+  }
+  if (issue !== undefined && issue !== null) {
+    argv.push("--issue", String(issue));
+  }
 
-function recoveryCommand({ kind, description, risk, confirmed }) {
   return {
     kind,
     description,
     risk,
     canMutate: risk === "low" || confirmed === true,
-    argv: ["node", "--run", "northstar", "--", "repair-runtime"],
+    argv,
   };
 }
 

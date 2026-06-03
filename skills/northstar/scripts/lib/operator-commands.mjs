@@ -48,6 +48,13 @@ const planningIntentMap = Object.freeze({
   "/northstar-to-plan": "implementation-plan",
   "/northstar-to-issues": "issue-table",
 });
+const planningSkillLineageByIntent = Object.freeze({
+  "/northstar-plan": ["mattpocock:grill-me", "mattpocock:grill-with-docs", "superpowers:brainstorming"],
+  "/northstar-grill": ["mattpocock:grill-me", "mattpocock:grill-with-docs", "superpowers:brainstorming"],
+  "/northstar-to-spec": ["mattpocock:to-prd"],
+  "/northstar-to-plan": ["northstar:implementation-planning"],
+  "/northstar-to-issues": ["mattpocock:to-issues"],
+});
 
 export function commandPlanForIntent(input = {}) {
   const intent = input.intent;
@@ -62,6 +69,19 @@ export function commandPlanForIntent(input = {}) {
 
   if (Object.hasOwn(phaseIntentMap, intent)) {
     return commandPlanForPhaseIntent(intent, configPath, input);
+  }
+
+  if (intent === "plan issues") {
+    return {
+      argv: [
+        "node", "--run", "northstar", "--", "plan-issues",
+        "--config", configPath,
+        "--spec", normalizeRequiredPath(input.specPath),
+        "--plan", normalizeRequiredPath(input.planPath),
+        "--dry-run",
+      ],
+      metadata: { ...operatorCommandMetadata },
+    };
   }
 
   const argv = argvForIntent(intent, configPath);
@@ -87,6 +107,49 @@ export function commandPlanForIntent(input = {}) {
 
 function commandPlanForPlanningIntent(intent, configPath, input) {
   const planningMode = planningIntentMap[intent];
+  const metadata = {
+    phase_command_mapped: 1,
+    phase: "plan",
+    planning_mode: planningMode,
+    skill_lineage: [...planningSkillLineageByIntent[intent]],
+  };
+  if (intent === "/northstar-plan" || intent === "/northstar-grill") {
+    return {
+      argv: [
+        "node", "--run", "northstar", "--", "plan-grill",
+        "--config", configPath,
+        "--brief", normalizeRequiredPath(input.briefPath),
+        "--dry-run",
+      ],
+      metadata,
+    };
+  }
+
+  if (intent === "/northstar-to-spec") {
+    return {
+      argv: [
+        "node", "--run", "northstar", "--", "plan-spec",
+        "--config", configPath,
+        "--brief", normalizeRequiredPath(input.briefPath),
+        "--answers", normalizeRequiredPath(input.answersPath),
+        "--out", normalizeRequiredPath(input.specPath),
+      ],
+      metadata,
+    };
+  }
+
+  if (intent === "/northstar-to-plan") {
+    return {
+      argv: [
+        "node", "--run", "northstar", "--", "plan-implementation",
+        "--config", configPath,
+        "--spec", normalizeRequiredPath(input.specPath),
+        "--out", normalizeRequiredPath(input.planPath),
+      ],
+      metadata,
+    };
+  }
+
   if (intent === "/northstar-to-issues") {
     return {
       argv: [
@@ -96,14 +159,11 @@ function commandPlanForPlanningIntent(intent, configPath, input) {
         "--plan", normalizeRequiredPath(input.planPath),
         "--dry-run",
       ],
-      metadata: { phase_command_mapped: 1, phase: "plan", planning_mode: planningMode },
+      metadata,
     };
   }
 
-  return {
-    argv: [],
-    metadata: { phase_command_mapped: 1, phase: "plan", planning_mode: planningMode },
-  };
+  throw newOperatorCommandError(UNKNOWN_INTENT_ERROR);
 }
 
 function commandPlanForPhaseIntent(intent, configPath, input) {
@@ -126,10 +186,6 @@ function commandPlanForPhaseIntent(intent, configPath, input) {
 function argvForIntent(intent, configPath) {
   if (intent === "setup") {
     return ["node", "--run", "northstar", "--", "doctor", "--config", configPath];
-  }
-
-  if (intent === "plan issues") {
-    return ["node", "--run", "northstar", "--", "plan-issues", "--config", configPath, "--dry-run"];
   }
 
   if (intent === "run") {

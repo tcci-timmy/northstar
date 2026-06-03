@@ -4,6 +4,13 @@ export const SECRET_LEAK_DETECTED_ERROR = "NORTHSTAR_SPEC_PLAN_SECRET_LEAK_DETEC
 export const INVALID_INPUT_ERROR = "NORTHSTAR_SPEC_PLAN_INPUT_INVALID";
 
 const allowedModes = new Set(["dry-run", "apply"]);
+const toIssuesSkillLineage = Object.freeze(["mattpocock:to-issues"]);
+const toIssuesContract = Object.freeze({
+  usesTracerBulletVerticalSlices: true,
+  avoidsHorizontalLayerSlicing: true,
+  asksApprovalBeforeCreation: true,
+  classifiesAfkOrHitl: true,
+});
 const sectionNames = Object.freeze([
   "Objective",
   "Scope",
@@ -52,6 +59,8 @@ export function generateIssueDraftsFromSpecPlan(input = {}) {
 
   return {
     mode,
+    skillLineage: [...toIssuesSkillLineage],
+    contract: { ...toIssuesContract },
     canMutate: mode === "apply" && normalized.confirmed === true,
     repo: normalized.repo,
     issueDrafts,
@@ -64,6 +73,7 @@ export function generateIssueDraftsFromSpecPlan(input = {}) {
     },
     metrics: {
       spec_plan_inputs_validated: 1,
+      to_issues_contract_present: 1,
       issues_generated_from_plan: issueDrafts.length,
       issue_acceptance_criteria_present: issueDrafts.every((draft) => hasSpecifiedSection(draft.body, "Acceptance Criteria")) ? 1 : 0,
       issue_quantitative_metrics_present: issueDrafts.every((draft) => hasSpecifiedSection(draft.body, "Quantitative Metrics")) ? 1 : 0,
@@ -262,6 +272,19 @@ function issueDraftForTask({ task, mode, specSections, specPath, planPath, depen
     .map((edge) => `Depends-On: #${issueNumbersByTaskId.get(edge.to)}`)
     .join("\n") || "None.";
   const body = [
+    "Planning Source Contract: mattpocock:to-issues",
+    "",
+    "## Tracer Bullet Vertical Slice",
+    "- This issue must be a narrow end-to-end slice, not a horizontal layer-only task.",
+    "- Include every integration layer needed for the slice to be independently verifiable.",
+    "- Stop before expanding scope beyond the smallest demoable behavior.",
+    "",
+    "## Type",
+    "Type: AFK",
+    "",
+    "## What to build",
+    section("Objective"),
+    "",
     "## Objective",
     section("Objective"),
     "",
@@ -289,6 +312,7 @@ function issueDraftForTask({ task, mode, specSections, specPath, planPath, depen
     "- expected driver: software-dev",
     `- requires live GitHub: ${mode === "apply" ? "yes" : "no"}`,
     "- requires browser evidence: no",
+    "- issue creation approval: required before apply mode",
   ].join("\n");
 
   return {

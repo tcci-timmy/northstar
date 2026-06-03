@@ -13,6 +13,10 @@ export const CLI_COMMANDS = [
   "release",
   "repair-runtime",
   "inspect",
+  "plan-grill",
+  "plan-spec",
+  "plan-implementation",
+  "plan-issues",
   "retry-sync",
   "watch",
 ];

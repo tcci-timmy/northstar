@@ -3,6 +3,7 @@ import { createProductionOrchestratorFromDefaultFactory } from "../orchestrator/
 import type { GitHubReadyIssue } from "../adapters/github/issues.ts";
 import type { BuiltCliCommand } from "./northstar.ts";
 import { buildCliCommand, formatNorthstarHelp, formatNorthstarVersion, formatNorthstarWatchHelp, optionValue, requireOption } from "./northstar.ts";
+import { isPlanningCommand, runPlanningCommand } from "./planning-command.ts";
 import { runWatchCommand } from "./watch-command.ts";
 
 export interface ManualOrchestratorCommandTarget {
@@ -10,6 +11,7 @@ export interface ManualOrchestratorCommandTarget {
   startIssue(input: { issueId: string }): Promise<unknown>;
   reconcileIssue(input: { issueId: string }): Promise<unknown>;
   releaseIssue(input: { issueId: string; autoRelease: boolean }): Promise<unknown>;
+  repairRuntime(input: { issueId?: string }): Promise<unknown>;
   retrySyncIssue(input: { issueId: string }): Promise<unknown>;
   inspectIssue(input: { issueId: string }): unknown;
 }
@@ -35,6 +37,7 @@ export function createManualOrchestratorCommandRunner(options: {
     if (command.command === "start") return await orchestrator.startIssue({ issueId: issueId(issue) });
     if (command.command === "reconcile") return await orchestrator.reconcileIssue({ issueId: issueId(issue) });
     if (command.command === "release") return await orchestrator.releaseIssue({ issueId: issueId(issue), autoRelease: command.config.runtime.autoRelease });
+    if (command.command === "repair-runtime") return await orchestrator.repairRuntime({ issueId: issue ? issueId(issue) : undefined });
     if (command.command === "retry-sync") return await orchestrator.retrySyncIssue({ issueId: issueId(issue) });
     if (command.command === "inspect") return orchestrator.inspectIssue({ issueId: issueId(issue) });
     if (command.command === "intake") {
@@ -70,7 +73,12 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     return 0;
   }
 
-  if (["intake", "start", "reconcile", "release", "retry-sync", "inspect"].includes(argv[0] ?? "") && (argv[1] === "--help" || argv[1] === "-h")) {
+  if (isPlanningCommand(argv[0]) && (argv[1] === "--help" || argv[1] === "-h")) {
+    console.log(formatNorthstarHelp());
+    return 0;
+  }
+
+  if (["intake", "start", "reconcile", "release", "repair-runtime", "retry-sync", "inspect"].includes(argv[0] ?? "") && (argv[1] === "--help" || argv[1] === "-h")) {
     console.log(formatNorthstarHelp());
     return 0;
   }
@@ -79,7 +87,18 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     return await runWatchCommand(argv.slice(1));
   }
 
-  if (["intake", "start", "reconcile", "release", "retry-sync", "inspect"].includes(argv[0] ?? "")) {
+  if (isPlanningCommand(argv[0])) {
+    try {
+      const result = await runPlanningCommand(argv);
+      console.log(JSON.stringify(result));
+      return 0;
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      return 1;
+    }
+  }
+
+  if (["intake", "start", "reconcile", "release", "repair-runtime", "retry-sync", "inspect"].includes(argv[0] ?? "")) {
     let builtPromise: ReturnType<typeof createProductionOrchestratorFromDefaultFactory> | undefined;
     const builtFor = (command: BuiltCliCommand) => {
       builtPromise ??= createProductionOrchestratorFromDefaultFactory({

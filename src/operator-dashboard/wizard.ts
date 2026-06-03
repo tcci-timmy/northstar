@@ -206,6 +206,8 @@ function generatePlanPhaseCommandPlan(
     }
     if (mode === "draft_issues") {
       argv.push("--dry-run");
+    } else {
+      argv.push("--apply", "--confirmed");
     }
 
     return {

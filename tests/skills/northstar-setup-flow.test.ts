@@ -5,7 +5,7 @@ const setupModule = "../../skills/northstar/scripts/lib/setup-flow.mjs";
 
 test("setup flow creates config draft and requires project confirmation", async () => {
   const { setupPlan } = await import(setupModule);
-  const result = setupPlan({
+  const result = await setupPlan({
     gitRoot: "/consumer/app",
     githubRepo: "owner/app",
     defaultBranch: "main",
@@ -17,13 +17,18 @@ test("setup flow creates config draft and requires project confirmation", async 
   assert.equal(result.metrics.skill_project_create_requires_confirmation, 1);
   assert.equal(result.canWriteConfig, false);
   assert.equal(result.canMutateProject, false);
+  assert.match(result.configDraft, /schema_version: "1\.1"/);
+  assert.match(result.configDraft, /db_path: \.northstar\/runtime\/control-plane\.sqlite3/);
+  assert.match(result.configDraft, /development_capacity: 1/);
+  assert.match(result.configDraft, /lease_timeout_seconds: 600/);
+  assert.match(result.configDraft, /child_timeout_seconds: 7200/);
   assert.match(result.configDraft, /github:\n  repo: owner\/app/);
   assert.match(result.configDraft, /project:\n    enabled: false/);
 });
 
 test("setup flow returns labels, project plan, doctor commands, and confirmation-gated mutations", async () => {
   const { setupPlan } = await import(setupModule);
-  const unconfirmed = setupPlan({
+  const unconfirmed = await setupPlan({
     gitRoot: "/consumer/app",
     githubRepo: "owner/app",
     defaultBranch: "trunk",
@@ -31,7 +36,7 @@ test("setup flow returns labels, project plan, doctor commands, and confirmation
     confirmedConfigWrite: false,
     confirmedProjectMutation: false,
   });
-  const confirmed = setupPlan({
+  const confirmed = await setupPlan({
     gitRoot: "/consumer/app",
     githubRepo: "owner/app",
     defaultBranch: "trunk",
@@ -47,6 +52,7 @@ test("setup flow returns labels, project plan, doctor commands, and confirmation
   assert.equal(confirmed.canWriteConfig, true);
   assert.equal(confirmed.canMutateProject, true);
   assert.ok(unconfirmed.doctorCommands.every((command) => Array.isArray(command.argv)), "doctor commands must be argv arrays");
+  assert.ok(unconfirmed.doctorCommands.some((command) => command.argv.includes("skill:doctor")), "doctor commands should call the real skill doctor script");
   assert.match(unconfirmed.configDraft, /base_branch: trunk/);
 });
 
@@ -81,6 +87,7 @@ test("recover flow detects stale lock and requires confirmation for mutation", a
 test("recover flow covers conflict, quarantine, stale branch, and projection failure options", async () => {
   const { recoverPlan } = await import(setupModule);
   const unconfirmed = recoverPlan({
+    configPath: ".northstar.yaml",
     mergeConflict: { issue: 42, branch: "northstar/issue-42" },
     failedOrQuarantined: { issue: 43, state: "quarantined" },
     staleBranchPr: { issue: 44, branch: "northstar/issue-44", prUrl: "https://github.com/owner/app/pull/44" },
@@ -88,6 +95,7 @@ test("recover flow covers conflict, quarantine, stale branch, and projection fai
     confirmed: false,
   });
   const confirmed = recoverPlan({
+    configPath: ".northstar.yaml",
     mergeConflict: { issue: 42, branch: "northstar/issue-42" },
     failedOrQuarantined: { issue: 43, state: "failed" },
     staleBranchPr: { issue: 44, branch: "northstar/issue-44", prUrl: "https://github.com/owner/app/pull/44" },
@@ -103,5 +111,11 @@ test("recover flow covers conflict, quarantine, stale branch, and projection fai
   );
   assert.equal(unconfirmed.commands.every((command) => command.canMutate === false), true);
   assert.equal(confirmed.commands.every((command) => command.canMutate === true), true);
+  assert.deepEqual(unconfirmed.commands.map((command) => command.argv.join(" ")), [
+    "node --run northstar -- release --config .northstar.yaml --issue 42",
+    "node --run northstar -- repair-runtime --config .northstar.yaml --issue 43",
+    "node --run northstar -- reconcile --config .northstar.yaml --issue 44",
+    "node --run northstar -- retry-sync --config .northstar.yaml --issue 45",
+  ]);
   assert.equal(unconfirmed.metrics.skill_recover_options_defined, 4);
 });

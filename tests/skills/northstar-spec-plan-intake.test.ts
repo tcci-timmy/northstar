@@ -238,6 +238,7 @@ test("northstar spec plan intake uses exact source labels and required execution
     "- expected driver: software-dev",
     "- requires live GitHub: no",
     "- requires browser evidence: no",
+    "- issue creation approval: required before apply mode",
   ]);
 });
 

@@ -28,7 +28,7 @@ test("local API reads project board, issue detail, events, and wizard state", as
     assert.equal(detail.title, "Dashboard issue");
     assert.equal(events[0].eventType, "runtime_event");
     assert.equal(wizard.currentPhase, "plan");
-    assert.equal(wizard.selectedOptions.planIssuesCliAvailable, false);
+    assert.equal(wizard.selectedOptions.planIssuesCliAvailable, true);
   } finally {
     await fixture.cleanup();
   }
