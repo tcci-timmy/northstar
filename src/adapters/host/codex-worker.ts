@@ -1,4 +1,5 @@
 import type {
+  SoftwareDevReleaseInput,
   SoftwareDevVerificationInput,
   SoftwareDevWorker,
   SoftwareDevWorkerInput,
@@ -33,9 +34,13 @@ export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
     return await this.run("verify", input, this.verificationTimeoutMs, input.worktree_path);
   }
 
+  async runRelease(input: SoftwareDevReleaseInput): Promise<SoftwareDevWorkerResult> {
+    return await this.run("release", input, this.verificationTimeoutMs, input.worktree_path);
+  }
+
   private async run(
-    role: "implement" | "verify",
-    input: SoftwareDevWorkerInput | SoftwareDevVerificationInput,
+    role: "implement" | "verify" | "release",
+    input: SoftwareDevWorkerInput | SoftwareDevVerificationInput | SoftwareDevReleaseInput,
     fallbackTimeoutMs: number,
     workingDirectory = this.workingDirectory,
   ): Promise<SoftwareDevWorkerResult> {

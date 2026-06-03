@@ -1,4 +1,5 @@
 import { commandSpec, type CommandSpec } from "../adapters/platform/process.ts";
+import type { SoftwareDevAgentTaskInput } from "./software-dev-contract.ts";
 import type { HostCapabilityReport } from "../adapters/host/capabilities.ts";
 import { ArtifactValidationError, validateArtifactPayload } from "../runtime/artifacts.ts";
 import { redactSecrets } from "../runtime/redaction.ts";
@@ -38,6 +39,7 @@ export interface SoftwareDevMetrics {
 export interface SoftwareDevWorker {
   runImplementation(input: SoftwareDevWorkerInput): Promise<SoftwareDevWorkerResult>;
   runVerification(input: SoftwareDevVerificationInput): Promise<SoftwareDevWorkerResult>;
+  runRelease(input: SoftwareDevReleaseInput): Promise<SoftwareDevWorkerResult>;
   dispose?(): Promise<void>;
 }
 
@@ -56,6 +58,8 @@ export interface SoftwareDevWorkerInput extends SoftwareDevWorkerRoleContext {
   fixture_path: string;
   fixture_content: string;
   prompt: string;
+  task_json?: SoftwareDevAgentTaskInput["task_json"];
+  expected_artifact_kind?: SoftwareDevAgentTaskInput["expected_artifact_kind"];
 }
 
 export interface SoftwareDevVerificationInput extends SoftwareDevWorkerRoleContext {
@@ -64,6 +68,15 @@ export interface SoftwareDevVerificationInput extends SoftwareDevWorkerRoleConte
   expected_fixture_path: string;
   worktree_path?: string;
   prompt: string;
+  task_json?: SoftwareDevAgentTaskInput["task_json"];
+  expected_artifact_kind?: SoftwareDevAgentTaskInput["expected_artifact_kind"];
+}
+
+export interface SoftwareDevReleaseInput extends SoftwareDevWorkerRoleContext {
+  prompt: string;
+  worktree_path?: string;
+  task_json?: SoftwareDevAgentTaskInput["task_json"];
+  expected_artifact_kind?: SoftwareDevAgentTaskInput["expected_artifact_kind"];
 }
 
 export interface SoftwareDevWorkerResult {

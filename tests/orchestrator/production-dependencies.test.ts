@@ -130,6 +130,9 @@ function fakeWorker(kind: "codex" | "opencode" | "pi"): SoftwareDevWorker & { ki
     async runVerification() {
       return { root_session_id: `${kind}-root`, child_run_id: `${kind}-child`, final_response: "ok", shell_fallbacks: 0 };
     },
+    async runRelease() {
+      return { root_session_id: `${kind}-root`, child_run_id: `${kind}-child`, final_response: "ok", shell_fallbacks: 0 };
+    },
   };
 }
 

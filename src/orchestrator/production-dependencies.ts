@@ -16,6 +16,7 @@ import {
   QueuedHostSessionBridge,
   SoftwareDevDomainDriver,
   type SoftwareDevMetrics,
+  type SoftwareDevReleaseInput,
   type SoftwareDevVerificationInput,
   type SoftwareDevWorker,
   type SoftwareDevWorkerInput,
@@ -155,11 +156,15 @@ class RoleDelegatingSoftwareDevWorker implements SoftwareDevWorker {
   }
 
   async runImplementation(input: SoftwareDevWorkerInput): Promise<SoftwareDevWorkerResult> {
-    return await this.factory.workerForRole("issue_worker").runImplementation(input);
+    return await this.factory.workerForRole("implementation_agent").runImplementation(input);
   }
 
   async runVerification(input: SoftwareDevVerificationInput): Promise<SoftwareDevWorkerResult> {
-    return await this.factory.workerForRole("pr_verifier").runVerification(input);
+    return await this.factory.workerForRole("verifier_agent").runVerification(input);
+  }
+
+  async runRelease(input: SoftwareDevReleaseInput): Promise<SoftwareDevWorkerResult> {
+    return await this.factory.workerForRole("release_agent").runRelease(input);
   }
 }
 

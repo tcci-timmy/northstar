@@ -103,6 +103,14 @@ export function validateArtifactPayload(value: unknown, workflow?: WorkflowDefin
     payload: record,
   };
 
+  if (normalized.status === "completed" && artifact_kind !== "release_result") {
+    throw new ArtifactValidationError("ARTIFACT_FIELD_TYPE", "status", `${artifact_kind} does not support status completed`);
+  }
+
+  if (normalized.status === "ready_for_verification" && artifact_kind !== "implementation_result") {
+    throw new ArtifactValidationError("ARTIFACT_FIELD_TYPE", "status", `${artifact_kind} does not support status ready_for_verification`);
+  }
+
   if ((normalized.status === "blocked" || normalized.status === "failed_retryable") && !normalized.retryable) {
     throw new ArtifactValidationError("ARTIFACT_RETRYABLE_MISMATCH", "retryable", `${normalized.status} artifacts must be retryable`);
   }

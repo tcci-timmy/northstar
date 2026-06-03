@@ -872,6 +872,32 @@ test("pi sdk worker rejects invalid sdk shape", async () => {
   }), /HOST_SDK_CONFIG_INVALID/);
 });
 
+test("codex sdk worker supports release execution", async () => {
+  const worker = new CodexSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => ({
+      Codex: class {
+        startThread() {
+          return {
+            id: "codex-root",
+            async run() {
+              return { finalResponse: "released" };
+            },
+          };
+        }
+      },
+    }),
+  });
+
+  const result = await worker.runRelease({
+    prompt: "release",
+  });
+
+  assert.equal(result.root_session_id, "codex-root");
+  assert.equal(result.child_run_id, "codex-root:release");
+  assert.equal(result.final_response, "released");
+});
+
 function fakePiSdk(input: {
   sessionManagers: Array<{ cwd: string }>;
   createOptions: Record<string, unknown>[];
