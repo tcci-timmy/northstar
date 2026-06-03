@@ -713,46 +713,126 @@ runtime:
 
 `runtime.max_recovery_attempts` is the automatic exception recovery budget. If the exception resolver reaches this budget for the source stage/category, it escalates to `quarantined`.
 
-### Reconcile resolver
+### Workflow-defined exception policy
 
-Only reconcile/watch resolves `exception` issues. It may decide:
+Exception handling must be workflow-driven, not hard-coded in runtime branches. The runtime owns the generic exception lifecycle and resolver engine. Each workflow owns the declarative policy that maps exception facts to recovery actions.
+
+Add `exception_policy` to workflow YAML:
+
+```yaml
+exception_policy:
+  max_recovery_attempts_from: runtime.max_recovery_attempts
+
+  rules:
+    - name: verification_retryable_returns_to_implementation
+      match:
+        source_stage: verification
+        artifact_kind: verification_result
+        status: failed_retryable
+      action:
+        type: return_to_stage
+        target_stage: implementation
+        carry_forward:
+          - feedback_for_implementation
+      on_exhausted:
+        type: quarantine
+
+  default:
+    action:
+      type: quarantine
+```
+
+The resolver evaluates rules in order. The first matching rule wins. If no rule matches, `default.action` applies.
+
+Supported match fields in the first version:
 
 ```text
+source_stage
+source_role
+artifact_kind
+status
+category
+severity
+retryable
+```
+
+All match fields are exact-match predicates. The first version does not support expression languages, arbitrary JavaScript, nested boolean logic, or host-specific commands in YAML.
+
+Supported action types:
+
+```text
+retry_same_stage:
+  resume the exception source stage
+
+retry_stage:
+  resume a declared target stage
+
+return_to_stage:
+  resume a declared target stage and optionally carry selected artifact fields forward
+
+quarantine:
+  transition exception → quarantined for human intervention
+
+fail:
+  transition exception → failed
+```
+
+`on_exhausted` is evaluated when the exception attempt count reaches `runtime.max_recovery_attempts`. First-version `on_exhausted.type` may be only `quarantine` or `fail`.
+
+### Reconcile resolver
+
+Only reconcile/watch resolves `exception` issues. It does not contain software-development-specific retry logic. It performs this generic algorithm:
+
+```text
+1. Load snapshot where lifecycle_state == exception.
+2. Read runtime_context_json.exception.
+3. Read workflow.exception_policy.
+4. Find the first matching policy rule, or use default.action.
+5. If attempt_count >= runtime.max_recovery_attempts, use on_exhausted if present.
+6. Validate the action target against workflow.stages.
+7. Apply the action and append auditable history.
+```
+
+Policy action outcomes:
+
+```text
+retry_same_stage:
+  exception → source stage lifecycle
+  stage_cursor = source_stage
+
 retry_stage:
   exception → target stage lifecycle
+  stage_cursor = target_stage
 
-return_to_implementation:
-  exception → running
-  stage_cursor = implementation
-  carry verifier feedback into next task
+return_to_stage:
+  exception → target stage lifecycle
+  stage_cursor = target_stage
+  carry selected fields into runtime_context_json.exception_carry_forward
 
-operator_required:
+quarantine:
   exception → quarantined
 
-fail_terminal:
+fail:
   exception → failed
 ```
 
-First-version deterministic policy:
+This design keeps abnormal flow centralized without making the runtime hard-code domain-specific exception decisions.
+
+### Workflow validation for exception policy
+
+Workflow validation must reject invalid exception policies before runtime execution:
 
 ```text
-verification failed_retryable:
-  return_to_implementation if retry budget remains, else quarantined
-
-release failed_retryable:
-  retry release if retry budget remains, else quarantined
-
-implementation failed_retryable:
-  retry implementation if retry budget remains, else quarantined
-
-blocked:
-  quarantined
-
-failed_terminal:
-  quarantined by default, because operator should confirm terminal agent judgments
-
-invalid JSON/schema:
-  retry same stage if retry budget remains, else quarantined
+- rule.name must be a non-empty string.
+- rule.match must include at least one supported match field.
+- unknown match fields are rejected.
+- action.type must be one of retry_same_stage, retry_stage, return_to_stage, quarantine, fail.
+- retry_stage and return_to_stage require target_stage.
+- target_stage must exist in workflow.stages.
+- carry_forward, when present, must be an array of non-empty strings.
+- on_exhausted.type must be quarantine or fail.
+- default.action must exist.
+- default.action follows the same action validation rules.
 ```
 
 ## Runtime Architecture Changes
@@ -898,14 +978,78 @@ workflow:
       lifecycle_state: verifying
       role: verifier_agent
       on_pass: verified
+      on_success: verified
 
     release:
       lifecycle_state: release_pending
       role: release_agent
       on_success: completed
+
+  exception_policy:
+    max_recovery_attempts_from: runtime.max_recovery_attempts
+
+    rules:
+      - name: implementation_retryable_retries_implementation
+        match:
+          source_stage: implementation
+          artifact_kind: implementation_result
+          status: failed_retryable
+        action:
+          type: retry_stage
+          target_stage: implementation
+        on_exhausted:
+          type: quarantine
+
+      - name: verification_retryable_returns_to_implementation
+        match:
+          source_stage: verification
+          artifact_kind: verification_result
+          status: failed_retryable
+        action:
+          type: return_to_stage
+          target_stage: implementation
+          carry_forward:
+            - feedback_for_implementation
+        on_exhausted:
+          type: quarantine
+
+      - name: release_retryable_retries_release
+        match:
+          source_stage: release
+          artifact_kind: release_result
+          status: failed_retryable
+        action:
+          type: retry_stage
+          target_stage: release
+        on_exhausted:
+          type: quarantine
+
+      - name: artifact_validation_retries_same_stage
+        match:
+          category: artifact_validation
+        action:
+          type: retry_same_stage
+        on_exhausted:
+          type: quarantine
+
+      - name: blocked_requires_operator
+        match:
+          status: blocked
+        action:
+          type: quarantine
+
+      - name: terminal_agent_failure_requires_operator
+        match:
+          status: failed_terminal
+        action:
+          type: quarantine
+
+    default:
+      action:
+        type: quarantine
 ```
 
-Abnormal transitions are intentionally omitted from the workflow happy path. They are handled by centralized exception logic.
+Abnormal transitions are intentionally omitted from the workflow stage happy path. They are handled by centralized exception logic through `exception_policy`, not by scattered per-stage failure transitions.
 
 ## Migration and Compatibility
 
@@ -998,28 +1142,34 @@ Use throwing fakes to prove the software-development production path no longer c
 - no sync worktree refresh by Northstar
 - no external merge reconciliation as lifecycle truth
 
-### Reconcile resolver tests
+### Exception policy and resolver tests
 
 Required tests:
 
-- verification retryable failure returns to implementation while budget remains
-- release retryable failure retries release while budget remains
-- implementation retryable failure retries implementation while budget remains
-- blocked exceptions escalate to `quarantined`
-- retry budget exhaustion escalates to `quarantined`
-- terminal agent failure escalates to `quarantined` by default
+- workflow validation accepts a valid `exception_policy`.
+- workflow validation rejects unknown exception action types.
+- workflow validation rejects unknown exception match fields.
+- workflow validation rejects `target_stage` values that are not declared workflow stages.
+- verification retryable failure returns to implementation according to YAML policy while budget remains.
+- release retryable failure retries release according to YAML policy while budget remains.
+- implementation retryable failure retries implementation according to YAML policy while budget remains.
+- blocked exceptions escalate to `quarantined` according to YAML policy.
+- retry budget exhaustion uses `on_exhausted` and transitions to `quarantined`.
+- terminal agent failure escalates to `quarantined` by default policy.
+- changing YAML policy changes resolver behavior without changing runtime code.
 
 ## Implementation Milestone Outline
 
 1. Lifecycle and state-machine exception support.
-2. New artifact kinds and validators.
-3. Software-development task/result contract module.
-4. Agent-owned software-dev driver rewrite.
-5. Production dependency removal for git/worktree delivery.
-6. Reconcile exception resolver.
-7. Projection from `release_result.issue_update`.
-8. Workflow fixtures and documentation updates.
-9. Full test and coverage update.
+2. Workflow schema support for `exception_policy`.
+3. New artifact kinds and validators.
+4. Software-development task/result contract module.
+5. Agent-owned software-dev driver rewrite.
+6. Production dependency removal for git/worktree delivery.
+7. YAML-driven reconcile exception resolver.
+8. Projection from `release_result.issue_update`.
+9. Workflow fixtures and documentation updates.
+10. Full test and coverage update.
 
 ## Acceptance Criteria
 
@@ -1029,7 +1179,8 @@ Required tests:
 - UI/browser changes require verifier browser evidence through the contract.
 - Release completion is driven by schema-valid `release_result.completed`, not by Northstar-confirmed PR merge.
 - All workflow-blocking abnormal outcomes enter `exception` first.
-- Automatic exception recovery uses `runtime.max_recovery_attempts`.
-- Exhausted or manual-required exceptions transition to `quarantined`.
+- Exception recovery decisions are driven by `workflow.exception_policy`, not hard-coded software-development runtime branches.
+- Automatic exception recovery uses `runtime.max_recovery_attempts` as the retry budget.
+- Exhausted or manual-required exceptions transition to `quarantined` according to `exception_policy`.
 - Projection failures do not mutate lifecycle.
 - Existing intentionally quarantined issues remain quarantined unless repair can prove they are recoverable exceptions.
