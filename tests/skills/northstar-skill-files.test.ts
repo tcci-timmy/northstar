@@ -19,7 +19,12 @@ test("northstar skill source files and package scripts exist", async () => {
   assert.match(configTemplate, /__PROJECT_ROOT__/);
   assert.match(configTemplate, /auto_release: true/);
   assert.match(configTemplate, /project:\n    enabled: false/);
+  assert.match(configTemplate, /path: \.northstar\/workflows\/issue-to-pr-release\.yaml/);
+  assert.match(configTemplate, /version: "2\.0"/);
   assert.match(workflowTemplate, /issue_to_pr_release/);
+  assert.match(workflowTemplate, /implementation_agent/);
+  assert.match(workflowTemplate, /verification_result/);
+  assert.match(workflowTemplate, /max_recovery_attempts_from: runtime.max_recovery_attempts/);
   assert.equal(pkg.scripts["skill:sync"], "node skills/northstar/scripts/sync-global.mjs");
   assert.equal(pkg.scripts["skill:doctor"], "node skills/northstar/scripts/doctor.mjs");
   assert.equal(pkg.scripts["skill:render-config"], "node skills/northstar/scripts/render-config.mjs");

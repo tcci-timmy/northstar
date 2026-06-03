@@ -8,9 +8,7 @@ workflow:
       run_mode: background_child
       agent: build
       model: gpt-5
-      load_skills:
-        - tdd
-        - git-master
+      load_skills: []
       prompt_template: "Implement {{issue_title}} from {{issue_body}}. Northstar will provide task JSON and expects {{expected_artifact_fields}}."
       artifact: implementation_result
       timeout_seconds: 7200
@@ -24,10 +22,7 @@ workflow:
       run_mode: background_child
       agent: review
       model: gpt-5
-      load_skills:
-        - review-work
-        - browser-qa
-        - git-master
+      load_skills: []
       artifact: verification_result
       timeout_seconds: 7200
 
@@ -35,8 +30,7 @@ workflow:
       run_mode: background_child
       agent: release
       model: gpt-5
-      load_skills:
-        - git-master
+      load_skills: []
       artifact: release_result
       timeout_seconds: 3600
 

@@ -56,11 +56,12 @@ if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.a
       ? await maybeWriteConfig({
         path: draft.path,
         content: draft.content,
+        workflowPath: draft.workflowPath,
+        workflowContent: draft.workflowContent,
         confirmed: options.confirmed,
         allowOverwrite: options.allowOverwrite,
       })
-      : { path: draft.path, wrote: false };
-
+      : { path: draft.path, wrote: false, workflowPath: draft.workflowPath, workflowWrote: false };
     console.log(JSON.stringify({ ...draft, ...writeResult }, null, 2));
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));

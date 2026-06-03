@@ -18,6 +18,11 @@ test("setup flow creates config draft and requires project confirmation", async 
   assert.equal(result.canWriteConfig, false);
   assert.equal(result.canMutateProject, false);
   assert.match(result.configDraft, /schema_version: "1\.1"/);
+  assert.match(result.configDraft, /path: \.northstar\/workflows\/issue-to-pr-release\.yaml/);
+  assert.equal(result.workflowPath, "/consumer/app/.northstar/workflows/issue-to-pr-release.yaml");
+  assert.match(result.workflowDraft, /id: issue_to_pr_release/);
+  assert.match(result.workflowDraft, /version: "2\.0"/);
+  assert.equal(result.metrics.skill_setup_includes_workflow_copy, 1);
   assert.match(result.configDraft, /db_path: \.northstar\/runtime\/control-plane\.sqlite3/);
   assert.match(result.configDraft, /development_capacity: 1/);
   assert.match(result.configDraft, /lease_timeout_seconds: 600/);
@@ -54,6 +59,8 @@ test("setup flow returns labels, project plan, doctor commands, and confirmation
   assert.ok(unconfirmed.doctorCommands.every((command) => Array.isArray(command.argv)), "doctor commands must be argv arrays");
   assert.ok(unconfirmed.doctorCommands.some((command) => command.argv.includes("skill:doctor")), "doctor commands should call the real skill doctor script");
   assert.match(unconfirmed.configDraft, /base_branch: trunk/);
+  assert.equal(unconfirmed.workflowPath, "/consumer/app/.northstar/workflows/issue-to-pr-release.yaml");
+  assert.match(unconfirmed.workflowDraft, /implementation_agent/);
 });
 
 test("status flow reads runtime, github, and project summary fields", async () => {

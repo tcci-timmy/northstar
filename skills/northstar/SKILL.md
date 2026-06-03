@@ -196,7 +196,7 @@ Ask:
 - B. Ask before every recovery action
 - C. Stop immediately and report diagnostics
 
-Classify failures as stale lock, expired lease, SDK failure, git push or PR failure, merge conflict, Project projection mismatch, browser/UAT failure, quarantined, or failed. Recovery Gate: medium/high-risk actions require explicit confirmation.
+Classify failures as stale lock, expired lease, SDK failure, runtime invariant violations (missing child run, invalid owner lease, host liveness loss), artifact validation failures, verifier artifact rejection, Project projection mismatch, browser/UAT failure, exception, quarantined, or failed. Apply workflow `exception_policy` automatic actions first (`retry_stage`, `retry_same_stage`, `return_to_stage`); use quarantine/fail only when rules demand or retries are exhausted. Recovery Gate: medium/high-risk actions require explicit confirmation.
 
 #### Step 10: Completion Report
 
@@ -214,10 +214,10 @@ Final reports must include repo URL, Project URL when enabled, issue URLs, PR UR
 
 1. Run doctor checks.
 2. Detect git root, GitHub remote, default branch, and existing `.northstar.yaml`.
-3. Render a config draft with `runtime.auto_release: true`, `runtime.host_adapter: codex`, and `github.project.enabled: false`.
+3. Render a config draft with `runtime.auto_release: true`, `runtime.host_adapter: codex`, and `github.project.enabled: false`, plus a workflow file draft copied from `skills/northstar/templates/workflow.issue-to-pr-release.yaml`.
 4. Plan labels and Project fields/views.
 5. Show the draft summary, label plan, Project plan, and doctor command argv arrays.
-6. Ask before writing `.northstar.yaml`.
+6. Ask before writing `.northstar.yaml` and `.northstar/workflows/issue-to-pr-release.yaml`.
 7. Ask separately before creating or mutating Project fields/views.
 
 ### Operate
@@ -249,13 +249,13 @@ Map issue operations to Northstar CLI command plans:
 
 1. Inspect runtime and GitHub state.
 2. Diagnose stuck state.
-3. Produce recovery options for stale locks, merge conflicts, failed or quarantined issues, stale branches or PRs, and Project projection failures.
+3. Produce recovery options for stale locks, runtime invariants, artifact validation failures, verifier artifact rejections, failed or quarantined issues, stale branches or PRs, and Project projection failures.
 4. Ask before medium or high-risk actions.
 
 ### Status
 
 1. Read runtime status, GitHub issue/PR status, and Project status.
-2. Summarize active issues, quarantined issues, stale locks, ready issues, open PRs, Project mismatches, blocked items, and release evidence.
+2. Summarize active issues, exception issues pending reconcile, quarantined issues, stale locks, ready issues, open PRs, Project mismatches, blocked items, and release evidence.
 3. Keep the report read-only.
 
 ### Raw SQLite Inspection

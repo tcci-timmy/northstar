@@ -20,6 +20,8 @@ export async function setupPlan(input = {}) {
   return {
     configDraft: configDraft.content,
     configPath: configDraft.path,
+    workflowDraft: configDraft.workflowContent,
+    workflowPath: configDraft.workflowPath,
     labelPlan: {
       labels: [...defaultLabels],
       canMutate: input.confirmedLabelMutation === true,
@@ -42,6 +44,7 @@ export async function setupPlan(input = {}) {
       skill_project_create_requires_confirmation: projectMode === "create_new" ? 1 : 0,
       skill_project_mutation_requires_confirmation: 1,
       skill_setup_doctor_commands_planned: 2,
+      skill_setup_includes_workflow_copy: 1,
     },
   };
 }

@@ -149,9 +149,12 @@ function parseArray(lines: ParsedLine[], start: number, indent: number): { value
   return { value, next: index };
 }
 
-function parseScalar(value: string): string | number | boolean {
+function parseScalar(value: string): string | number | boolean | unknown[] {
   if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
     return value.slice(1, -1);
+  }
+  if (value === "[]") {
+    return [];
   }
   if (value === "true") {
     return true;

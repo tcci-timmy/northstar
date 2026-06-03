@@ -14,6 +14,7 @@ test("northstar config renderer creates draft content and does not write by defa
   const { renderNorthstarConfigDraft } = await import(configRendererModule);
   const dir = await mkdtemp(join(tmpdir(), "northstar-config-renderer-"));
   const configPath = join(dir, "northstar.yaml");
+  const workflowPath = join(dir, ".northstar", "workflows", "issue-to-pr-release.yaml");
 
   try {
     const draft = await renderNorthstarConfigDraft({
@@ -44,8 +45,14 @@ test("northstar config renderer creates draft content and does not write by defa
     assert.match(draft.content, /github_sync_blocks_lifecycle: false/);
     assert.match(draft.content, /quarantine_requires_operator: true/);
     assert.equal(draft.skill_bootstrap_config_draft_created, 1);
+    assert.equal(draft.workflowPath, workflowPath);
+    assert.match(draft.workflowContent, /id: issue_to_pr_release/);
+    assert.match(draft.workflowContent, /version: "2\.0"/);
+    assert.match(draft.workflowContent, /implementation_agent/);
+    assert.equal(draft.skill_bootstrap_workflow_draft_created, 1);
     assert.equal(draft.skill_bootstrap_requires_confirmation, 1);
     await assert.rejects(() => access(configPath), { code: "ENOENT" });
+    await assert.rejects(() => access(workflowPath), { code: "ENOENT" });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -303,15 +310,30 @@ test("northstar config renderer maybeWriteConfig skips when confirmed false and 
   const { maybeWriteConfig } = await import(configRendererModule);
   const dir = await mkdtemp(join(tmpdir(), "northstar-config-renderer-"));
   const configPath = join(dir, "northstar.yaml");
+  const workflowPath = join(dir, ".northstar", "workflows", "issue-to-pr-release.yaml");
 
   try {
-    const skipped = await maybeWriteConfig({ path: configPath, content: "skipped", confirmed: false });
-    assert.deepEqual(skipped, { path: configPath, wrote: false });
+    const skipped = await maybeWriteConfig({
+      path: configPath,
+      content: "skipped",
+      workflowPath,
+      workflowContent: "workflow-skipped",
+      confirmed: false,
+    });
+    assert.deepEqual(skipped, { path: configPath, wrote: false, workflowPath, workflowWrote: false });
     await assert.rejects(() => access(configPath), { code: "ENOENT" });
+    await assert.rejects(() => access(workflowPath), { code: "ENOENT" });
 
-    const written = await maybeWriteConfig({ path: configPath, content: "written", confirmed: true });
-    assert.deepEqual(written, { path: configPath, wrote: true });
+    const written = await maybeWriteConfig({
+      path: configPath,
+      content: "written",
+      workflowPath,
+      workflowContent: "workflow-written",
+      confirmed: true,
+    });
+    assert.deepEqual(written, { path: configPath, wrote: true, workflowPath, workflowWrote: true });
     assert.equal(await readFile(configPath, "utf8"), "written");
+    assert.equal(await readFile(workflowPath, "utf8"), "workflow-written");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -321,7 +343,7 @@ test("northstar config renderer refuses to overwrite existing config unless expl
   const { maybeWriteConfig } = await import(configRendererModule);
   const dir = await mkdtemp(join(tmpdir(), "northstar-config-renderer-existing-"));
   const configPath = join(dir, ".northstar.yaml");
-
+  const workflowPath = join(dir, ".northstar", "workflows", "issue-to-pr-release.yaml");
   try {
     await writeFile(configPath, "existing", "utf8");
 
@@ -331,14 +353,25 @@ test("northstar config renderer refuses to overwrite existing config unless expl
     );
     assert.equal(await readFile(configPath, "utf8"), "existing");
 
+    await mkdir(join(dir, ".northstar", "workflows"), { recursive: true });
+    await writeFile(workflowPath, "existing-workflow", "utf8");
+    await assert.rejects(
+      () => maybeWriteConfig({ path: join(dir, "new-config.yaml"), content: "new", workflowPath, workflowContent: "new-workflow", confirmed: true }),
+      /NORTHSTAR_CONFIG_RENDER_EXISTING_WORKFLOW/,
+    );
+    assert.equal(await readFile(workflowPath, "utf8"), "existing-workflow");
+
     const written = await maybeWriteConfig({
       path: configPath,
       content: "new",
+      workflowPath,
+      workflowContent: "new-workflow",
       confirmed: true,
       allowOverwrite: true,
     });
-    assert.deepEqual(written, { path: configPath, wrote: true });
+    assert.deepEqual(written, { path: configPath, wrote: true, workflowPath, workflowWrote: true });
     assert.equal(await readFile(configPath, "utf8"), "new");
+    assert.equal(await readFile(workflowPath, "utf8"), "new-workflow");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

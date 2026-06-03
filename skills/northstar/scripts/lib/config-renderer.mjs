@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 export const GITHUB_REPO_REQUIRED_ERROR = "NORTHSTAR_CONFIG_RENDER_GITHUB_REPO_REQUIRED";
 export const EXISTING_CONFIG_ERROR = "NORTHSTAR_CONFIG_RENDER_EXISTING_CONFIG";
+export const EXISTING_WORKFLOW_ERROR = "NORTHSTAR_CONFIG_RENDER_EXISTING_WORKFLOW";
 
 export async function loadTemplate(path) {
   return readFile(path, "utf8");
@@ -45,26 +46,46 @@ export async function renderNorthstarConfigDraft(input) {
     .replaceAll("__GITHUB_REPO__", githubRepo)
     .replaceAll("__BASE_BRANCH__", input.baseBranch ?? "main");
 
+  const workflowPath = input.workflowPath ?? resolve(projectRoot, ".northstar/workflows/issue-to-pr-release.yaml");
+  const workflowContent = await loadTemplate(input.workflowTemplatePath ?? defaultWorkflowTemplatePath());
+
   return {
     path: configPath,
     content,
+    workflowPath,
+    workflowContent,
     skill_bootstrap_config_draft_created: 1,
+    skill_bootstrap_workflow_draft_created: 1,
     skill_bootstrap_requires_confirmation: 1,
   };
 }
 
-export async function maybeWriteConfig({ path, content, confirmed, allowOverwrite = false }) {
+export async function maybeWriteConfig({
+  path,
+  content,
+  workflowPath,
+  workflowContent,
+  confirmed,
+  allowOverwrite = false,
+}) {
   if (!confirmed) {
-    return { path, wrote: false };
+    return { path, wrote: false, workflowPath, workflowWrote: false };
   }
 
   if (!allowOverwrite && await pathExists(path)) {
     throw newNorthstarConfigRenderError(EXISTING_CONFIG_ERROR);
   }
+  if (workflowPath && !allowOverwrite && await pathExists(workflowPath)) {
+    throw newNorthstarConfigRenderError(EXISTING_WORKFLOW_ERROR);
+  }
 
   await mkdir(dirname(path), { recursive: true });
   await writeFile(path, content, "utf8");
-  return { path, wrote: true };
+  if (workflowPath && workflowContent !== undefined) {
+    await mkdir(dirname(workflowPath), { recursive: true });
+    await writeFile(workflowPath, workflowContent, "utf8");
+  }
+  return { path, wrote: true, workflowPath, workflowWrote: Boolean(workflowPath && workflowContent !== undefined) };
 }
 
 export async function renderConfigFromCwd({ cwd, githubRepo, baseBranch } = {}) {
@@ -88,6 +109,7 @@ export async function renderConfigFromCwd({ cwd, githubRepo, baseBranch } = {}) 
   return {
     ...draft,
     skill_bootstrap_existing_config_detected: await pathExists(configPath) ? 1 : 0,
+    skill_bootstrap_existing_workflow_detected: await pathExists(draft.workflowPath) ? 1 : 0,
   };
 }
 
@@ -107,6 +129,10 @@ function newNorthstarConfigRenderError(code) {
 
 function defaultTemplatePath() {
   return resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "templates", "northstar.yaml");
+}
+
+function defaultWorkflowTemplatePath() {
+  return resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "templates", "workflow.issue-to-pr-release.yaml");
 }
 
 async function readGitHubRepo(cwd) {
