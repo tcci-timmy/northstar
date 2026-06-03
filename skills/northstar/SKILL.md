@@ -36,10 +36,10 @@ Planning aliases:
 
 Planning content contracts:
 
-- `/northstar-grill` follows `mattpocock:grill-me`, `mattpocock:grill-with-docs`, and `superpowers:brainstorming`: ask exactly one question at a time, walk the decision tree branch-by-branch, inspect code/docs instead of asking when the answer is discoverable, and wait for user approval before moving to PRD/spec or implementation.
-- `/northstar-to-spec` follows `mattpocock:to-prd`: synthesize the already resolved context into a PRD/spec; do not interview the user again. The PRD/spec must include problem/objective, solution, numbered user stories, implementation decisions, testing decisions, out-of-scope items, major modules, and deep-module opportunities.
-- `/northstar-to-plan` follows `northstar:implementation-planning`: create a runtime-ready execution contract from the PRD/spec. The plan must include checkbox steps, exact commands, expected outcomes, focused verification, commit boundaries, workflow-stage mapping, issue-slicing hints, and runtime/Project evidence expectations. It may use proven implementation-planning practices as reference material, but it must not require another agent-specific planning skill.
-- `/northstar-to-issues` follows `mattpocock:to-issues`: convert the PRD/spec and implementation plan into independently grabbable tracer-bullet vertical slices. Each issue must be narrow, end-to-end, classified as AFK or HITL, dependency-aware, and reviewed for granularity/dependencies before `--apply --confirmed`.
+- `/northstar-grill` follows `northstar:planning-grill`: ask exactly one question at a time, walk the decision tree branch-by-branch, inspect code/docs instead of asking when the answer is discoverable, and wait for user approval before moving to PRD/spec or implementation.
+- `/northstar-to-spec` follows `northstar:planning-spec`: synthesize the already resolved context into a PRD/spec; do not interview the user again. The PRD/spec must include problem/objective, solution, numbered user stories, implementation decisions, testing decisions, out-of-scope items, major modules, and deep-module opportunities.
+- `/northstar-to-plan` follows `northstar:implementation-planning`: create a runtime-ready execution contract from the PRD/spec. The plan must include checkbox steps, exact commands, expected outcomes, focused verification, commit boundaries, workflow-stage mapping, issue-slicing hints, and runtime/Project evidence expectations.
+- `/northstar-to-issues` follows `northstar:issue-slicing`: convert the PRD/spec and implementation plan into independently grabbable tracer-bullet vertical slices. Each issue must be narrow, end-to-end, classified as AFK or HITL, dependency-aware, and reviewed for granularity/dependencies before `--apply --confirmed`.
 
 `/northstar-execute` must use Guided auto by default: show the issue queue, dependency order, workflow, role, host adapter, release mode, and expected effects before starting watch.
 

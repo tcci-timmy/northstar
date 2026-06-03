@@ -4,7 +4,7 @@ export const SECRET_LEAK_DETECTED_ERROR = "NORTHSTAR_SPEC_PLAN_SECRET_LEAK_DETEC
 export const INVALID_INPUT_ERROR = "NORTHSTAR_SPEC_PLAN_INPUT_INVALID";
 
 const allowedModes = new Set(["dry-run", "apply"]);
-const toIssuesSkillLineage = Object.freeze(["mattpocock:to-issues"]);
+const toIssuesSkillLineage = Object.freeze(["northstar:issue-slicing"]);
 const toIssuesContract = Object.freeze({
   usesTracerBulletVerticalSlices: true,
   avoidsHorizontalLayerSlicing: true,
@@ -73,7 +73,7 @@ export function generateIssueDraftsFromSpecPlan(input = {}) {
     },
     metrics: {
       spec_plan_inputs_validated: 1,
-      to_issues_contract_present: 1,
+      issue_slicing_contract_present: 1,
       issues_generated_from_plan: issueDrafts.length,
       issue_acceptance_criteria_present: issueDrafts.every((draft) => hasSpecifiedSection(draft.body, "Acceptance Criteria")) ? 1 : 0,
       issue_quantitative_metrics_present: issueDrafts.every((draft) => hasSpecifiedSection(draft.body, "Quantitative Metrics")) ? 1 : 0,
@@ -272,7 +272,7 @@ function issueDraftForTask({ task, mode, specSections, specPath, planPath, depen
     .map((edge) => `Depends-On: #${issueNumbersByTaskId.get(edge.to)}`)
     .join("\n") || "None.";
   const body = [
-    "Planning Source Contract: mattpocock:to-issues",
+    "Planning Source Contract: northstar:issue-slicing",
     "",
     "## Tracer Bullet Vertical Slice",
     "- This issue must be a narrow end-to-end slice, not a horizontal layer-only task.",

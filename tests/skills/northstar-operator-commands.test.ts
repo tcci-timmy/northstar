@@ -223,7 +223,7 @@ test("northstar operator commands map planning aliases to planning modes", async
     "--dry-run",
   ]);
   assert.equal(issuePlan.metadata.planning_mode, "issue-table");
-  assert.deepEqual(issuePlan.metadata.skill_lineage, ["mattpocock:to-issues"]);
+  assert.deepEqual(issuePlan.metadata.skill_lineage, ["northstar:issue-slicing"]);
 
   const implementationPlan = commandPlanForIntent({
     intent: "/northstar-to-plan",
@@ -232,6 +232,22 @@ test("northstar operator commands map planning aliases to planning modes", async
     planPath: "docs/plans/example.md",
   });
   assert.deepEqual(implementationPlan.metadata.skill_lineage, ["northstar:implementation-planning"]);
+
+  const grillPlan = commandPlanForIntent({
+    intent: "/northstar-grill",
+    configPath,
+    briefPath: "docs/briefs/example.md",
+  });
+  assert.deepEqual(grillPlan.metadata.skill_lineage, ["northstar:planning-grill"]);
+
+  const specPlan = commandPlanForIntent({
+    intent: "/northstar-to-spec",
+    configPath,
+    briefPath: "docs/briefs/example.md",
+    answersPath: "docs/briefs/example-answers.md",
+    specPath: "docs/specs/example.md",
+  });
+  assert.deepEqual(specPlan.metadata.skill_lineage, ["northstar:planning-spec"]);
 });
 
 test("northstar operator command validation is isolated from exported intent mutations", async () => {

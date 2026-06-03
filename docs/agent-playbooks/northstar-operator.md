@@ -34,6 +34,7 @@ This playbook is the shared Northstar operator contract for Codex, Claude, OpenC
 
 ### Grill
 
+- Follow the `northstar:planning-grill` contract.
 - Ask exactly one question at a time.
 - Walk the decision tree branch-by-branch.
 - If the answer is discoverable from source, docs, config, runtime state, git history, or GitHub state, inspect those sources instead of asking the operator.
@@ -41,6 +42,7 @@ This playbook is the shared Northstar operator contract for Codex, Claude, OpenC
 
 ### PRD / Spec
 
+- Follow the `northstar:planning-spec` contract.
 - Synthesize known context; do not restart an interview.
 - Include objective, product requirements, user stories, implementation decisions, testing decisions, out-of-scope items, acceptance criteria, quantitative metrics, required tests, major modules, and deep-module opportunities.
 - Leave unresolved questions in Open Questions instead of inventing answers.
@@ -59,6 +61,7 @@ This playbook is the shared Northstar operator contract for Codex, Claude, OpenC
 
 ### Issues
 
+- Follow the `northstar:issue-slicing` contract.
 - Generate tracer-bullet vertical slices, not horizontal layer-only tickets.
 - Classify each issue as AFK or HITL.
 - Include dependencies, acceptance criteria, quantitative metrics, required tests, source spec path, source plan path, and Northstar execution notes.

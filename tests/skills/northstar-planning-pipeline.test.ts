@@ -26,7 +26,7 @@ test("northstar planning pipeline grills incomplete briefs into actionable quest
   });
 
   assert.equal(result.mode, "grill");
-  assert.deepEqual(result.skillLineage, ["mattpocock:grill-me", "mattpocock:grill-with-docs", "superpowers:brainstorming"]);
+  assert.deepEqual(result.skillLineage, ["northstar:planning-grill"]);
   assert.deepEqual(result.contract, {
     asksOneQuestionAtATime: true,
     resolvesDecisionTreeBranches: true,
@@ -37,10 +37,10 @@ test("northstar planning pipeline grills incomplete briefs into actionable quest
   assert.equal(result.nextQuestion.id, result.questions[0].id);
   assert.ok(result.questions.every((question) => question.id && question.prompt && question.reason));
   assert.match(result.markdown, /# Northstar Planning Grill/);
-  assert.match(result.markdown, /## Skill Compatibility/);
-  assert.match(result.markdown, /grill-me/);
-  assert.match(result.markdown, /grill-with-docs/);
-  assert.match(result.markdown, /superpowers:brainstorming/);
+  assert.match(result.markdown, /## Northstar Grill Contract/);
+  assert.match(result.markdown, /northstar:planning-grill/);
+  assert.doesNotMatch(result.markdown, /mattpocock:/);
+  assert.doesNotMatch(result.markdown, /superpowers:/);
   assert.match(result.markdown, /docs\/briefs\/todo\.md/);
   assert.equal(result.metrics.planning_grill_questions_generated >= 3, true);
 });
@@ -59,7 +59,7 @@ test("northstar planning pipeline turns brief and answers into a standard spec",
   });
 
   assert.equal(result.mode, "spec");
-  assert.deepEqual(result.skillLineage, ["mattpocock:to-prd"]);
+  assert.deepEqual(result.skillLineage, ["northstar:planning-spec"]);
   assert.deepEqual(result.contract, {
     interviewsUserAgain: false,
     synthesizesExistingContext: true,
@@ -68,7 +68,7 @@ test("northstar planning pipeline turns brief and answers into a standard spec",
   });
   assert.match(result.markdown, /# Todo Planning Workflow Spec/);
   for (const heading of [
-    "## Skill Compatibility",
+    "## Northstar Spec Contract",
     "## Objective",
     "## Source Brief",
     "## Constraints",
@@ -82,13 +82,15 @@ test("northstar planning pipeline turns brief and answers into a standard spec",
     assert.match(result.markdown, new RegExp(heading.replaceAll("#", "\\#")));
   }
   assert.match(result.markdown, /Browser evidence is required/);
-  assert.match(result.markdown, /to-prd/);
+  assert.match(result.markdown, /northstar:planning-spec/);
+  assert.doesNotMatch(result.markdown, /mattpocock:/);
+  assert.doesNotMatch(result.markdown, /superpowers:/);
   assert.match(result.markdown, /Do not interview/);
   assert.match(result.markdown, /Implementation Decisions/);
   assert.match(result.markdown, /Testing Decisions/);
   assert.match(result.markdown, /Out of Scope/);
   assert.equal(result.metrics.planning_spec_generated, 1);
-  assert.equal(result.metrics.planning_prd_contract_present, 1);
+  assert.equal(result.metrics.planning_spec_contract_present, 1);
 });
 
 test("northstar planning pipeline turns a spec into an implementation plan compatible with issue intake", async () => {
@@ -128,6 +130,7 @@ test("northstar planning pipeline turns a spec into an implementation plan compa
   assert.match(plan.markdown, /## Runtime Workflow Map/);
   assert.match(plan.markdown, /## Issue Generation Guidance/);
   assert.match(plan.markdown, /northstar:implementation-planning/);
+  assert.doesNotMatch(plan.markdown, /mattpocock:/);
   assert.match(plan.markdown, /### Task 1:/);
   assert.match(plan.markdown, /### Task 2:/);
   assert.match(plan.markdown, /- \[ \] \*\*Step 1:/);
@@ -143,14 +146,17 @@ test("northstar planning pipeline turns a spec into an implementation plan compa
     repo: "owner/repo",
   });
   assert.equal(issues.issueDrafts.length >= 2, true);
-  assert.equal(issues.skillLineage.includes("mattpocock:to-issues"), true);
+  assert.equal(issues.skillLineage.includes("northstar:issue-slicing"), true);
   assert.deepEqual(issues.contract, {
     usesTracerBulletVerticalSlices: true,
     avoidsHorizontalLayerSlicing: true,
     asksApprovalBeforeCreation: true,
     classifiesAfkOrHitl: true,
   });
-  assert.match(issues.issueDrafts[0].body, /Planning Source Contract: mattpocock:to-issues/);
+  assert.equal(issues.metrics.issue_slicing_contract_present, 1);
+  assert.match(issues.issueDrafts[0].body, /Planning Source Contract: northstar:issue-slicing/);
+  assert.doesNotMatch(issues.issueDrafts[0].body, /mattpocock:/);
+  assert.doesNotMatch(issues.issueDrafts[0].body, /superpowers:/);
   assert.match(issues.issueDrafts[0].body, /Tracer Bullet Vertical Slice/);
   assert.match(issues.issueDrafts[0].body, /Type: AFK/);
   assert.match(issues.issueDrafts[0].body, /What to build/);

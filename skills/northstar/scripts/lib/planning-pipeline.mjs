@@ -3,8 +3,8 @@ const sectionNames = Object.freeze([
   "Quantitative Metrics",
   "Required Tests",
 ]);
-const grillSkillLineage = Object.freeze(["mattpocock:grill-me", "mattpocock:grill-with-docs", "superpowers:brainstorming"]);
-const prdSkillLineage = Object.freeze(["mattpocock:to-prd"]);
+const grillSkillLineage = Object.freeze(["northstar:planning-grill"]);
+const specSkillLineage = Object.freeze(["northstar:planning-spec"]);
 const implementationPlanSkillLineage = Object.freeze(["northstar:implementation-planning"]);
 const grillContract = Object.freeze({
   asksOneQuestionAtATime: true,
@@ -61,12 +61,12 @@ export function generatePlanningGrill(input = {}) {
     "## Questions",
     ...uniqueQuestions.map((question, index) => `${index + 1}. ${question.prompt}\n   Reason: ${question.reason}`),
     "",
-    "## Skill Compatibility",
+    "## Northstar Grill Contract",
+    "- Source contract: northstar:planning-grill.",
     "- Ask exactly one question at a time; do not bundle the whole queue into a single user prompt.",
     "- Walk the design decision tree branch-by-branch until each dependency is resolved.",
     "- If a question can be answered by reading code or docs, inspect those sources instead of asking the user.",
     "- Do not proceed to implementation, PRD, or issue creation until the user approves the resolved direction.",
-    "- Compatible source skills: mattpocock:grill-me, mattpocock:grill-with-docs, superpowers:brainstorming.",
     "",
     "## Next Question",
     `${uniqueQuestions[0]?.prompt ?? "No unresolved questions."}`,
@@ -108,8 +108,9 @@ export function generatePlanningSpec(input = {}) {
   const markdown = [
     `# ${title} Spec`,
     "",
-    "## Skill Compatibility",
-    "- mattpocock:to-prd: synthesize known conversation, brief, and codebase context into a PRD.",
+    "## Northstar Spec Contract",
+    "- Source contract: northstar:planning-spec.",
+    "- Synthesize known conversation, brief, and codebase context into a PRD/spec.",
     "- Do not interview the user again during this stage; unresolved questions stay in Open Questions.",
     "- Include major modules and deep-module opportunities so implementation can target stable interfaces.",
     "- This document is the approved source for `plan-implementation` and `plan-issues`.",
@@ -161,12 +162,12 @@ export function generatePlanningSpec(input = {}) {
   return {
     mode: "spec",
     title,
-    skillLineage: [...prdSkillLineage],
+    skillLineage: [...specSkillLineage],
     contract: { ...prdContract },
     markdown,
     metrics: {
       planning_spec_generated: 1,
-      planning_prd_contract_present: 1,
+      planning_spec_contract_present: 1,
       planning_spec_acceptance_present: hasSpecified(acceptance) ? 1 : 0,
       planning_spec_required_tests_present: hasSpecified(tests) ? 1 : 0,
       secret_leaks_in_planning_output: 0,
@@ -203,7 +204,7 @@ export function generateImplementationPlan(input = {}) {
     "- Each task must be small enough to become one GitHub issue or a clearly ordered issue dependency.",
     "- Each task must include exact commands, expected outcomes, verification evidence, and a commit boundary.",
     "- Each task must state the runtime or Project evidence affected when the work changes orchestration, release, recovery, or browser verification.",
-    "- Downstream `plan-issues` converts these tasks into mattpocock:to-issues tracer-bullet vertical slices.",
+    "- Downstream `plan-issues` converts these tasks into Northstar issue-slicing vertical slices.",
     "",
     "## Runtime Workflow Map",
     "- Default domain: software_development.",

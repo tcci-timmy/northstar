@@ -55,15 +55,15 @@ test("northstar skill documents phase commands and aliases", async () => {
   }
 
   for (const contract of [
-    "mattpocock:grill-me",
-    "mattpocock:grill-with-docs",
-    "mattpocock:to-prd",
-    "mattpocock:to-issues",
-    "superpowers:brainstorming",
+    "northstar:planning-grill",
+    "northstar:planning-spec",
     "northstar:implementation-planning",
+    "northstar:issue-slicing",
   ]) {
     assert.match(skill, new RegExp(contract.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   }
+  assert.doesNotMatch(skill, /mattpocock:/);
+  assert.doesNotMatch(skill, /superpowers:/);
 });
 
 test("northstar skill defines an interactive ask-question workflow from init to completion", async () => {

@@ -49,11 +49,11 @@ const planningIntentMap = Object.freeze({
   "/northstar-to-issues": "issue-table",
 });
 const planningSkillLineageByIntent = Object.freeze({
-  "/northstar-plan": ["mattpocock:grill-me", "mattpocock:grill-with-docs", "superpowers:brainstorming"],
-  "/northstar-grill": ["mattpocock:grill-me", "mattpocock:grill-with-docs", "superpowers:brainstorming"],
-  "/northstar-to-spec": ["mattpocock:to-prd"],
+  "/northstar-plan": ["northstar:planning-grill"],
+  "/northstar-grill": ["northstar:planning-grill"],
+  "/northstar-to-spec": ["northstar:planning-spec"],
   "/northstar-to-plan": ["northstar:implementation-planning"],
-  "/northstar-to-issues": ["mattpocock:to-issues"],
+  "/northstar-to-issues": ["northstar:issue-slicing"],
 });
 
 export function commandPlanForIntent(input = {}) {
