@@ -2,8 +2,20 @@ import type { HistoryEntry } from "../types/control-plane.ts";
 import type { WorkflowDefinition } from "../types/workflow.ts";
 import { redactSecrets } from "./redaction.ts";
 
-export type ArtifactKind = "worker_result" | "evidence_packet" | "release_result";
-export type ArtifactStatus = "success" | "pass" | "blocked" | "failed_retryable" | "failed_terminal";
+export type ArtifactKind =
+  | "worker_result"
+  | "evidence_packet"
+  | "implementation_result"
+  | "verification_result"
+  | "release_result";
+export type ArtifactStatus =
+  | "success"
+  | "pass"
+  | "completed"
+  | "ready_for_verification"
+  | "blocked"
+  | "failed_retryable"
+  | "failed_terminal";
 
 export type ArtifactValidationErrorCode =
   | "ARTIFACT_BINDING_MISMATCH"
@@ -42,8 +54,22 @@ export interface NormalizedArtifact {
 }
 
 const rawLogFields = new Set(["raw_transcript", "raw_browser_trace", "terminal_log", "full_log"]);
-const allowedKinds = new Set(["worker_result", "evidence_packet", "release_result"]);
-const allowedStatuses = new Set(["success", "pass", "blocked", "failed_retryable", "failed_terminal"]);
+const allowedKinds = new Set([
+  "worker_result",
+  "evidence_packet",
+  "implementation_result",
+  "verification_result",
+  "release_result",
+]);
+const allowedStatuses = new Set([
+  "success",
+  "pass",
+  "completed",
+  "ready_for_verification",
+  "blocked",
+  "failed_retryable",
+  "failed_terminal",
+]);
 
 export function validateArtifactPayload(value: unknown, workflow?: WorkflowDefinition): NormalizedArtifact {
   const record = objectValue(value, "artifact");
@@ -114,6 +140,52 @@ export function validateArtifactPayload(value: unknown, workflow?: WorkflowDefin
     }
   }
 
+  if (artifact_kind === "implementation_result" && normalized.status === "ready_for_verification") {
+    const pr = objectValue(record.pr, "pr");
+    requireString(pr.url, "pr.url");
+    numberValue(pr.number, "pr.number");
+    requireStringArray(record.changed_files, "changed_files");
+    requireArray(record.commands_run, "commands_run");
+    requireString(record.self_check_summary, "self_check_summary");
+    requireArray(record.evidence, "evidence");
+  }
+
+  if (artifact_kind === "verification_result" && normalized.status === "pass") {
+    const review = objectValue(record.review, "review");
+    if (typeof review.requirements_passed !== "boolean") {
+      throw new ArtifactValidationError("ARTIFACT_FIELD_TYPE", "review.requirements_passed", "review.requirements_passed must be a boolean");
+    }
+    if (typeof review.code_review_passed !== "boolean") {
+      throw new ArtifactValidationError("ARTIFACT_FIELD_TYPE", "review.code_review_passed", "review.code_review_passed must be a boolean");
+    }
+
+    const functionalReview = objectValue(record.functional_review, "functional_review");
+    if (functionalReview.required === true && functionalReview.status !== "pass") {
+      throw new ArtifactValidationError(
+        "ARTIFACT_FIELD_TYPE",
+        "functional_review.status",
+        "required functional review must have status=pass",
+      );
+    }
+
+    const browserEvidence = objectValue(record.browser_evidence, "browser_evidence");
+    if (browserEvidence.required === true && booleanValue(browserEvidence.ran, "browser_evidence.ran") !== true) {
+      throw new ArtifactValidationError(
+        "ARTIFACT_BROWSER_EVIDENCE_REQUIRED",
+        "browser_evidence.ran",
+        "required browser evidence must run",
+      );
+    }
+
+    if (record.release_recommendation !== "ready_for_release") {
+      throw new ArtifactValidationError(
+        "ARTIFACT_FIELD_TYPE",
+        "release_recommendation",
+        "pass verification_result requires release_recommendation=ready_for_release",
+      );
+    }
+  }
+
   if (artifact_kind === "release_result" && normalized.status === "success") {
     numberValue(record.pr_number, "pr_number");
     const mergeStatus = stringValue(record.merge_status, "merge_status");
@@ -121,6 +193,21 @@ export function validateArtifactPayload(value: unknown, workflow?: WorkflowDefin
       throw new ArtifactValidationError("ARTIFACT_MERGE_NOT_CONFIRMED", "merge_status", "release success requires merge_status=merged");
     }
     requireString(record.merged_sha, "merged_sha");
+  }
+
+  if (artifact_kind === "release_result" && normalized.status === "completed") {
+    const release = objectValue(record.release, "release");
+    if (booleanValue(release.confirmed, "release.confirmed") !== true) {
+      throw new ArtifactValidationError(
+        "ARTIFACT_MERGE_NOT_CONFIRMED",
+        "release.confirmed",
+        "release completed requires release.confirmed=true",
+      );
+    }
+    requireString(release.merge_commit, "release.merge_commit");
+    const issueUpdate = objectValue(record.issue_update, "issue_update");
+    requireString(issueUpdate.comment_summary, "issue_update.comment_summary");
+    requireArray(record.evidence, "evidence");
   }
 
   if (customSchema) {

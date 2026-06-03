@@ -180,6 +180,63 @@ test("release_result success requires merge confirmation fields", () => {
   assert.equal(artifact.artifact_kind, "release_result");
 });
 
+test("implementation_result ready_for_verification requires PR and command evidence", () => {
+  const artifact = validateArtifactPayload({
+    schema_version: "1.0",
+    artifact_kind: "implementation_result",
+    status: "ready_for_verification",
+    retryable: false,
+    issue_number: 123,
+    role: "implementation_agent",
+    observed_at: "2026-06-03T12:00:00.000Z",
+    summary: "Implemented todo filtering and opened PR #456.",
+    pr: {
+      url: "https://github.com/owner/repo/pull/456",
+      number: 456,
+      head_ref: "northstar/issue-123-todo-filter",
+      head_sha: "abc123",
+    },
+    changed_files: ["app.js", "tests/todo-filter.test.js"],
+    commands_run: [{ command: "npm test", status: "passed", summary: "12 tests passed." }],
+    self_check_summary: "All issue requirements implemented and locally tested.",
+    evidence: [{ type: "pull_request", url: "https://github.com/owner/repo/pull/456" }],
+    next_action: "verify",
+  });
+
+  assert.equal(artifact.artifact_kind, "implementation_result");
+  assert.equal(artifact.status, "ready_for_verification");
+});
+
+test("release_result completed requires confirmed release and issue update", () => {
+  const artifact = validateArtifactPayload({
+    schema_version: "1.0",
+    artifact_kind: "release_result",
+    status: "completed",
+    retryable: false,
+    issue_number: 123,
+    role: "release_agent",
+    observed_at: "2026-06-03T13:00:00.000Z",
+    summary: "PR #456 was merged successfully.",
+    pr: { url: "https://github.com/owner/repo/pull/456", number: 456 },
+    release: {
+      confirmed: true,
+      type: "github_pr_merge",
+      merge_commit: "def456",
+      released_at: "2026-06-03T13:00:00.000Z",
+    },
+    evidence: [{ type: "merge_commit", value: "def456" }],
+    issue_update: {
+      comment_summary: "Released via PR #456.",
+      close_issue: true,
+      labels_to_add: ["northstar:released"],
+      labels_to_remove: ["northstar:ready"],
+    },
+  });
+
+  assert.equal(artifact.artifact_kind, "release_result");
+  assert.equal(artifact.status, "completed");
+});
+
 test("artifact validators reject invalid payloads with stable codes", () => {
   const invalidCases = [
     [{ ...common, artifact_kind: "worker_result" }, "ARTIFACT_MISSING_FIELD"],
