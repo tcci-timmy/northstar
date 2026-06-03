@@ -138,7 +138,7 @@ export function submitVerifierArtifact(input: {
 }
 
 function artifactEventStatus(status: unknown): "succeeded" | "blocked" | "failed_retryable" | "failed_terminal" {
-  if (status === "success" || status === "pass") return "succeeded";
+  if (status === "success" || status === "pass" || status === "ready_for_verification" || status === "completed") return "succeeded";
   if (status === "blocked" || status === "failed_retryable" || status === "failed_terminal") return status;
   return "failed_retryable";
 }

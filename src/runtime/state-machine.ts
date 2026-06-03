@@ -100,6 +100,18 @@ export type RuntimeEvent =
       labels?: string[];
     }
   | { type: "effect_result"; effect_type: string; status: "failed"; last_error: string; next_retry_at: string }
+  | {
+      type: "exception_raised";
+      at: string;
+      category: string;
+      severity: "retryable" | "terminal" | "blocked";
+      retryable: boolean;
+      summary: string;
+      source_child_run_id?: string;
+      artifact_kind?: string;
+      status?: string;
+      payload?: Record<string, unknown>;
+    }
   | { type: "resume_quarantined"; lease?: OwnerLease; host_liveness?: "live" | "missing" | "unknown" }
   | {
       type: "verifier_artifact_recovered";
@@ -289,6 +301,9 @@ function applyRuntimeEvent(
     case "effect_result":
       recordEffectResult(result, event);
       return;
+    case "exception_raised":
+      raiseException(result, workflow, event);
+      return;
     case "resume_quarantined":
       resumeQuarantined(result, event);
       return;
@@ -423,16 +438,22 @@ function applyChildArtifact(
           reason: error.code,
           path: error.path,
         }));
-        if (childRun) {
-          childRun.status = "failed_retryable";
-          childRun.last_seen_at = event.at;
-          childRun.artifact_history_id = event.artifact_history_id;
-        }
-        const stage = currentStage(result.snapshot, workflow);
-        const target = childTarget(stage, "failed_retryable");
-        if (target) {
-          applyTransitionTargetWithRetryBudget(result, workflow, stage, target, "failed_retryable");
-        }
+        raiseException(result, workflow, {
+          type: "exception_raised",
+          at: event.at,
+          category: "artifact_validation",
+          severity: "retryable",
+          retryable: true,
+          summary: `${error.code} at ${error.path}`,
+          source_child_run_id: event.child_run_id,
+          artifact_kind: event.artifact_kind ?? stringValueForException(event.payload?.artifact_kind),
+          status: stringValueForException(event.payload?.status) ?? event.status,
+          payload: {
+            reason: error.code,
+            path: error.path,
+            artifact: event.payload ?? {},
+          },
+        });
         return;
       }
       throw error;
@@ -445,6 +466,43 @@ function applyChildArtifact(
     childRun.status = childStatusFromArtifact(event.status);
     childRun.last_seen_at = event.at;
     childRun.artifact_history_id = event.artifact_history_id;
+  }
+
+  if (event.status === "blocked" || event.status === "failed_retryable" || event.status === "failed_terminal") {
+    raiseException(result, workflow, {
+      type: "exception_raised",
+      at: event.at,
+      category: "agent_reported_failure",
+      severity: event.status === "blocked" ? "blocked" : event.status === "failed_terminal" ? "terminal" : "retryable",
+      retryable: event.status !== "failed_terminal",
+      summary: event.summary ?? `${event.status} child artifact`,
+      source_child_run_id: event.child_run_id,
+      artifact_kind: event.artifact_kind ?? stringValueForException(event.payload?.artifact_kind),
+      status: stringValueForException(event.payload?.status) ?? event.status,
+      payload: event.payload,
+    });
+    appendHistory(result, "child_artifact_received", {
+      ...(event.payload ?? {}),
+      child_run_id: event.child_run_id,
+      status: event.status,
+      artifact_history_id: event.artifact_history_id,
+      ...(event.artifact_kind === undefined ? {} : { artifact_kind: event.artifact_kind }),
+      ...(event.schema_version === undefined ? {} : { schema_version: event.schema_version }),
+      ...(event.role === undefined ? {} : { role: event.role }),
+      ...(event.summary === undefined ? {} : { summary: event.summary }),
+    });
+    return;
+  }
+
+  const artifactKind = event.artifact_kind ?? stringValueForException(event.payload?.artifact_kind);
+  if (artifactKind === "release_result" && event.payload?.status === "completed") {
+    const releasePayload = objectLike(event.payload.release);
+    result.snapshot.runtime_context_json.release = {
+      ...(result.snapshot.runtime_context_json.release ?? {}),
+      confirmed: true,
+      merge_commit: releasePayload.merge_commit,
+      issue_update: objectLike(event.payload.issue_update),
+    };
   }
 
   const stage = currentStage(result.snapshot, workflow);
@@ -819,6 +877,50 @@ function recordEffectResult(
   });
 }
 
+function raiseException(
+  result: StateMachineResult,
+  workflow: WorkflowDefinition,
+  event: Extract<RuntimeEvent, { type: "exception_raised" }>,
+): void {
+  const snapshot = result.snapshot;
+  const sourceLifecycle = snapshot.lifecycle_state;
+  const sourceStage = snapshot.runtime_context_json.stage_cursor ?? firstStageName(workflow);
+  const sourceRole = workflow.stages[sourceStage]?.role;
+  const previousException = objectLike(snapshot.runtime_context_json.exception);
+  const previousAttempt = typeof previousException.attempt_count === "number" ? previousException.attempt_count : 0;
+
+  delete snapshot.current_session_id;
+  delete snapshot.runtime_context_json.owner_lease;
+  snapshot.lifecycle_state = "exception";
+  snapshot.runtime_context_json.exception = {
+    id: `exc_${Date.parse(event.at) || Date.now()}_${result.history.length + 1}`,
+    state: "pending_reconcile",
+    source_lifecycle: sourceLifecycle,
+    source_stage: sourceStage,
+    source_role: sourceRole,
+    source_child_run_id: event.source_child_run_id,
+    artifact_kind: event.artifact_kind,
+    status: event.status,
+    category: event.category,
+    severity: event.severity,
+    retryable: event.retryable,
+    summary: event.summary,
+    attempt_count: previousAttempt + 1,
+    payload: event.payload ?? {},
+    created_at: event.at,
+    last_reconciled_at: null,
+  };
+
+  for (const childRun of snapshot.runtime_context_json.child_runs ?? []) {
+    if (childRun.status === "running" || childRun.status === "queued") {
+      childRun.status = event.severity === "blocked" ? "blocked" : "failed";
+      childRun.last_seen_at = event.at;
+    }
+  }
+
+  appendHistory(result, "exception_raised", snapshot.runtime_context_json.exception as Record<string, unknown>);
+}
+
 function resumeQuarantined(
   result: StateMachineResult,
   event: Extract<RuntimeEvent, { type: "resume_quarantined" }>,
@@ -958,6 +1060,10 @@ function artifactStatusFromChildEvent(event: Extract<RuntimeEvent, { type: "chil
   if (event.status !== "succeeded") {
     return event.status;
   }
+  const payloadStatus = event.payload?.status;
+  if (typeof payloadStatus === "string" && ["ready_for_verification", "pass", "completed"].includes(payloadStatus)) {
+    return payloadStatus;
+  }
   const artifactKind = event.artifact_kind ?? event.payload?.artifact_kind;
   if (artifactKind === "evidence_packet") {
     return "pass";
@@ -978,6 +1084,17 @@ function artifactIssueNumber(snapshot: IssueSnapshot): number {
     }
   }
   return Number(snapshot.issue_id);
+}
+
+function stringValueForException(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function objectLike(value: unknown): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return {};
+  }
+  return value as Record<string, unknown>;
 }
 
 function appendHistory(result: StateMachineResult, event_type: string, payload: Record<string, unknown>): void {

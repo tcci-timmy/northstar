@@ -96,23 +96,22 @@ const transitionCases = [
     expectedStage: "verification",
   },
   {
-    name: "child blocked follows workflow blocked transition",
+    name: "child blocked enters exception lifecycle",
     snapshot: newIssueSnapshot("9", { lifecycle_state: "running", owner_lease: lease, stage_cursor: "implementation" }),
     events: [{ type: "child_artifact", child_run_id: "missing", status: "blocked", artifact_history_id: 11, at: now }],
-    expectedLifecycle: "quarantined",
+    expectedLifecycle: "exception",
   },
   {
-    name: "retryable child failure stays on implementation",
+    name: "retryable child failure enters exception lifecycle",
     snapshot: newIssueSnapshot("10", { lifecycle_state: "running", owner_lease: lease, stage_cursor: "implementation" }),
     events: [{ type: "child_artifact", child_run_id: "missing", status: "failed_retryable", artifact_history_id: 12, at: now }],
-    expectedLifecycle: "running",
-    expectedStage: "implementation",
+    expectedLifecycle: "exception",
   },
   {
-    name: "terminal child failure moves to failed",
+    name: "terminal child failure enters exception lifecycle",
     snapshot: newIssueSnapshot("11", { lifecycle_state: "running", owner_lease: lease, stage_cursor: "implementation" }),
     events: [{ type: "child_artifact", child_run_id: "missing", status: "failed_terminal", artifact_history_id: 13, at: now }],
-    expectedLifecycle: "failed",
+    expectedLifecycle: "exception",
   },
   {
     name: "projection failure does not change lifecycle",
@@ -338,7 +337,7 @@ test("child artifact submission records artifact history id on the child run", (
   assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.artifact_history_id, 42);
 });
 
-test("invalid child artifact records rejection and applies retryable workflow transition", () => {
+test("invalid child artifact records rejection and raises exception", () => {
   const result = applyRuntimeEvents(
     newIssueSnapshot("artifact-reject-1", {
       lifecycle_state: "running",
@@ -368,11 +367,10 @@ test("invalid child artifact records rejection and applies retryable workflow tr
     }],
   );
 
-  assert.equal(result.snapshot.lifecycle_state, "running");
-  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
+  assert.equal(result.snapshot.lifecycle_state, "exception");
   assert.equal(result.history.some((entry) => entry.event_type === "artifact_rejected"), true);
-  assert.equal(result.history.some((entry) => entry.event_type === "retry_scheduled"), true);
-  assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.status, "failed_retryable");
+  assert.equal(result.history.some((entry) => entry.event_type === "exception_raised"), true);
+  assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.status, "failed");
 });
 
 test("child artifact validation keeps runtime envelope fields canonical over worker payload aliases", () => {
@@ -484,10 +482,10 @@ test("child artifact validation rejects explicit payload issue mismatch", () => 
     }],
   );
 
-  assert.equal(result.snapshot.lifecycle_state, "running");
-  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
+  assert.equal(result.snapshot.lifecycle_state, "exception");
   assert.equal(result.history.some((entry) => entry.event_type === "artifact_rejected"), true);
-  assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.status, "failed_retryable");
+  assert.equal(result.history.some((entry) => entry.event_type === "exception_raised"), true);
+  assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.status, "failed");
 });
 
 test("active lifecycle states are stable", () => {
@@ -577,7 +575,7 @@ test("domain workflow advances by canonical child artifacts without coding role 
   assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.role, "writer");
 });
 
-test("retryable verification failure consumes retry budget before returning to implementation", () => {
+test("retryable verification failure raises exception instead of immediate stage retry", () => {
   const snapshot = newIssueSnapshot("retry-budget-1", {
     lifecycle_state: "verifying",
     owner_lease: { ...lease, role: "pr_verifier" },
@@ -602,18 +600,22 @@ test("retryable verification failure consumes retry budget before returning to i
     at: now,
   }]);
 
-  assert.equal(result.snapshot.lifecycle_state, "running");
-  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
-  assert.equal(result.snapshot.runtime_context_json.retry_count, 1);
-  assert.equal(result.history.some((entry) => entry.event_type === "retry_scheduled"), true);
+  assert.equal(result.snapshot.lifecycle_state, "exception");
+  assert.equal(result.snapshot.runtime_context_json.exception?.attempt_count, 1);
+  assert.equal(result.history.some((entry) => entry.event_type === "exception_raised"), true);
 });
 
-test("retryable verification failure exhausts target role retry budget", () => {
+test("retryable verification failure increments exception attempts across repeated raises", () => {
   const snapshot = newIssueSnapshot("retry-budget-2", {
     lifecycle_state: "verifying",
     owner_lease: { ...lease, role: "pr_verifier" },
     stage_cursor: "verification",
-    runtime_context_json: { retry_count: 1 },
+    runtime_context_json: {
+      exception: {
+        id: "exc-old",
+        attempt_count: 1,
+      },
+    },
     child_runs: [{
       child_run_id: "verify-child-2",
       lease_id: "lease-1",
@@ -634,9 +636,9 @@ test("retryable verification failure exhausts target role retry budget", () => {
     at: now,
   }]);
 
-  assert.equal(result.snapshot.lifecycle_state, "failed");
-  assert.equal(result.snapshot.runtime_context_json.retry_count, 2);
-  assert.equal(result.history.some((entry) => entry.event_type === "retry_budget_exhausted"), true);
+  assert.equal(result.snapshot.lifecycle_state, "exception");
+  assert.equal(result.snapshot.runtime_context_json.exception?.attempt_count, 2);
+  assert.equal(result.history.some((entry) => entry.event_type === "exception_raised"), true);
 });
 
 test("domain workflow records gate, heartbeat, projection, and effect facts through canonical events", () => {
