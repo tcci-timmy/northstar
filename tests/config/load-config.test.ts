@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadConfig, readBootstrapEnv } from "../../src/config/load-config.ts";
+import { loadConfig, parseYamlSubset, readBootstrapEnv } from "../../src/config/load-config.ts";
 import { ALLOWED_BOOTSTRAP_ENV, validateRuntimeConfig } from "../../src/config/schema.ts";
 
 const testDir = dirname(fileURLToPath(import.meta.url));
@@ -292,6 +292,53 @@ test("rejects invalid production config optional sections", () => {
     () => validateRuntimeConfig(baseConfig({ credentials: { host_sdk: { pi: { mode: "cli" } } } })),
     /credentials.host_sdk.pi.mode must be sdk_default/,
   );
+});
+
+test("yaml subset parses list items with inline mapping prefixes", () => {
+  const parsed = parseYamlSubset(`
+workflow:
+  exception_policy:
+    rules:
+      - name: verification_retryable_returns_to_implementation
+        match:
+          source_stage: verification
+          artifact_kind: verification_result
+          status: failed_retryable
+        action:
+          type: return_to_stage
+          target_stage: implementation
+          carry_forward:
+            - feedback_for_implementation
+        on_exhausted:
+          type: quarantine
+    default:
+      action:
+        type: quarantine
+`);
+
+  assert.deepEqual(parsed, {
+    workflow: {
+      exception_policy: {
+        rules: [
+          {
+            name: "verification_retryable_returns_to_implementation",
+            match: {
+              source_stage: "verification",
+              artifact_kind: "verification_result",
+              status: "failed_retryable",
+            },
+            action: {
+              type: "return_to_stage",
+              target_stage: "implementation",
+              carry_forward: ["feedback_for_implementation"],
+            },
+            on_exhausted: { type: "quarantine" },
+          },
+        ],
+        default: { action: { type: "quarantine" } },
+      },
+    },
+  });
 });
 
 test("reads only bootstrap environment overrides", () => {

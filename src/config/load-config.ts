@@ -109,6 +109,26 @@ function parseArray(lines: ParsedLine[], start: number, indent: number): { value
 
     const rest = line.text.slice(2).trim();
     if (rest.length > 0) {
+      const inlineSeparator = rest.indexOf(":");
+      if (inlineSeparator !== -1) {
+        const key = rest.slice(0, inlineSeparator).trim();
+        const scalarText = rest.slice(inlineSeparator + 1).trim();
+        const item: Record<string, unknown> = {
+          [key]: scalarText.length > 0 ? parseScalar(scalarText) : {},
+        };
+        const nextLine = lines[index + 1];
+        if (nextLine && nextLine.indent > line.indent) {
+          const parsed = parseObject(lines, index + 1, nextLine.indent);
+          Object.assign(item, parsed.value);
+          value.push(item);
+          index = parsed.next;
+          continue;
+        }
+        value.push(item);
+        index += 1;
+        continue;
+      }
+
       value.push(parseScalar(rest));
       index += 1;
       continue;
