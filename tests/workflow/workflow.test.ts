@@ -17,7 +17,9 @@ test("loads two workflow fixtures", () => {
   const noRelease = loadWorkflow(noReleaseWorkflowPath);
 
   assert.equal(release.id, "issue_to_pr_release");
-  assert.equal(release.stages.implementation.role, "issue_worker");
+  assert.equal(release.stages.implementation.role, "implementation_agent");
+  assert.equal(release.roles.implementation_agent.artifact, "implementation_result");
+  assert.equal(release.exception_policy?.default.action.type, "quarantine");
   assert.equal(noRelease.id, "issue_to_done");
   assert.equal(noRelease.stages.acceptance.on_pass, "completed");
 });
@@ -35,12 +37,12 @@ test("role overrides cover agent, model, skills, run mode, timeout, and retry po
   const config = loadConfig(configPath);
   const roles = resolveWorkflowRoles(workflow, config.workflowOverrides);
 
-  assert.equal(roles.issue_worker.agent, "codex-gpt-5.3");
-  assert.equal(roles.issue_worker.model, "gpt-5.3");
-  assert.deepEqual(roles.issue_worker.load_skills, ["tdd", "playwright"]);
-  assert.equal(roles.issue_worker.run_mode, "background_child");
-  assert.equal(roles.issue_worker.timeout_seconds, 3600);
-  assert.deepEqual(roles.issue_worker.retry_policy, {
+  assert.equal(roles.implementation_agent.agent, "codex-gpt-5.3");
+  assert.equal(roles.implementation_agent.model, "gpt-5.3");
+  assert.deepEqual(roles.implementation_agent.load_skills, ["tdd", "playwright"]);
+  assert.equal(roles.implementation_agent.run_mode, "background_child");
+  assert.equal(roles.implementation_agent.timeout_seconds, 3600);
+  assert.deepEqual(roles.implementation_agent.retry_policy, {
     max_attempts: 2,
     backoff_seconds: [15, 60],
   });
@@ -49,5 +51,5 @@ test("role overrides cover agent, model, skills, run mode, timeout, and retry po
 test("workflow roles preserve typed prompt templates", () => {
   const workflow = loadWorkflow(releaseWorkflowPath);
 
-  assert.match(workflow.roles.issue_worker.prompt_template ?? "", /{{issue_title}}/);
+  assert.match(workflow.roles.implementation_agent.prompt_template ?? "", /{{issue_title}}/);
 });

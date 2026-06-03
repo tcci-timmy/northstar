@@ -25,7 +25,7 @@ workflow:
 
 workflow_overrides:
   roles:
-    issue_worker:
+    implementation_agent:
       agent: codex-gpt-5.3
       model: gpt-5.3
       load_skills:
