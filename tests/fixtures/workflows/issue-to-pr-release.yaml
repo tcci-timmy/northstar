@@ -103,6 +103,15 @@ workflow:
         on_exhausted:
           type: quarantine
 
+      - name: runtime_invariant_missing_child_run_retries_stage
+        match:
+          category: runtime_invariant
+          summary: active_issue_missing_child_run
+        action:
+          type: retry_same_stage
+        on_exhausted:
+          type: quarantine
+
       - name: blocked_requires_operator
         match:
           status: blocked

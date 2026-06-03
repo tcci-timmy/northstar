@@ -1860,18 +1860,32 @@ test("run cycle releases running issue missing expected child run", async () => 
       observability,
     });
 
-    const cycle = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
-    const repaired = store.getIssue("github:60");
-    const history = store.listHistory("github:60");
+    const firstCycle = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    const retried = store.getIssue("github:60");
+    const firstHistory = store.listHistory("github:60");
 
-    assert.equal(repaired.lifecycle_state, "quarantined");
-    assert.equal(repaired.runtime_context_json.owner_lease, undefined);
-    assert.equal(repaired.current_session_id, undefined);
-    assert.equal(cycle.effectsStarted, 0);
-    assert.equal(history.some((entry) =>
+    assert.equal(retried.lifecycle_state, "running");
+    assert.equal(retried.runtime_context_json.owner_lease, undefined);
+    assert.equal(retried.current_session_id, undefined);
+    assert.equal(retried.runtime_context_json.exception?.resolved_action, "retry_same_stage");
+    assert.equal(firstCycle.effectsStarted, 0);
+    assert.equal(firstHistory.some((entry) =>
       entry.event_type === "admin_action" &&
       entry.payload.action === "release_active_runtime_ownership" &&
       entry.payload.reason_code === "active_issue_missing_child_run"
+    ), true);
+
+    const secondCycle = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
+    const quarantined = store.getIssue("github:60");
+    const history = store.listHistory("github:60");
+
+    assert.equal(quarantined.lifecycle_state, "quarantined");
+    assert.equal(secondCycle.effectsStarted, 0);
+    assert.equal(history.filter((entry) => entry.event_type === "exception_resolved").length >= 2, true);
+    assert.equal(history.some((entry) =>
+      entry.event_type === "exception_resolved" &&
+      entry.payload.rule === "runtime_invariant_missing_child_run_retries_stage" &&
+      entry.payload.exhausted === true
     ), true);
     assert.equal(projectSyncs.at(-1)?.lifecycleState, "quarantined");
   } finally {

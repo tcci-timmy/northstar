@@ -92,6 +92,14 @@ export function releaseActiveRuntimeOwnership(
 
   next.lifecycle_state = nextLifecycle;
   if (nextLifecycle === "exception") {
+    const previousException = next.runtime_context_json.exception;
+    const previousAttemptCount =
+      typeof previousException === "object" &&
+      previousException !== null &&
+      typeof (previousException as { attempt_count?: unknown }).attempt_count === "number" &&
+      Number.isFinite((previousException as { attempt_count: number }).attempt_count)
+        ? (previousException as { attempt_count: number }).attempt_count
+        : 0;
     next.runtime_context_json.exception = {
       id: `exc_repair_${Date.parse(input.now) || 0}`,
       state: "pending_reconcile",
@@ -101,7 +109,7 @@ export function releaseActiveRuntimeOwnership(
       severity: "retryable",
       retryable: true,
       summary: input.reasonCode,
-      attempt_count: 1,
+      attempt_count: previousAttemptCount + 1,
       payload: input.details ?? {},
       created_at: input.now,
       last_reconciled_at: null,

@@ -1,5 +1,6 @@
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { normalizeRuntimePath } from "../adapters/platform/paths.ts";
 import { projectStatusForLifecycle } from "../adapters/github/project-v2.ts";
 import type { RuntimeConfig } from "../config/schema.ts";
 import { issuePacketId, type IssuePacket } from "../intake/types.ts";
@@ -363,7 +364,7 @@ export function createProductionOrchestrator(options: {
               now: options.now(),
             })
           : undefined;
-        const rejected = verifierArtifactRejectedResult({
+        const rejected = verifierArtifactRejectedResultOrThrow({
           snapshot: prRecorded?.snapshot ?? snapshot,
           workflow,
           error,
@@ -547,8 +548,7 @@ export function createProductionOrchestrator(options: {
           releaseMetadata: currentPr,
         }));
       } catch (error) {
-        if (!isVerifierArtifactRejection(error)) throw error;
-        const rejected = verifierArtifactRejectedResult({
+        const rejected = verifierArtifactRejectedResultOrThrow({
           snapshot,
           workflow,
           error,
@@ -1087,7 +1087,7 @@ export function createProductionOrchestratorFromConfig(input: {
   observability?: ProductionObservability;
   progress?: ProductionProgressReporter;
 }) {
-  const dbPath = join(input.config.project.root, input.config.runtime.dbPath);
+  const dbPath = normalizeRuntimePath(input.config.project.root, input.config.runtime.dbPath);
   return createProductionOrchestrator({
     store: input.store ?? SqliteControlPlaneStore.open(dbPath),
     host: input.host,
@@ -1642,8 +1642,7 @@ async function recoverQuarantinedVerifierArtifactIfAvailable(input: {
       pullRequest,
     });
   } catch (error) {
-    if (!isVerifierArtifactRejection(error)) throw error;
-    const rejected = verifierArtifactRejectedResult({
+    const rejected = verifierArtifactRejectedResultOrThrow({
       snapshot: input.snapshot,
       workflow: input.workflow,
       error,
@@ -2323,6 +2322,18 @@ function verifierArtifactRejectedResult(input: {
     },
   });
   return result;
+}
+
+function verifierArtifactRejectedResultOrThrow(input: {
+  snapshot: IssueSnapshot;
+  workflow: WorkflowDefinition;
+  error: unknown;
+  now: string;
+}) {
+  if (!isVerifierArtifactRejection(input.error)) {
+    throw input.error;
+  }
+  return verifierArtifactRejectedResult(input);
 }
 
 function pullRequestFromError(error: unknown): {

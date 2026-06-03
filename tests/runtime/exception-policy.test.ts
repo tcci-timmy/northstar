@@ -78,6 +78,17 @@ const workflow: WorkflowDefinition = {
         on_exhausted: { type: "quarantine" },
       },
       {
+        name: "runtime_invariant_missing_child_run_retries_stage",
+        match: {
+          category: "runtime_invariant",
+          summary: "active_issue_missing_child_run",
+        },
+        action: {
+          type: "retry_same_stage",
+        },
+        on_exhausted: { type: "quarantine" },
+      },
+      {
         name: "blocked_requires_operator",
         match: {
           status: "blocked",
@@ -154,6 +165,64 @@ test("exception resolver exhausts retry budget to quarantined", () => {
 
   assert.equal(result.snapshot.lifecycle_state, "quarantined");
   assert.equal(result.history.at(-1)?.event_type, "exception_resolved");
+  assert.equal(result.history.at(-1)?.payload.exhausted, true);
+});
+
+test("exception resolver retries missing child-run invariant in same stage before exhaustion", () => {
+  const snapshot = newIssueSnapshot("github:8b", {
+    lifecycle_state: "exception",
+    runtime_context_json: {
+      exception: {
+        id: "exc-missing-child-1",
+        source_stage: "implementation",
+        source_lifecycle: "running",
+        source_role: "implementation_agent",
+        category: "runtime_invariant",
+        severity: "retryable",
+        retryable: true,
+        summary: "active_issue_missing_child_run",
+        attempt_count: 1,
+      },
+    },
+  });
+
+  const result = resolveExceptionPolicy(snapshot, workflow, {
+    maxRecoveryAttempts: 2,
+    now: "2026-06-03T00:00:00.000Z",
+  });
+
+  assert.equal(result.snapshot.lifecycle_state, "running");
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
+  assert.equal(result.history.at(-1)?.payload.rule, "runtime_invariant_missing_child_run_retries_stage");
+  assert.equal(result.history.at(-1)?.payload.action, "retry_same_stage");
+  assert.equal(result.history.at(-1)?.payload.exhausted, false);
+});
+
+test("exception resolver quarantines missing child-run invariant when retries exhausted", () => {
+  const snapshot = newIssueSnapshot("github:8c", {
+    lifecycle_state: "exception",
+    runtime_context_json: {
+      exception: {
+        id: "exc-missing-child-2",
+        source_stage: "implementation",
+        source_lifecycle: "running",
+        source_role: "implementation_agent",
+        category: "runtime_invariant",
+        severity: "retryable",
+        retryable: true,
+        summary: "active_issue_missing_child_run",
+        attempt_count: 2,
+      },
+    },
+  });
+
+  const result = resolveExceptionPolicy(snapshot, workflow, {
+    maxRecoveryAttempts: 2,
+    now: "2026-06-03T00:00:00.000Z",
+  });
+
+  assert.equal(result.snapshot.lifecycle_state, "quarantined");
+  assert.equal(result.history.at(-1)?.payload.rule, "runtime_invariant_missing_child_run_retries_stage");
   assert.equal(result.history.at(-1)?.payload.exhausted, true);
 });
 
