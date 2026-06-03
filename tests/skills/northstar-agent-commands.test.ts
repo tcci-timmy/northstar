@@ -104,6 +104,9 @@ test("northstar shared playbook and pi router enumerate the supported slash comm
   assert.match(prompt, /docs\/agent-playbooks\/northstar-operator\.md/);
   assert.match(prompt, /Slash command: \/northstar-status/);
   assert.match(prompt, /Arguments: --summary/);
+  assert.match(prompt, /Raw SQLite Inspection/);
+  assert.match(prompt, /issue_history/);
+  assert.match(prompt, /payload_json/);
   assert.doesNotMatch(prompt, /__NORTHSTAR_ROOT__/);
 });
 

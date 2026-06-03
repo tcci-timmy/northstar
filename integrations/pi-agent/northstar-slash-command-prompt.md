@@ -12,6 +12,7 @@ Rules:
 - Call Northstar through explicit CLI argv such as `node --run northstar -- inspect --config <config> --summary`.
 - Show exact argv before mutation.
 - Do not mutate config, GitHub, Project state, runtime lifecycle, branches, PRs, or releases until the corresponding playbook gate is approved.
+- Raw SQLite Inspection: prefer `inspect --summary`; if direct SQLite is required, read `.schema issue_history` and `.schema issues` first. History uses `event_type` and `payload_json`; do not invent transition-table columns.
 
 Supported slash commands:
 

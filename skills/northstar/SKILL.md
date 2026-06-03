@@ -258,6 +258,25 @@ Map issue operations to Northstar CLI command plans:
 2. Summarize active issues, quarantined issues, stale locks, ready issues, open PRs, Project mismatches, blocked items, and release evidence.
 3. Keep the report read-only.
 
+### Raw SQLite Inspection
+
+Prefer `inspect --summary` or `inspect --issue <number>` for runtime state. If direct SQLite inspection is needed, read `.schema issue_history` and `.schema issues` before writing a query. Do not invent transition-table columns.
+
+Runtime table contract:
+
+- `issue_history` columns are `id`, `issue_id`, `sequence`, `event_type`, `payload_json`, and `created_at`.
+- `issues` columns are `id`, `lifecycle_state`, `current_session_id`, `worktree_path`, `runtime_context_json`, `snapshot_json`, and `updated_at`; `issues` uses `id` as the issue key.
+- Runtime reasons and recovery facts are inside JSON payloads. Query them with `json_extract(payload_json,'$.reason')`, `json_extract(payload_json,'$.reason_code')`, `json_extract(payload_json,'$.code')`, or `json_extract(payload_json,'$.lifecycle')`.
+
+Read-only examples:
+
+```bash
+sqlite3 .northstar/runtime/control-plane.sqlite3 ".schema issue_history"
+sqlite3 .northstar/runtime/control-plane.sqlite3 "select sequence,event_type,created_at,payload_json from issue_history where issue_id='github:69' order by sequence;"
+sqlite3 .northstar/runtime/control-plane.sqlite3 "select sequence,event_type,created_at,json_extract(payload_json,'$.reason_code') as reason_code,json_extract(payload_json,'$.code') as code from issue_history where issue_id='github:69' order by sequence;"
+sqlite3 .northstar/runtime/control-plane.sqlite3 "select id,lifecycle_state,updated_at,runtime_context_json from issues where id='github:69';"
+```
+
 ### Project Viewer
 
 Project viewer setup uses `Northstar Lifecycle`, `Status`, `PR URL`, `Merge SHA`, `Current Stage`, `Last Error`, `Retry Count`, and `Blocked By`.

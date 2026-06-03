@@ -134,3 +134,15 @@ test("northstar skill requires Chrome automation when Project view APIs are unav
     assert.match(skill, new RegExp(expectedView.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   }
 });
+
+test("northstar skill documents raw sqlite inspection without imagined history columns", async () => {
+  const skill = await readFile(join(repoRoot, "skills/northstar/SKILL.md"), "utf8");
+
+  assert.match(skill, /Raw SQLite Inspection/);
+  assert.match(skill, /Prefer `inspect --summary`/);
+  assert.match(skill, /`issue_history` columns are `id`, `issue_id`, `sequence`, `event_type`, `payload_json`, and `created_at`/);
+  assert.match(skill, /`issues` uses `id` as the issue key/);
+  assert.match(skill, /json_extract\(payload_json,'\$\.reason_code'\)/);
+  assert.doesNotMatch(skill, /from_state/);
+  assert.doesNotMatch(skill, /to_state/);
+});
