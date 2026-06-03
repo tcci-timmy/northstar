@@ -123,7 +123,7 @@ test("orchestrator sends workflow-general context to domain driver", async () =>
     assert.equal(domain.prepareInput?.workflow.id, "issue_to_pr_release");
     assert.equal(domain.prepareInput?.workflow.domain, "software_development");
     assert.equal(domain.prepareInput?.stage.name, "implementation");
-    assert.equal(domain.prepareInput?.role.name, "issue_worker");
+    assert.equal(domain.prepareInput?.role.name, "implementation_agent");
     assert.equal(domain.prepareInput?.role.definition.agent, "build");
     assert.deepEqual(domain.prepareInput?.runtimeContext.dependencies, []);
   } finally {
