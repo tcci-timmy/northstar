@@ -8,8 +8,28 @@ export { WorkflowValidationError } from "./workflow-validation.ts";
 const builtInArtifactSchemas = new Set([
   "worker_result",
   "evidence_packet",
+  "implementation_result",
+  "verification_result",
   "release_result",
   "acceptance_packet",
+]);
+
+const exceptionMatchFields = new Set([
+  "source_stage",
+  "source_role",
+  "artifact_kind",
+  "status",
+  "category",
+  "severity",
+  "retryable",
+]);
+
+const exceptionActionTypes = new Set([
+  "retry_same_stage",
+  "retry_stage",
+  "return_to_stage",
+  "quarantine",
+  "fail",
 ]);
 
 const validRunModes = new Set(["root", "background_child", "manual_gate"]);
@@ -64,6 +84,41 @@ export interface ProjectionTargetDefinition {
   [key: string]: unknown;
 }
 
+export type ExceptionMatchField =
+  | "source_stage"
+  | "source_role"
+  | "artifact_kind"
+  | "status"
+  | "category"
+  | "severity"
+  | "retryable";
+
+export type ExceptionActionType =
+  | "retry_same_stage"
+  | "retry_stage"
+  | "return_to_stage"
+  | "quarantine"
+  | "fail";
+
+export interface ExceptionPolicyActionDefinition {
+  type: ExceptionActionType;
+  target_stage?: string;
+  carry_forward?: string[];
+}
+
+export interface ExceptionPolicyRuleDefinition {
+  name: string;
+  match: Partial<Record<ExceptionMatchField, string | boolean>>;
+  action: ExceptionPolicyActionDefinition;
+  on_exhausted?: { type: "quarantine" | "fail" };
+}
+
+export interface ExceptionPolicyDefinition {
+  max_recovery_attempts_from?: "runtime.max_recovery_attempts";
+  rules: ExceptionPolicyRuleDefinition[];
+  default: { action: ExceptionPolicyActionDefinition };
+}
+
 export interface WorkflowDefinition {
   id: string;
   version: string;
@@ -74,6 +129,7 @@ export interface WorkflowDefinition {
   event_mappings?: Record<string, EventMappingDefinition>;
   effects?: Record<string, EffectDefinition>;
   projection_targets?: Record<string, ProjectionTargetDefinition>;
+  exception_policy?: ExceptionPolicyDefinition;
 }
 
 export interface WorkflowValidationOptions {
@@ -195,6 +251,7 @@ export function validateWorkflow(value: unknown, options: WorkflowValidationOpti
   }
 
   validateStageTransitions(normalizedStages, normalizedRoles);
+  const exceptionPolicy = normalizeExceptionPolicy(workflow.exception_policy, normalizedStages);
 
   return {
     id,
@@ -206,6 +263,7 @@ export function validateWorkflow(value: unknown, options: WorkflowValidationOpti
     event_mappings: Object.keys(eventMappings).length > 0 ? eventMappings : undefined,
     effects: Object.keys(effects).length > 0 ? effects : undefined,
     projection_targets: Object.keys(projectionTargets).length > 0 ? projectionTargets : undefined,
+    exception_policy: exceptionPolicy,
   };
 }
 
@@ -311,6 +369,158 @@ function normalizeRecordOfRecords<T extends Record<string, unknown>>(value: unkn
     normalized[name] = getRecordValue(item, `${field}.${name}`) as T;
   }
   return normalized;
+}
+
+function normalizeExceptionPolicy(
+  value: unknown,
+  stages: Record<string, StageDefinition>,
+): ExceptionPolicyDefinition | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+
+  const policy = getRecordValue(value, "workflow.exception_policy");
+  const rules = arrayValue(policy.rules, "workflow.exception_policy.rules")
+    .map((rule, index) => normalizeExceptionRule(rule, index, stages));
+  const defaultRecord = getRecordValue(policy.default, "workflow.exception_policy.default");
+
+  const maxRecoveryAttemptsFrom = optionalStringValue(
+    policy.max_recovery_attempts_from,
+    "workflow.exception_policy.max_recovery_attempts_from",
+  );
+  if (
+    maxRecoveryAttemptsFrom !== undefined
+    && maxRecoveryAttemptsFrom !== "runtime.max_recovery_attempts"
+  ) {
+    throw workflowValidationError(
+      "WORKFLOW_FIELD_TYPE",
+      "workflow.exception_policy.max_recovery_attempts_from",
+      "workflow.exception_policy.max_recovery_attempts_from must be runtime.max_recovery_attempts",
+    );
+  }
+
+  return {
+    ...(maxRecoveryAttemptsFrom === undefined ? {} : { max_recovery_attempts_from: maxRecoveryAttemptsFrom }),
+    rules,
+    default: {
+      action: normalizeExceptionAction(
+        defaultRecord.action,
+        "workflow.exception_policy.default.action",
+        stages,
+      ),
+    },
+  };
+}
+
+function normalizeExceptionRule(
+  value: unknown,
+  index: number,
+  stages: Record<string, StageDefinition>,
+): ExceptionPolicyRuleDefinition {
+  const path = `workflow.exception_policy.rules[${index}]`;
+  const record = getRecordValue(value, path);
+  const matchRecord = getRecordValue(record.match, `${path}.match`);
+  const entries = Object.entries(matchRecord);
+
+  if (entries.length === 0) {
+    throw workflowValidationError(
+      "WORKFLOW_EXCEPTION_POLICY_INVALID_RULE",
+      `${path}.match`,
+      "exception policy match must include at least one field",
+    );
+  }
+
+  const match: Partial<Record<ExceptionMatchField, string | boolean>> = {};
+  for (const [field, fieldValue] of entries) {
+    if (!exceptionMatchFields.has(field)) {
+      throw workflowValidationError(
+        "WORKFLOW_EXCEPTION_POLICY_INVALID_MATCH_FIELD",
+        `${path}.match.${field}`,
+        `unknown exception policy match field ${field}`,
+      );
+    }
+    if (typeof fieldValue !== "string" && typeof fieldValue !== "boolean") {
+      throw workflowValidationError(
+        "WORKFLOW_FIELD_TYPE",
+        `${path}.match.${field}`,
+        "exception policy match values must be strings or booleans",
+      );
+    }
+    match[field as ExceptionMatchField] = fieldValue;
+  }
+
+  return {
+    name: stringValue(record.name, `${path}.name`),
+    match,
+    action: normalizeExceptionAction(record.action, `${path}.action`, stages),
+    on_exhausted: normalizeExceptionOnExhausted(record.on_exhausted, `${path}.on_exhausted`),
+  };
+}
+
+function normalizeExceptionAction(
+  value: unknown,
+  path: string,
+  stages: Record<string, StageDefinition>,
+): ExceptionPolicyActionDefinition {
+  const action = getRecordValue(value, path);
+  const type = stringValue(action.type, `${path}.type`) as ExceptionActionType;
+  if (!exceptionActionTypes.has(type)) {
+    throw workflowValidationError(
+      "WORKFLOW_EXCEPTION_POLICY_INVALID_ACTION",
+      `${path}.type`,
+      `unknown exception policy action ${type}`,
+    );
+  }
+
+  const targetStage = optionalStringValue(action.target_stage, `${path}.target_stage`);
+  if ((type === "retry_stage" || type === "return_to_stage") && targetStage === undefined) {
+    throw workflowValidationError(
+      "WORKFLOW_EXCEPTION_POLICY_MISSING_TARGET_STAGE",
+      `${path}.target_stage`,
+      `${type} action requires target_stage`,
+    );
+  }
+  if (targetStage && !stages[targetStage]) {
+    throw workflowValidationError(
+      "WORKFLOW_EXCEPTION_POLICY_UNKNOWN_TARGET_STAGE",
+      `${path}.target_stage`,
+      `unknown target stage ${targetStage}`,
+    );
+  }
+
+  return {
+    type,
+    ...(targetStage === undefined ? {} : { target_stage: targetStage }),
+    ...(action.carry_forward === undefined
+      ? {}
+      : { carry_forward: stringArrayValue(action.carry_forward, `${path}.carry_forward`) }),
+  };
+}
+
+function normalizeExceptionOnExhausted(
+  value: unknown,
+  path: string,
+): { type: "quarantine" | "fail" } | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const record = getRecordValue(value, path);
+  const type = stringValue(record.type, `${path}.type`);
+  if (type !== "quarantine" && type !== "fail") {
+    throw workflowValidationError(
+      "WORKFLOW_EXCEPTION_POLICY_INVALID_ACTION",
+      `${path}.type`,
+      "on_exhausted.type must be quarantine or fail",
+    );
+  }
+  return { type };
+}
+
+function arrayValue(value: unknown, field: string): unknown[] {
+  if (!Array.isArray(value)) {
+    throw workflowValidationError("WORKFLOW_FIELD_TYPE", field, `${field} must be an array`);
+  }
+  return value;
 }
 
 function validateStageTransitions(
