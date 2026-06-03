@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { GitHubIssueIntakeAdapter } from "../adapters/github/issues.ts";
 import { GitHubObservabilityAdapter } from "../adapters/github/observability.ts";
 import { GitHubSoftwareDevGateway } from "../adapters/github/software-dev-gateway.ts";
-import { SoftwareDevWorktreeOperator } from "../adapters/git/software-dev-worktree.ts";
+
 import { CodexSdkSoftwareDevWorker } from "../adapters/host/codex-worker.ts";
 import { OpenCodeSdkSoftwareDevWorker } from "../adapters/host/opencode-worker.ts";
 import { PiSdkSoftwareDevWorker } from "../adapters/host/pi-worker.ts";
@@ -47,7 +47,10 @@ export async function createProductionDependencies(input: {
   issueIntake: GitHubIssueIntakeAdapter;
   githubGateway: GitHubSoftwareDevGateway;
   observability: GitHubObservabilityAdapter;
-  worktree: SoftwareDevWorktreeOperator;
+  cleanup: {
+    archiveManagedWorktree(input: { worktreePath: string; archivePath: string }): Promise<unknown>;
+    deleteManagedWorktree(input: { worktreePath: string }): Promise<unknown>;
+  };
   metrics: ProductionDependencyMetrics;
   softwareMetrics: SoftwareDevMetrics;
 }> {
@@ -84,13 +87,14 @@ export async function createProductionDependencies(input: {
     token: token.token,
     fetch: fetchImpl,
   });
-  const worktree = new SoftwareDevWorktreeOperator({
-    projectRoot: input.config.project.root,
-    worktreesDir: input.config.git.worktreesDir,
-    syncWorktreeDir: input.config.git.syncWorktreeDir,
-    baseBranch: input.config.git.baseBranch,
-    runCommand,
-  });
+  const cleanup = {
+    async archiveManagedWorktree(_input: { worktreePath: string; archivePath: string }): Promise<void> {
+      return;
+    },
+    async deleteManagedWorktree(_input: { worktreePath: string }): Promise<void> {
+      return;
+    },
+  };
   const host = new QueuedHostSessionBridge();
   const sdkWorkerTimeoutMs = input.config.runtime.childTimeoutSeconds * 1000;
   const workerFactory = new HostWorkerFactory({
@@ -133,7 +137,7 @@ export async function createProductionDependencies(input: {
     issueIntake,
     githubGateway,
     observability,
-    worktree,
+    cleanup,
     softwareMetrics,
     metrics: {
       production_cli_real_dependency_factory: input.usage === "cli" ? 1 : 0,

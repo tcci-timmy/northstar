@@ -90,7 +90,7 @@ export async function createProductionOrchestratorFromDefaultFactory(input: {
     registry: dependencies.registry,
     observability: input.config.github.sync.enabled ? dependencies.observability : undefined,
     issueSource: dependencies.issueIntake,
-    cleanup: dependencies.worktree,
+    cleanup: dependencies.cleanup,
   });
   return {
     ...built,

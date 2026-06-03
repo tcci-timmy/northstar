@@ -266,6 +266,55 @@ test("artifact validators reject invalid payloads with stable codes", () => {
   }
 });
 
+test("artifact validators enforce verification recommendation, release confirmation, and string arrays", () => {
+  assert.throws(
+    () => validateArtifactPayload({
+      ...common,
+      artifact_kind: "verification_result",
+      status: "pass",
+      role: "verifier_agent",
+      review: { requirements_passed: true, code_review_passed: true },
+      functional_review: { required: false, status: "pass" },
+      browser_evidence: { required: false, ran: true, tests_passed: 1 },
+      release_recommendation: "blocked",
+    }),
+    /ARTIFACT_FIELD_TYPE at release_recommendation/,
+  );
+
+  assert.throws(
+    () => validateArtifactPayload({
+      schema_version: "1.0",
+      artifact_kind: "release_result",
+      status: "completed",
+      retryable: false,
+      issue_number: 123,
+      role: "release_agent",
+      observed_at: "2026-06-03T13:00:00.000Z",
+      summary: "Release attempted.",
+      release: { confirmed: false, merge_commit: "def456" },
+      evidence: [{ type: "merge_commit", value: "def456" }],
+      issue_update: { comment_summary: "Release blocked" },
+    }),
+    /ARTIFACT_MERGE_NOT_CONFIRMED at release.confirmed/,
+  );
+
+  assert.throws(
+    () => validateArtifactPayload({
+      ...common,
+      artifact_kind: "worker_result",
+      status: "success",
+      branch: "northstar/issue-7",
+      base_branch: "main",
+      commit_sha: "abc123",
+      changed_files: ["src/app.ts", 42],
+      commands_run: [{ command: "npm test", status: "passed" }],
+      test_summary: { passed: 1 },
+      self_check_summary: "ok",
+    }),
+    /ARTIFACT_FIELD_TYPE at changed_files/,
+  );
+});
+
 test("artifact rejection history is compact and auditable", () => {
   const history = artifactRejectionHistory("issue-35", {
     artifact_kind: "worker_result",
