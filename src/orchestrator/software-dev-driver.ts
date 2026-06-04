@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { commandSpec, type CommandSpec } from "../adapters/platform/process.ts";
 import {
   buildSoftwareDevAgentPrompt,
@@ -159,6 +161,8 @@ export class SoftwareDevOperatorActionError extends Error {
 }
 
 export class QueuedHostSessionBridge implements HostAdapter {
+  private readonly runId: string;
+  private readonly idGenerator: () => string;
   private readonly queue: Array<{
     rootSessionId: string;
     childRunId: string;
@@ -169,11 +173,16 @@ export class QueuedHostSessionBridge implements HostAdapter {
     rootSessionId: string;
     childRunId: string;
     sessionId: string;
+    status: "running" | "queued";
     capabilityReport?: HostCapabilityReport;
   } | undefined;
-  private generated = 0;
-  private readonly knownRoots = new Set<string>();
-  private readonly knownChildren = new Set<string>();
+  private readonly knownRoots = new Map<string, "running" | "queued">();
+  private readonly knownChildren = new Map<string, "running" | "queued">();
+
+  constructor(options: { runId?: string; idGenerator?: () => string } = {}) {
+    this.runId = normalizeSessionIdPart(options.runId ?? "northstar-runtime");
+    this.idGenerator = options.idGenerator ?? randomUUID;
+  }
 
   enqueue(run: {
     rootSessionId: string;
@@ -181,21 +190,22 @@ export class QueuedHostSessionBridge implements HostAdapter {
     sessionId: string;
     capabilityReport?: HostCapabilityReport;
   }): void {
-    this.queue.push(run);
+    this.queue.push({ ...run, status: "running" });
   }
 
-  startRootSession(_request: StartRootSessionRequest): { root_session_id: string } {
+  startRootSession(request: StartRootSessionRequest): { root_session_id: string } {
     this.pending = this.queue.shift();
     if (!this.pending) {
-      this.generated += 1;
-      const rootSessionId = `planned-root-${this.generated}`;
+      const plannedId = this.plannedId(request);
+      const rootSessionId = `planned-root:${plannedId}`;
       this.pending = {
         rootSessionId,
-        childRunId: `${rootSessionId}:child`,
+        childRunId: `planned-child:${plannedId}`,
         sessionId: rootSessionId,
+        status: "queued",
       };
     }
-    this.knownRoots.add(this.pending.rootSessionId);
+    this.knownRoots.set(this.pending.rootSessionId, this.pending.status);
     return { root_session_id: this.pending.rootSessionId };
   }
 
@@ -203,13 +213,13 @@ export class QueuedHostSessionBridge implements HostAdapter {
     if (!this.pending) throw new Error("Live host root session was not started before child dispatch");
     const run = this.pending;
     this.pending = undefined;
-    this.knownRoots.add(request.root_session_id);
-    this.knownChildren.add(run.childRunId);
+    this.knownRoots.set(request.root_session_id, run.status);
+    this.knownChildren.set(run.childRunId, run.status);
     return {
       child_run_id: run.childRunId,
       root_session_id: request.root_session_id,
       session_id: run.sessionId,
-      status: "running",
+      status: run.status,
       agent: request.role.agent,
       load_skills: request.role.load_skills,
       capability_report: run.capabilityReport,
@@ -221,11 +231,17 @@ export class QueuedHostSessionBridge implements HostAdapter {
   }
 
   readRootStatus(root_session_id: string): { status: "live" | "missing" } {
-    return { status: this.knownRoots.has(root_session_id) ? "live" : "missing" };
+    if (this.knownRoots.has(root_session_id) || isPlannedRootSessionId(root_session_id)) {
+      return { status: "live" };
+    }
+    return { status: "missing" };
   }
 
   readChildStatus(child_run_id: string): { status: string } {
-    return { status: this.knownChildren.has(child_run_id) ? "running" : "missing" };
+    const status = this.knownChildren.get(child_run_id);
+    if (status) return { status };
+    if (isPlannedChildRunId(child_run_id)) return { status: "queued" };
+    return { status: "missing" };
   }
 
   resumeHint(): string {
@@ -235,6 +251,30 @@ export class QueuedHostSessionBridge implements HostAdapter {
   capabilities(): string[] {
     return ["sdk", "root-session", "background-child", "heartbeat"];
   }
+
+  private plannedId(request: StartRootSessionRequest): string {
+    const issue = normalizeSessionIdPart(request.issue_id);
+    const stage = normalizeSessionIdPart(request.role_name);
+    const nonce = normalizeSessionIdPart(this.idGenerator());
+    return `${this.runId}:${issue}:${stage}:${nonce}`;
+  }
+}
+
+function isPlannedRootSessionId(value: string): boolean {
+  return /^planned-root:[a-z0-9-]+:[a-z0-9-]+:[a-z0-9-]+:[a-z0-9-]+$/i.test(value);
+}
+
+function isPlannedChildRunId(value: string): boolean {
+  return /^planned-child:[a-z0-9-]+:[a-z0-9-]+:[a-z0-9-]+:[a-z0-9-]+$/i.test(value);
+}
+
+function normalizeSessionIdPart(value: string): string {
+  const normalized = value
+    .trim()
+    .replace(/[^a-z0-9]+/gi, "-")
+    .replace(/^-+|-+$/g, "")
+    .toLowerCase();
+  return normalized || "unknown";
 }
 
 export class SoftwareDevDomainDriver implements DomainDriver {

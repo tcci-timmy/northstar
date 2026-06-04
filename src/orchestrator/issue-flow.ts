@@ -11,6 +11,7 @@ export function claimAndStartStage(input: {
   rootSessionId: string;
   childRunId: string;
   sessionId: string;
+  childStatus?: "running" | "queued";
   now: string;
   ttlSeconds: number;
 }): StateMachineResult {
@@ -37,6 +38,7 @@ export function claimAndStartStage(input: {
     type: "start_stage",
     child_run_id: input.childRunId,
     session_id: input.sessionId,
+    child_status: input.childStatus,
     at: input.now,
   }]);
   return {

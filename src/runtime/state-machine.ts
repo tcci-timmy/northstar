@@ -36,6 +36,7 @@ export type RuntimeEvent =
       child_run_id: string;
       session_id: string;
       at: string;
+      child_status?: "running" | "queued";
       capability_report?: HostCapabilityReport;
     }
   | {
@@ -394,7 +395,7 @@ function startStage(
     lease_id: lease?.lease_id ?? "missing-lease",
     root_session_id: lease?.root_session_id ?? "missing-root-session",
     role: stage.role,
-    status: "running",
+    status: event.child_status ?? "running",
     session_id: event.session_id,
     started_at: event.at,
     last_seen_at: event.at,

@@ -20,7 +20,7 @@ export interface HostChildRunResult {
   child_run_id: string;
   root_session_id: string;
   session_id: string;
-  status: "running";
+  status: "running" | "queued";
   agent: string;
   load_skills: string[];
   capability_report?: HostCapabilityReport;

@@ -10,6 +10,7 @@ import { ArtifactValidationError } from "../../src/runtime/artifacts.ts";
 import { loadConfig } from "../../src/config/load-config.ts";
 import { SqliteControlPlaneStore } from "../../src/runtime/store.ts";
 import { newIssueSnapshot } from "../../src/runtime/state-machine.ts";
+import { QueuedHostSessionBridge } from "../../src/orchestrator/software-dev-driver.ts";
 import type { HostAdapter, StartBackgroundChildRequest, StartRootSessionRequest } from "../../src/types/host.ts";
 
 test("watch delegates business flow to orchestrator runner", async () => {
@@ -1972,6 +1973,62 @@ test("run cycle releases running issue missing expected child run", async () => 
       entry.payload.exhausted === true
     ), true);
     assert.equal(projectSyncs.at(-1)?.lifecycleState, "quarantined");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("run cycle reconciles a planned stage root before treating it as missing host liveness", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-planned-root-reconcile-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ issueNumber: number; lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    const host = new QueuedHostSessionBridge();
+    const domain = new FakeDomainDriver();
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host,
+      domain,
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 83,
+      title: "Planned root regression",
+      body: "Build a tracer bullet",
+      sourceUrl: "https://github.test/issues/83",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.startIssue({ issueId: "github:83" });
+
+    const cycle = await orchestrator.runCycle({ autoRelease: false, maxStarts: 1 });
+    const snapshot = store.getIssue("github:83");
+    const history = store.listHistory("github:83");
+
+    assert.equal(cycle.effectsStarted, 0);
+    assert.equal(snapshot.lifecycle_state, "verified");
+    assert.equal(history.some((entry) => entry.event_type === "child_artifact_received"), true);
+    assert.equal(history.some((entry) =>
+      entry.event_type === "admin_action" &&
+      entry.payload.action === "release_active_runtime_ownership" &&
+      entry.payload.reason_code === "host_liveness_lost"
+    ), false);
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "verified");
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });

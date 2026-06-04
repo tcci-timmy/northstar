@@ -186,6 +186,7 @@ export function createProductionOrchestrator(options: {
         rootSessionId: dispatch.rootSessionId,
         childRunId: dispatch.childRun.child_run_id,
         sessionId: dispatch.childRun.session_id,
+        childStatus: dispatch.childRun.status,
         now: options.now(),
         ttlSeconds: options.leaseTimeoutSeconds,
       });
@@ -439,6 +440,7 @@ export function createProductionOrchestrator(options: {
         rootSessionId: dispatch.rootSessionId,
         childRunId: dispatch.childRun.child_run_id,
         sessionId: dispatch.childRun.session_id,
+        childStatus: dispatch.childRun.status,
         now: options.now(),
         ttlSeconds: options.leaseTimeoutSeconds,
       });

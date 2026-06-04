@@ -106,6 +106,36 @@ test("software-dev prompt has deterministic default when template is omitted", (
   assert.match(prompt, /Role: implementation_agent/);
 });
 
+test("queued host bridge planned ids include run issue stage and unique nonce", () => {
+  const bridge = new QueuedHostSessionBridge({
+    runId: "northstar-production",
+    idGenerator: () => "nonce-1",
+  });
+  const role = {
+    agent: "codex",
+    load_skills: [],
+  };
+
+  const root = bridge.startRootSession({
+    issue_id: "github:1",
+    role_name: "implementation_agent",
+    role,
+  });
+  const child = bridge.startBackgroundChild({
+    issue_id: "github:1",
+    lease_id: "lease-implementation-github:1",
+    root_session_id: root.root_session_id,
+    role_name: "implementation_agent",
+    role,
+  });
+
+  assert.equal(root.root_session_id, "planned-root:northstar-production:github-1:implementation-agent:nonce-1");
+  assert.equal(child.child_run_id, "planned-child:northstar-production:github-1:implementation-agent:nonce-1");
+  assert.equal(child.session_id, root.root_session_id);
+  assert.equal(bridge.readRootStatus(root.root_session_id).status, "live");
+  assert.equal(bridge.readChildStatus(child.child_run_id).status, "queued");
+});
+
 test("software-dev verifier recovery prompt includes prior rejection reason and PR metadata", async () => {
   const worker = new RecordingWorker();
   const driver = new SoftwareDevDomainDriver({

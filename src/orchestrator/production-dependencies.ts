@@ -95,7 +95,7 @@ export async function createProductionDependencies(input: {
       return;
     },
   };
-  const host = new QueuedHostSessionBridge();
+  const host = new QueuedHostSessionBridge({ runId: "northstar-production" });
   const sdkWorkerTimeoutMs = input.config.runtime.childTimeoutSeconds * 1000;
   const workerFactory = new HostWorkerFactory({
     defaultHost: input.config.runtime.hostAdapter,
