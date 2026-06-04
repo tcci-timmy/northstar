@@ -156,7 +156,7 @@ export interface NorthstarWizardEvidence {
   payloadPreview: unknown;
 }
 
-export type ResumeTargetLifecycle = "ready" | "running";
+export type ResumeTargetLifecycle = "ready";
 
 export interface OperatorActionRequest {
   action: OperatorActionName;

@@ -62,7 +62,7 @@ test("local API requires confirmation for release actions", async () => {
   }
 });
 
-test("local API requires reason and valid target for resume actions", async () => {
+test("local API requires reason and rejects resume-to-running from board actions", async () => {
   const fixture = await createLocalApiFixture();
   try {
     const api = createNorthstarLocalApi({ configPath: fixture.configPath });
@@ -73,6 +73,10 @@ test("local API requires reason and valid target for resume actions", async () =
     );
     await assert.rejects(
       () => api.runIssueAction({ action: "resume", issueId: "github:12", reason: "fixed", targetLifecycle: "invalid" as never }),
+      /NORTHSTAR_OPERATOR_ACTION_INVALID_TARGET: resume/,
+    );
+    await assert.rejects(
+      () => api.runIssueAction({ action: "resume", issueId: "github:12", reason: "fixed", targetLifecycle: "running" }),
       /NORTHSTAR_OPERATOR_ACTION_INVALID_TARGET: resume/,
     );
   } finally {
@@ -92,12 +96,13 @@ test("local API supports repair-runtime and resume issue actions", async () => {
         action: "resume",
         issueId: "github:12",
         reason: "runtime fix deployed",
-        targetLifecycle: "ready",
       });
 
       assert.equal(repaired.action, "repair-runtime");
       assert.equal(resumed.action, "resume");
       assert.equal(resumed.updatedIssue?.snapshot.lifecycle_state, "ready");
+      assert.equal(resumed.updatedIssue?.snapshot.runtime_context_json.owner_lease, undefined);
+      assert.equal(resumed.updatedIssue?.snapshot.runtime_context_json.child_runs, undefined);
       assert.equal(resumed.nextRecommendedAction, "start");
     } finally {
       if (previousToken === undefined) {

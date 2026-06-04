@@ -207,14 +207,14 @@ async function runAllowedIssueAction(
     return await orchestrator.resumeIssue({
       issueId: request.issueId,
       reason: request.reason ?? "operator resume",
-      targetLifecycle: request.targetLifecycle ?? "ready",
+      targetLifecycle: "ready",
     });
   }
   return orchestrator.inspectIssue({ issueId: request.issueId });
 }
 
 function isResumeTargetLifecycle(value: string): value is ResumeTargetLifecycle {
-  return value === "ready" || value === "running";
+  return value === "ready";
 }
 
 function readWithStore<T>(config: RuntimeConfig, read: (store: SqliteControlPlaneStore) => T): T {
