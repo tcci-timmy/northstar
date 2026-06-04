@@ -691,6 +691,43 @@ export function createProductionOrchestrator(options: {
       };
     },
 
+    async resumeIssue(input: { issueId: string; reason: string; targetLifecycle: "ready" | "running" }) {
+      const snapshot = options.store.getIssue(input.issueId);
+      const resumed = applyRuntimeEvents(snapshot, workflow, [{
+        type: "operator_resume_to_ready",
+        reason: input.reason,
+        target: input.targetLifecycle,
+      }]);
+      if (resumed.operatorMessages.length > 0) {
+        const message = resumed.operatorMessages.map((item) => `${item.code}: ${item.message}`).join("; ");
+        throw new Error(message);
+      }
+
+      options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, resumed.history, resumed.snapshot);
+      await syncIssueProgress(options.observability, resumed.snapshot, options.now(), `Operator resumed quarantined issue: ${input.reason}`);
+      await syncProjectProjection(options.observability, manual, options.store, resumed.snapshot, workflow, options.projectId, {
+        persistSyncedMarker: true,
+        persistRetryMarker: true,
+        now: options.now(),
+        progress: options.progress,
+      });
+
+      if (input.targetLifecycle === "running") {
+        const issue = await this.startIssue({ issueId: input.issueId });
+        return {
+          resumed: true,
+          target_lifecycle: issue.lifecycle_state,
+          issue,
+        };
+      }
+
+      return {
+        resumed: true,
+        target_lifecycle: resumed.snapshot.lifecycle_state,
+        issue: resumed.snapshot,
+      };
+    },
+
     async retrySyncIssue(input: { issueId: string }) {
       const snapshot = options.store.getIssue(input.issueId);
       const issueProgressStatus = await syncIssueProgressRepair(

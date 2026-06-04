@@ -290,6 +290,113 @@ test("release verifier artifact rejection transitions to exception without hard 
   }
 });
 
+
+test("resumeIssue restores quarantined issue to ready", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-resume-ready-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 303,
+      title: "Resume to ready",
+      body: "Resume flow",
+      sourceUrl: "https://github.test/issues/303",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.startIssue({ issueId: "github:303" });
+    const running = store.getIssue("github:303");
+    store.appendHistoryBatchAndUpdateSnapshot("github:303", [], {
+      ...running,
+      lifecycle_state: "quarantined",
+      runtime_context_json: {
+        ...running.runtime_context_json,
+        blocked_by: ["host_liveness"],
+        last_error: "Host root liveness is missing",
+        exception: { id: "exc-runtime" },
+        runtime_recovery: { reason_code: "host_liveness_lost" },
+      },
+    });
+
+    const resumed = await orchestrator.resumeIssue({
+      issueId: "github:303",
+      reason: "runtime bug fixed",
+      targetLifecycle: "ready",
+    });
+    const snapshot = store.getIssue("github:303");
+
+    assert.equal(snapshot.lifecycle_state, "ready");
+    assert.equal(snapshot.runtime_context_json.owner_lease, undefined);
+    assert.equal(snapshot.runtime_context_json.child_runs, undefined);
+    assert.equal(snapshot.runtime_context_json.exception, undefined);
+    assert.equal(snapshot.runtime_context_json.runtime_recovery, undefined);
+    assert.equal(resumed.target_lifecycle, "ready");
+    assert.equal(store.listHistory("github:303").some((entry) => entry.event_type === "operator_resume"), true);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("resumeIssue can immediately restart quarantined issue", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-resume-running-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 304,
+      title: "Resume to running",
+      body: "Resume flow",
+      sourceUrl: "https://github.test/issues/304",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.startIssue({ issueId: "github:304" });
+    const running = store.getIssue("github:304");
+    store.appendHistoryBatchAndUpdateSnapshot("github:304", [], {
+      ...running,
+      lifecycle_state: "quarantined",
+      runtime_context_json: {
+        ...running.runtime_context_json,
+        blocked_by: ["host_liveness"],
+        last_error: "Host root liveness is missing",
+        exception: { id: "exc-runtime" },
+        runtime_recovery: { reason_code: "host_liveness_lost" },
+      },
+    });
+
+    const resumed = await orchestrator.resumeIssue({
+      issueId: "github:304",
+      reason: "runtime bug fixed",
+      targetLifecycle: "running",
+    });
+    const snapshot = store.getIssue("github:304");
+
+    assert.equal(snapshot.lifecycle_state, "running");
+    assert.equal(snapshot.runtime_context_json.owner_lease?.role, "implementation_agent");
+    assert.equal(snapshot.runtime_context_json.child_runs?.at(-1)?.status, "running");
+    assert.equal(resumed.target_lifecycle, "running");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 class CapturingDomainDriver implements DomainDriver {
   prepareInput?: Parameters<DomainDriver["prepareStage"]>[0];
 

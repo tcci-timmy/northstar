@@ -5,7 +5,7 @@ export const northstarHostAdapters = ["codex", "opencode", "pi"] as const satisf
 export const northstarWizardPhases = ["plan", "setup", "execute", "monitor", "recovery", "report"] as const;
 export type NorthstarWizardPhase = typeof northstarWizardPhases[number];
 
-export type OperatorActionName = "intake" | "start" | "reconcile" | "release" | "retry-sync" | "inspect";
+export type OperatorActionName = "intake" | "start" | "reconcile" | "release" | "repair-runtime" | "retry-sync" | "resume" | "inspect";
 export type WizardActionName =
   | "select_phase"
   | "generate_command_plan"
@@ -156,10 +156,14 @@ export interface NorthstarWizardEvidence {
   payloadPreview: unknown;
 }
 
+export type ResumeTargetLifecycle = "ready" | "running";
+
 export interface OperatorActionRequest {
   action: OperatorActionName;
   issueId: string;
   confirmed?: boolean;
+  reason?: string;
+  targetLifecycle?: ResumeTargetLifecycle;
 }
 
 export interface OperatorActionResponse {

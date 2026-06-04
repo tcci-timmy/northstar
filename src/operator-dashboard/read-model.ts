@@ -88,11 +88,12 @@ function issueCardForSnapshot(snapshot: IssueSnapshot, history: HistoryEntry[]):
 
 function nextRecommendedAction(lifecycle: LifecycleState, history: HistoryEntry[], projectionSync: Array<Record<string, unknown>>): string {
   if (lifecycle === "completed" || lifecycle === "cancelled") return "none";
+  if (lifecycle === "quarantined") return "resume";
   if (latestRetryableProjectionStatus(projectionSync) || latestRetryableEffectStatus(history)) return "retry-sync";
   if (lifecycle === "ready") return "start";
   if (lifecycle === "claimed" || lifecycle === "running" || lifecycle === "verifying") return "reconcile";
   if (lifecycle === "verified" || lifecycle === "release_pending") return "release";
-  if (lifecycle === "failed" || lifecycle === "quarantined") return "inspect";
+  if (lifecycle === "failed") return "inspect";
   return "inspect";
 }
 

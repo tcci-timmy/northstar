@@ -113,6 +113,7 @@ export type RuntimeEvent =
       payload?: Record<string, unknown>;
     }
   | { type: "resume_quarantined"; lease?: OwnerLease; host_liveness?: "live" | "missing" | "unknown" }
+  | { type: "operator_resume_to_ready"; reason: string; target?: "ready" | "running" }
   | {
       type: "verifier_artifact_recovered";
       at: string;
@@ -306,6 +307,9 @@ function applyRuntimeEvent(
       return;
     case "resume_quarantined":
       resumeQuarantined(result, event);
+      return;
+    case "operator_resume_to_ready":
+      operatorResumeToReady(result, event);
       return;
     case "verifier_artifact_recovered":
       recordVerifierArtifactRecovered(result, workflow, event);
@@ -945,6 +949,32 @@ function resumeQuarantined(
   }
 
   addMessage(result, "resume_requires_owner_lease", "Resume requires a new owner lease or host-confirmed live lease.");
+}
+
+function operatorResumeToReady(
+  result: StateMachineResult,
+  event: Extract<RuntimeEvent, { type: "operator_resume_to_ready" }>,
+): void {
+  if (result.snapshot.lifecycle_state !== "quarantined") {
+    addMessage(result, "resume_requires_quarantined", "Only quarantined issues can be resumed.");
+    return;
+  }
+
+  result.snapshot.lifecycle_state = "ready";
+  delete result.snapshot.current_session_id;
+  delete result.snapshot.runtime_context_json.owner_lease;
+  delete result.snapshot.runtime_context_json.stage_cursor;
+  delete result.snapshot.runtime_context_json.current_stage;
+  delete result.snapshot.runtime_context_json.blocked_by;
+  delete result.snapshot.runtime_context_json.last_error;
+  delete result.snapshot.runtime_context_json.exception;
+  delete result.snapshot.runtime_context_json.exception_carry_forward;
+  delete result.snapshot.runtime_context_json.runtime_recovery;
+  delete result.snapshot.runtime_context_json.child_runs;
+  appendHistory(result, "operator_resume", {
+    reason: event.reason,
+    target: event.target ?? "ready",
+  });
 }
 
 function applyGateResult(

@@ -14,6 +14,7 @@ import type {
   OperatorActionName,
   OperatorActionRequest,
   OperatorActionResponse,
+  ResumeTargetLifecycle,
   WizardActionRequest,
   WizardActionResponse,
 } from "./models.ts";
@@ -39,8 +40,10 @@ const allowedOperatorActions = new Set<OperatorActionName>([
   "intake",
   "start",
   "reconcile",
+  "repair-runtime",
   "release",
   "retry-sync",
+  "resume",
   "inspect",
 ]);
 
@@ -123,7 +126,7 @@ export function createNorthstarLocalApi(input: { configPath: string; now?: () =>
         now,
         usage: "cli",
       });
-      const result = await runAllowedIssueAction(built.orchestrator, action, request.issueId, config.runtime.autoRelease);
+      const result = await runAllowedIssueAction(built.orchestrator, action, request, config.runtime.autoRelease);
       const board = boardFromStore(config, store, input.configPath, now());
       const updatedIssue = issueDetailFromStore(config, store, request.issueId, input.configPath, now());
 
@@ -159,6 +162,12 @@ function validateOperatorAction(request: OperatorActionRequest): Exclude<Operato
   if (action === "release" && request.confirmed !== true) {
     throw new Error("NORTHSTAR_OPERATOR_ACTION_REQUIRES_CONFIRMATION: release");
   }
+  if (action === "resume" && (!request.reason || request.reason.trim().length === 0)) {
+    throw new Error("NORTHSTAR_OPERATOR_ACTION_REQUIRES_REASON: resume");
+  }
+  if (action === "resume" && request.targetLifecycle !== undefined && !isResumeTargetLifecycle(request.targetLifecycle)) {
+    throw new Error("NORTHSTAR_OPERATOR_ACTION_INVALID_TARGET: resume");
+  }
   if (action === "intake") {
     throw new Error("NORTHSTAR_OPERATOR_INTAKE_REQUIRES_GITHUB_ISSUE_PAYLOAD");
   }
@@ -170,26 +179,42 @@ async function runAllowedIssueAction(
     startIssue(input: { issueId: string }): Promise<unknown>;
     reconcileIssue(input: { issueId: string }): Promise<unknown>;
     releaseIssue(input: { issueId: string; autoRelease: boolean }): Promise<unknown>;
+    repairRuntime(input: { issueId?: string }): Promise<unknown>;
     retrySyncIssue(input: { issueId: string }): Promise<unknown>;
+    resumeIssue(input: { issueId: string; reason: string; targetLifecycle: ResumeTargetLifecycle }): Promise<unknown>;
     inspectIssue(input: { issueId: string }): unknown;
   },
   action: Exclude<OperatorActionName, "intake">,
-  issueId: string,
+  request: Pick<OperatorActionRequest, "issueId" | "reason" | "targetLifecycle">,
   autoRelease: boolean,
 ): Promise<unknown> {
   if (action === "start") {
-    return await orchestrator.startIssue({ issueId });
+    return await orchestrator.startIssue({ issueId: request.issueId });
   }
   if (action === "reconcile") {
-    return await orchestrator.reconcileIssue({ issueId });
+    return await orchestrator.reconcileIssue({ issueId: request.issueId });
   }
   if (action === "release") {
-    return await orchestrator.releaseIssue({ issueId, autoRelease });
+    return await orchestrator.releaseIssue({ issueId: request.issueId, autoRelease });
+  }
+  if (action === "repair-runtime") {
+    return await orchestrator.repairRuntime({ issueId: request.issueId });
   }
   if (action === "retry-sync") {
-    return await orchestrator.retrySyncIssue({ issueId });
+    return await orchestrator.retrySyncIssue({ issueId: request.issueId });
   }
-  return orchestrator.inspectIssue({ issueId });
+  if (action === "resume") {
+    return await orchestrator.resumeIssue({
+      issueId: request.issueId,
+      reason: request.reason ?? "operator resume",
+      targetLifecycle: request.targetLifecycle ?? "ready",
+    });
+  }
+  return orchestrator.inspectIssue({ issueId: request.issueId });
+}
+
+function isResumeTargetLifecycle(value: string): value is ResumeTargetLifecycle {
+  return value === "ready" || value === "running";
 }
 
 function readWithStore<T>(config: RuntimeConfig, read: (store: SqliteControlPlaneStore) => T): T {

@@ -103,3 +103,19 @@ test("inspect summary does not expose active lease or running child for complete
   assert.equal(model.current_stage, "completed");
   assert.equal(model.child_runs.some((run) => (run as { status?: string }).status === "running"), false);
 });
+
+
+test("inspect quarantined issue surfaces repair and resume guidance", () => {
+  const model = inspectIssueSnapshot({
+    issue_id: "github:101",
+    lifecycle_state: "quarantined",
+    runtime_context_json: {
+      blocked_by: ["host_liveness"],
+      last_error: "Host root liveness is missing",
+    },
+  }, []);
+
+  assert.equal(model.next_action, "operator_resume_or_repair_runtime");
+  assert.match(model.recovery_suggestion, /northstar repair-runtime/);
+  assert.match(model.recovery_suggestion, /northstar resume/);
+});

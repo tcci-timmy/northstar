@@ -42,7 +42,7 @@ Data flows **bottom-up**: a pure state machine decides transitions, the engine c
 - **`src/config/`** — `schema.ts` + `load-config.ts` for `.northstar.yaml` → typed `RuntimeConfig`.
 - **`src/intake/`** — adapter-driven, idempotent intake (GitHub issues + local seeded packets) → normalized issue packets.
 - **`src/types/`** — `control-plane.ts`, `host.ts`, `workflow.ts` (+ `loadWorkflow`), `workflow-validation.ts`.
-- **`src/operator-dashboard/`** — read models, wizard, and `local-api.ts` consumed by the pi-web extension in `integrations/pi-web/`.
+- **`src/operator-dashboard/`** — read models, wizard, and `local-api.ts` consumed by the external pi-web app (`~/apps/pi-web/components/northstar/`).
 
 ### Core invariants (enforced by tests; don't break casually)
 

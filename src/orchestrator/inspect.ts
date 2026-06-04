@@ -52,7 +52,7 @@ export function inspectIssueSnapshot(snapshot: IssueSnapshot, history: HistoryEn
     last_heartbeat: stringValue(ownerLease?.last_heartbeat_at ?? ownerLease?.lastHeartbeatAt),
     cleanup_backlog: numberValue(cleanup?.backlog),
     retryable_effects: retryableEffects,
-    recovery_suggestion: recoverySuggestion(retryableEffects),
+    recovery_suggestion: recoverySuggestion(retryableEffects, snapshot.lifecycle_state),
     next_action: nextAction(snapshot.lifecycle_state),
     fields_present: 0,
   };
@@ -76,13 +76,17 @@ function nextAction(state: string): string {
   if (state === "ready") return "start";
   if (state === "running" || state === "verifying") return "reconcile";
   if (state === "verified") return "release";
+  if (state === "quarantined") return "operator_resume_or_repair_runtime";
   if (state === "completed" || state === "cancelled") return "none";
   return "inspect_history";
 }
 
-function recoverySuggestion(retryableEffects: HistoryEntry[]): string {
+function recoverySuggestion(retryableEffects: HistoryEntry[], state: string): string {
   if (retryableEffects.length > 0) {
     return "Inspect retryable effect history and retry the failed projection or effect after the next retry window.";
+  }
+  if (state === "quarantined") {
+    return "Issue is quarantined. Choose operator action: northstar repair-runtime --issue <N>, northstar resume --issue <N> --to ready --reason <text>, or northstar resume --issue <N> --to running --reason <text>.";
   }
   return "No retryable effects found; inspect lifecycle history for the next operator action.";
 }

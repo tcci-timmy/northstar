@@ -12,6 +12,7 @@ export interface ManualOrchestratorCommandTarget {
   reconcileIssue(input: { issueId: string }): Promise<unknown>;
   releaseIssue(input: { issueId: string; autoRelease: boolean }): Promise<unknown>;
   repairRuntime(input: { issueId?: string }): Promise<unknown>;
+  resumeIssue(input: { issueId: string; reason: string; targetLifecycle: "ready" | "running" }): Promise<unknown>;
   retrySyncIssue(input: { issueId: string }): Promise<unknown>;
   inspectIssue(input: { issueId: string }): unknown;
 }
@@ -25,7 +26,7 @@ export function createManualOrchestratorCommandRunner(options: {
     const issue = optionValue(command.args, "--issue");
     const dryRun = command.args.includes("--dry-run");
 
-    if (["start", "reconcile", "release", "retry-sync", "inspect"].includes(command.command) && !issue) {
+    if (["start", "reconcile", "release", "retry-sync", "resume", "inspect"].includes(command.command) && !issue) {
       throw new Error("--issue is required");
     }
     if (command.command === "intake" && !issue && !optionValue(command.args, "--label")) {
@@ -38,6 +39,13 @@ export function createManualOrchestratorCommandRunner(options: {
     if (command.command === "reconcile") return await orchestrator.reconcileIssue({ issueId: issueId(issue) });
     if (command.command === "release") return await orchestrator.releaseIssue({ issueId: issueId(issue), autoRelease: command.config.runtime.autoRelease });
     if (command.command === "repair-runtime") return await orchestrator.repairRuntime({ issueId: issue ? issueId(issue) : undefined });
+    if (command.command === "resume") {
+      return await orchestrator.resumeIssue({
+        issueId: issueId(issue),
+        reason: requireOption(command.args, "--reason"),
+        targetLifecycle: resumeTarget(optionValue(command.args, "--to")),
+      });
+    }
     if (command.command === "retry-sync") return await orchestrator.retrySyncIssue({ issueId: issueId(issue) });
     if (command.command === "inspect") return orchestrator.inspectIssue({ issueId: issueId(issue) });
     if (command.command === "intake") {
@@ -78,7 +86,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     return 0;
   }
 
-  if (["intake", "start", "reconcile", "release", "repair-runtime", "retry-sync", "inspect"].includes(argv[0] ?? "") && (argv[1] === "--help" || argv[1] === "-h")) {
+  if (["intake", "start", "reconcile", "release", "repair-runtime", "retry-sync", "resume", "inspect"].includes(argv[0] ?? "") && (argv[1] === "--help" || argv[1] === "-h")) {
     console.log(formatNorthstarHelp());
     return 0;
   }
@@ -98,7 +106,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     }
   }
 
-  if (["intake", "start", "reconcile", "release", "repair-runtime", "retry-sync", "inspect"].includes(argv[0] ?? "")) {
+  if (["intake", "start", "reconcile", "release", "repair-runtime", "retry-sync", "resume", "inspect"].includes(argv[0] ?? "")) {
     let builtPromise: ReturnType<typeof createProductionOrchestratorFromDefaultFactory> | undefined;
     const builtFor = (command: BuiltCliCommand) => {
       builtPromise ??= createProductionOrchestratorFromDefaultFactory({
@@ -132,7 +140,14 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
 }
 
 function issueId(issue: string | undefined): string {
-  return `github:${requireOption(["--issue", issue ?? ""], "--issue")}`;
+  const value = requireOption(["--issue", issue ?? ""], "--issue").trim();
+  return value.startsWith("github:") ? value : `github:${value}`;
+}
+
+function resumeTarget(value: string | undefined): "ready" | "running" {
+  if (value === undefined || value === "ready") return "ready";
+  if (value === "running") return "running";
+  throw new Error("--to must be ready or running");
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

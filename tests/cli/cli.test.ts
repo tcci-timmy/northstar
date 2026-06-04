@@ -61,6 +61,7 @@ test("runNorthstarCli rejects unknown commands", () => {
 test("northstar help lists command surface", () => {
   assert.match(formatNorthstarHelp(), /northstar init/);
   assert.match(formatNorthstarHelp(), /northstar retry-sync/);
+  assert.match(formatNorthstarHelp(), /northstar resume/);
 });
 
 test("executable entrypoint prints help without loading project config", async () => {

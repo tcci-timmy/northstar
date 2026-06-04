@@ -62,6 +62,55 @@ test("local API requires confirmation for release actions", async () => {
   }
 });
 
+test("local API requires reason and valid target for resume actions", async () => {
+  const fixture = await createLocalApiFixture();
+  try {
+    const api = createNorthstarLocalApi({ configPath: fixture.configPath });
+
+    await assert.rejects(
+      () => api.runIssueAction({ action: "resume", issueId: "github:12" }),
+      /NORTHSTAR_OPERATOR_ACTION_REQUIRES_REASON: resume/,
+    );
+    await assert.rejects(
+      () => api.runIssueAction({ action: "resume", issueId: "github:12", reason: "fixed", targetLifecycle: "invalid" as never }),
+      /NORTHSTAR_OPERATOR_ACTION_INVALID_TARGET: resume/,
+    );
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("local API supports repair-runtime and resume issue actions", async () => {
+  const fixture = await createLocalApiFixture();
+  try {
+    const api = createNorthstarLocalApi({ configPath: fixture.configPath });
+    const previousToken = process.env.GITHUB_TOKEN;
+    process.env.GITHUB_TOKEN = "test-token";
+    try {
+      const repaired = await api.runIssueAction({ action: "repair-runtime", issueId: "github:11" });
+      const resumed = await api.runIssueAction({
+        action: "resume",
+        issueId: "github:12",
+        reason: "runtime fix deployed",
+        targetLifecycle: "ready",
+      });
+
+      assert.equal(repaired.action, "repair-runtime");
+      assert.equal(resumed.action, "resume");
+      assert.equal(resumed.updatedIssue?.snapshot.lifecycle_state, "ready");
+      assert.equal(resumed.nextRecommendedAction, "start");
+    } finally {
+      if (previousToken === undefined) {
+        delete process.env.GITHUB_TOKEN;
+      } else {
+        process.env.GITHUB_TOKEN = previousToken;
+      }
+    }
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 async function createLocalApiFixture() {
   const root = await mkdtemp(join(tmpdir(), "northstar-local-api-"));
   const configPath = join(root, ".northstar.yaml");
@@ -89,6 +138,19 @@ async function createLocalApiFixture() {
         summary: "Issue became visible to dashboard",
       },
     });
+
+    const quarantined = newIssueSnapshot("github:12", {
+      lifecycle_state: "quarantined",
+      stage_cursor: "implementation",
+    });
+    quarantined.runtime_context_json.issue_packet = {
+      issue_number: "12",
+      title: "Quarantined issue",
+      source_url: "https://github.com/owner/repo/issues/12",
+      labels: ["northstar:quarantined"],
+      dependencies: [],
+    };
+    store.createIssue(quarantined);
   } finally {
     store.close();
   }

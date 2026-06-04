@@ -346,6 +346,45 @@ test("projection failure remains when another target succeeds after an unresolve
   assert.equal(card?.projectionFailure, true);
 });
 
+test("quarantined issue recommends resume action", () => {
+  const snapshot = newIssueSnapshot("github:quarantine-resume", { lifecycle_state: "quarantined" });
+
+  const board = buildNorthstarBoard({
+    project,
+    issues: [snapshot],
+    historiesByIssueId: new Map(),
+    now: "2026-06-02T06:02:00.000Z",
+  });
+
+  const card = board.groups.find((group) => group.lifecycle === "quarantined")?.cards[0];
+  assert.equal(card?.nextRecommendedAction, "resume");
+});
+
+test("quarantined issue keeps resume recommendation despite retryable effects", () => {
+  const snapshot = newIssueSnapshot("github:quarantine-retryable", { lifecycle_state: "quarantined" });
+  const history: HistoryEntry[] = [{
+    id: 11,
+    sequence: 11,
+    event_type: "effect_failed_retryable",
+    created_at: "2026-06-02T06:03:00.000Z",
+    payload: {
+      effect_type: "github_project",
+      status: "failed",
+      last_error: "project sync retryable",
+    },
+  }];
+
+  const board = buildNorthstarBoard({
+    project,
+    issues: [snapshot],
+    historiesByIssueId: new Map([[snapshot.issue_id, history]]),
+    now: "2026-06-02T06:04:00.000Z",
+  });
+
+  const card = board.groups.find((group) => group.lifecycle === "quarantined")?.cards[0];
+  assert.equal(card?.nextRecommendedAction, "resume");
+});
+
 test("effect retry for one effect remains retry-sync after success for another effect", () => {
   const snapshot = newIssueSnapshot("github:effect-target", { lifecycle_state: "verified" });
   const history: HistoryEntry[] = [

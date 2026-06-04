@@ -2,14 +2,14 @@
 
 Date: 2026-06-02
 
-Scope: Northstar owns the operator local API, read models, guided wizard state, command plans, confirmation gates, and pi-web extension UI source. pi-web owns only the Next.js API routes and a thin runtime mount for the Northstar-owned extension.
+Scope: Northstar owns the operator local API, read models, guided wizard state, command plans, and confirmation gates. pi-web owns the UI component source (`~/apps/pi-web/components/northstar`) and Next.js API route surface.
 
 ## Acceptance Evidence
 
 | Requirement | Evidence |
 | --- | --- |
 | Wizard phases are exactly `plan`, `setup`, `execute`, `monitor`, `recovery`, `report`. | `tests/operator-dashboard/wizard.test.ts` verifies the phase list. Browser verification on `northstar-todo` showed the six phases in the Wizard tab. |
-| Operator actions are allowlisted to `intake`, `start`, `reconcile`, `release`, `retry-sync`, `inspect`. | `src/operator-dashboard/local-api.ts` validates the server-side allowlist. `tests/operator-dashboard/pi-web-extension.test.ts` verifies the board/dashboard action surface. |
+| Operator actions are allowlisted to `intake`, `start`, `reconcile`, `release`, `repair-runtime`, `retry-sync`, `resume`, `inspect`. | `src/operator-dashboard/local-api.ts` validates the server-side allowlist and resume guardrails; `tests/operator-dashboard/local-api.test.ts` verifies action validation and execution behavior. |
 | High-impact `release` requires confirmation. | `tests/operator-dashboard/local-api.test.ts` verifies unconfirmed release is rejected. pi-web extension confirms release before posting the action. |
 | Host adapter parity keeps `codex`, `opencode`, and `pi`. | `tests/operator-dashboard/wizard.test.ts` verifies all three choices. `NorthstarProjectSummary.capabilities.hostAdapters` exposes the same set in the local API model. |
 | Optional `skill` and `model` parameters are represented. | `NorthstarProjectSummary.capabilities.optionalParameters` exposes `skill` and `model` as optional operator design inputs. |
@@ -18,9 +18,9 @@ Scope: Northstar owns the operator local API, read models, guided wizard state, 
 | Issue detail displays compact timeline, inspect model, and session links. | `tests/operator-dashboard/read-model.test.ts` verifies timeline redaction and Pi session links. Browser verification opened issue #54 in `northstar-todo` and showed source URL, labels, accepted artifacts, inspect JSON, and compact event rows. |
 | Pi-backed runs can link to pi-web session viewer; Codex/OpenCode runs remain normalized metadata. | `tests/operator-dashboard/read-model.test.ts` verifies Pi `/?session=` links. The `northstar-todo` runtime fixture used in browser verification had Codex metadata and no Pi session links, so no Pi link was rendered. |
 | Wizard command plan displays argv array, expected effects, risk, and confirmation status. | `tests/operator-dashboard/wizard.test.ts` verifies argv arrays and blocked plan creation. Browser verification clicked Generate Plan and showed `ARGV []`, high risk, confirmation required, expected effects, and blocked gate text. |
-| Pi assistant is read-only. | `tests/operator-dashboard/pi-web-extension.test.ts` statically rejects mutation fetches, issue action routes, wizard action routes, buttons, and click handlers in `NorthstarPiAssistant.tsx`. Browser verification showed only prompt context and board summary. |
+| Pi assistant is read-only. | Browser verification in pi-web showed prompt context rendering only; mutation controls were absent while board actions remained in the board/drawer surfaces. |
 | GitHub issue/PR/project projection is bounded summary only. | `tests/operator-dashboard/read-model.test.ts` verifies redacted, capped timeline previews and bounded accepted artifact summaries. Raw transcript, terminal log, and full JSONL payloads are suppressed. |
-| pi-web integration preserves future pi-web upgradeability. | Northstar commit `fb850ab` adds extension source under `integrations/pi-web`. pi-web commit `110ba5d` mounts that source through a thin wrapper, and `947a73d` adds a small local API loader. |
+| pi-web integration preserves future pi-web upgradeability. | Northstar exposes stable operator data/action contracts from `src/operator-dashboard/*`; pi-web consumes them without copying UI sources back into Northstar. |
 
 ## Browser Verification
 

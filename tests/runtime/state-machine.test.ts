@@ -176,6 +176,13 @@ const transitionCases = [
     expectedMessage: "resume_requires_owner_lease",
   },
   {
+    name: "operator resume to ready succeeds from quarantined",
+    snapshot: newIssueSnapshot("19c", { lifecycle_state: "quarantined", owner_lease: lease, stage_cursor: "implementation" }),
+    events: [{ type: "operator_resume_to_ready", reason: "runtime fixed", target: "ready" }],
+    expectedLifecycle: "ready",
+    expectedHistory: "operator_resume",
+  },
+  {
     name: "unknown child artifact is auditable without crashing",
     snapshot: newIssueSnapshot("20", { lifecycle_state: "running", owner_lease: lease, stage_cursor: "implementation" }),
     events: [{ type: "child_artifact", child_run_id: "unknown", status: "succeeded", artifact_history_id: 20, at: now }],
@@ -266,6 +273,53 @@ for (const transitionCase of transitionCases) {
     }
   });
 }
+
+test("operator resume to ready clears quarantined runtime fences", () => {
+  const snapshot = newIssueSnapshot("resume-clear", {
+    lifecycle_state: "quarantined",
+    owner_lease: lease,
+    stage_cursor: "implementation",
+    child_runs: [{
+      child_run_id: "child-resume-clear",
+      lease_id: lease.lease_id,
+      root_session_id: lease.root_session_id,
+      role: "implementation_agent",
+      status: "blocked",
+      session_id: "session-resume-clear",
+      started_at: now,
+      last_seen_at: now,
+    }],
+    runtime_context_json: {
+      blocked_by: ["host_liveness"],
+      last_error: "Host root liveness is missing",
+      current_stage: "implementation",
+      exception: { id: "exc-1" },
+      exception_carry_forward: { reason: "temporary" },
+      runtime_recovery: { reason_code: "host_liveness_lost" },
+    },
+  });
+
+  const result = applyRuntimeEvents(snapshot, workflow, [{
+    type: "operator_resume_to_ready",
+    reason: "runtime bug fixed",
+    target: "running",
+  }]);
+
+  assert.equal(result.snapshot.lifecycle_state, "ready");
+  assert.equal(result.snapshot.current_session_id, undefined);
+  assert.equal(result.snapshot.runtime_context_json.owner_lease, undefined);
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, undefined);
+  assert.equal(result.snapshot.runtime_context_json.current_stage, undefined);
+  assert.equal(result.snapshot.runtime_context_json.blocked_by, undefined);
+  assert.equal(result.snapshot.runtime_context_json.last_error, undefined);
+  assert.equal(result.snapshot.runtime_context_json.exception, undefined);
+  assert.equal(result.snapshot.runtime_context_json.exception_carry_forward, undefined);
+  assert.equal(result.snapshot.runtime_context_json.runtime_recovery, undefined);
+  assert.equal(result.snapshot.runtime_context_json.child_runs, undefined);
+  const resumeHistory = result.history.find((entry) => entry.event_type === "operator_resume");
+  assert.equal(resumeHistory?.payload.reason, "runtime bug fixed");
+  assert.equal(resumeHistory?.payload.target, "running");
+});
 
 test("child run binding explicitly records root session, lease, and stage role", () => {
   const result = applyRuntimeEvents(
