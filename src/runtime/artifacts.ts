@@ -199,7 +199,18 @@ export function validateArtifactPayload(value: unknown, workflow?: WorkflowDefin
 
   if (artifact_kind === "verification_result" && normalized.status === "failed_retryable") {
     objectValue(record.review, "review");
-    requireNonEmptyStringArray(record.feedback_for_implementation, "feedback_for_implementation");
+    const failureOwner = stringValue(record.failure_owner, "failure_owner");
+    if (failureOwner === "implementation") {
+      requireNonEmptyStringArray(record.feedback_for_implementation, "feedback_for_implementation");
+    } else if (failureOwner === "release") {
+      requireNonEmptyStringArray(record.feedback_for_release, "feedback_for_release");
+    } else {
+      throw new ArtifactValidationError(
+        "ARTIFACT_FIELD_TYPE",
+        "failure_owner",
+        "failure_owner must be implementation or release",
+      );
+    }
     if (record.browser_evidence !== undefined) {
       const browserEvidence = objectValue(record.browser_evidence, "browser_evidence");
       requireBrowserScreenshotsWhenRan(browserEvidence, "browser_evidence");

@@ -411,6 +411,40 @@ test("operator resume routes verifier retryable failures back to implementation 
   });
 });
 
+test("operator resume routes verifier release-owned readiness failures to release", () => {
+  const snapshot = newIssueSnapshot("19f", {
+    lifecycle_state: "quarantined",
+    stage_cursor: "verification",
+    runtime_context_json: {
+      exception: {
+        id: "exc-verifier-release",
+        source_stage: "verification",
+        artifact_kind: "verification_result",
+        status: "failed_retryable",
+        summary: "Functional verification passed, but GitHub reports PR #4 mergeable=false because the branch is behind main.",
+        payload: {
+          failure_owner: "release",
+          feedback_for_release: ["Update PR #4 branch onto current main and continue release readiness checks."],
+        },
+      },
+      child_runs: [{ child_run_id: "child-verifier-release", lease_id: "lease-verifier", root_session_id: "root-verifier", role: "verifier_agent", status: "failed" }],
+    },
+  });
+
+  const result = applyRuntimeEvents(snapshot, workflow, [{
+    type: "operator_resume_to_ready",
+    reason: "release worker owns mergeability recovery",
+    target: "ready",
+  }]);
+
+  assert.equal(result.snapshot.lifecycle_state, "ready");
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "release");
+  assert.deepEqual(result.snapshot.runtime_context_json.exception_carry_forward, {
+    error: "Functional verification passed, but GitHub reports PR #4 mergeable=false because the branch is behind main.",
+    feedback_for_release: ["Update PR #4 branch onto current main and continue release readiness checks."],
+  });
+});
+
 test("child run binding explicitly records root session, lease, and stage role", () => {
   const result = applyRuntimeEvents(
     newIssueSnapshot("binding-1", { lifecycle_state: "claimed", owner_lease: lease, stage_cursor: "implementation" }),

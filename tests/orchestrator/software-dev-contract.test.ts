@@ -98,6 +98,7 @@ test("parses exact JSON agent result and rejects markdown", () => {
         code_review_passed: false,
         findings: [{ severity: "high", area: "functional", summary: "Completed filter still shows active todos." }],
       },
+      failure_owner: "implementation",
       feedback_for_implementation: ["Fix completed filter."],
       next_action: "return_to_implementation",
     }),

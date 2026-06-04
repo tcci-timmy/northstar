@@ -1005,6 +1005,9 @@ function operatorResumeTargetStage(
     exception.status === "failed_retryable" &&
     sourceStage === verificationStageName(workflow)
   ) {
+    if (verificationFailureOwner(exception) === "release") {
+      return releaseStageName(workflow) ?? sourceStage;
+    }
     return firstStageName(workflow);
   }
 
@@ -1040,6 +1043,10 @@ function operatorResumeCarryForward(
     if (Array.isArray(feedback) && feedback.some((item) => typeof item === "string" && item.length > 0)) {
       carry.feedback_for_implementation = feedback.filter((item): item is string => typeof item === "string" && item.length > 0);
     }
+    const releaseFeedback = payload.feedback_for_release;
+    if (Array.isArray(releaseFeedback) && releaseFeedback.some((item) => typeof item === "string" && item.length > 0)) {
+      carry.feedback_for_release = releaseFeedback.filter((item): item is string => typeof item === "string" && item.length > 0);
+    }
   }
 
   if (exception.artifact_kind === "release_result") {
@@ -1061,6 +1068,10 @@ function operatorResumeCarryForward(
   }
 
   return carry;
+}
+
+function verificationFailureOwner(exception: Record<string, unknown>): string | undefined {
+  return stringValueForException(objectLike(exception.payload).failure_owner);
 }
 
 function applyGateResult(

@@ -186,6 +186,45 @@ test("exception resolver returns verification retryable failures to implementati
   assert.equal(result.history.at(-1)?.event_type, "exception_resolved");
 });
 
+test("exception resolver routes verifier release-owned readiness failures to release", () => {
+  const snapshot = newIssueSnapshot("github:7-release", {
+    lifecycle_state: "exception",
+    runtime_context_json: {
+      exception: {
+        id: "exc-release-readiness",
+        source_stage: "verification",
+        source_lifecycle: "verifying",
+        source_role: "verifier_agent",
+        artifact_kind: "verification_result",
+        status: "failed_retryable",
+        category: "agent_reported_failure",
+        severity: "retryable",
+        retryable: true,
+        attempt_count: 1,
+        payload: {
+          failure_owner: "release",
+          feedback_for_release: ["Update PR branch northstar/7 onto current main so GitHub reports it mergeable."],
+          workspace_evidence: {
+            matches_expected: true,
+          },
+        },
+      },
+    },
+  });
+
+  const result = resolveExceptionPolicy(snapshot, workflow, {
+    maxRecoveryAttempts: 2,
+    now: "2026-06-03T00:00:00.000Z",
+  });
+
+  assert.equal(result.snapshot.lifecycle_state, "ready");
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "release");
+  assert.deepEqual(result.snapshot.runtime_context_json.exception_carry_forward, {
+    feedback_for_release: ["Update PR branch northstar/7 onto current main so GitHub reports it mergeable."],
+  });
+  assert.equal(result.history.at(-1)?.payload.rule, "verification_release_owned_failure_routes_to_release");
+});
+
 test("exception resolver synthesizes implementation feedback from verifier failure details", () => {
   const snapshot = newIssueSnapshot("github:7b", {
     lifecycle_state: "exception",

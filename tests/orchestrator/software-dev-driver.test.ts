@@ -225,6 +225,9 @@ test("software-dev verifier recovery prompt includes prior rejection reason and 
   assert.match(worker.verificationPrompt, /Existing PR: #41 https:\/\/github\.test\/pull\/41/);
   assert.match(worker.verificationPrompt, /Canonical verification_result JSON example:/);
   assert.match(worker.verificationPrompt, /Return a schema-valid verification_result artifact/);
+  assert.match(worker.verificationPrompt, /failure_owner/);
+  assert.match(worker.verificationPrompt, /feedback_for_release/);
+  assert.match(worker.verificationPrompt, /PR mergeability, branch drift, GitHub merge status, or release readiness/i);
 });
 
 test("software-dev implementation retry prompt includes prior artifact rejection", async () => {

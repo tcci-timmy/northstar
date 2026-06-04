@@ -836,6 +836,11 @@ function retryContextInstructions(input: {
   );
   if (verifierFeedback) lines.push(`- Verifier feedback: ${verifierFeedback}`);
 
+  const releaseFeedback = sanitizedListSummary(
+    exceptionCarryForwardField(input.context.runtimeContext, "feedback_for_release"),
+  );
+  if (releaseFeedback) lines.push(`- Release feedback: ${releaseFeedback}`);
+
   lines.push(...releaseCarryForwardLines(exceptionCarryForwardField(input.context.runtimeContext, "release_context")));
 
   const retryCount = numericRuntimeValue(input.context.runtimeContext.retry_count)
@@ -982,7 +987,10 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
       "- For status blocked or failed_retryable, set retryable=true. For pass or failed_terminal, set retryable=false.",
       "- Always include workspace_evidence with path_checked, expected_branch, observed_branch, expected_head_sha, observed_head_sha, and matches_expected.",
       "- For status pass, workspace_evidence.matches_expected must be true and release_recommendation must be ready_for_release.",
-      "- For status failed_retryable, include feedback_for_implementation as a non-empty array of actionable implementation fixes.",
+      "- For status failed_retryable, set failure_owner to implementation or release.",
+      "- For status failed_retryable with failure_owner=implementation, include feedback_for_implementation as a non-empty array of actionable implementation fixes.",
+      "- For status failed_retryable with failure_owner=release, include feedback_for_release as a non-empty array of actionable release fixes.",
+      "- Use failure_owner=release for PR mergeability, branch drift, GitHub merge status, or release readiness problems when functional review, browser evidence, build/tests, and workspace evidence otherwise pass.",
       "- If browser acceptance is required and browser_evidence.ran is true, browser_evidence.tests_passed must be a positive number and browser_evidence.screenshots must include at least one screenshot or evidence image path.",
       "Canonical verification_result JSON example:",
       JSON.stringify({

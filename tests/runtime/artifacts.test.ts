@@ -540,7 +540,7 @@ test("verification_result pass requires matching workspace evidence and screensh
   }), /ARTIFACT_FIELD_TYPE at workspace_evidence.matches_expected/);
 });
 
-test("verification_result failed_retryable requires actionable implementation feedback", () => {
+test("verification_result failed_retryable requires owner-specific actionable feedback", () => {
   assert.throws(() => validateArtifactPayload({
     ...common,
     artifact_kind: "verification_result",
@@ -552,9 +552,9 @@ test("verification_result failed_retryable requires actionable implementation fe
       code_review_passed: false,
       findings: [{ severity: "high", area: "build", summary: "npm run build failed" }],
     },
-  }), /ARTIFACT_MISSING_FIELD at feedback_for_implementation/);
+  }), /ARTIFACT_MISSING_FIELD at failure_owner/);
 
-  const artifact = validateArtifactPayload({
+  assert.throws(() => validateArtifactPayload({
     ...common,
     artifact_kind: "verification_result",
     status: "failed_retryable",
@@ -565,12 +565,55 @@ test("verification_result failed_retryable requires actionable implementation fe
       code_review_passed: false,
       findings: [{ severity: "high", area: "build", summary: "npm run build failed" }],
     },
+    failure_owner: "implementation",
+  }), /ARTIFACT_MISSING_FIELD at feedback_for_implementation/);
+
+  const implementationArtifact = validateArtifactPayload({
+    ...common,
+    artifact_kind: "verification_result",
+    status: "failed_retryable",
+    retryable: true,
+    role: "verifier_agent",
+    review: {
+      requirements_passed: false,
+      code_review_passed: false,
+      findings: [{ severity: "high", area: "build", summary: "npm run build failed" }],
+    },
+    failure_owner: "implementation",
     feedback_for_implementation: ["Fix npm run build failure before requesting verification again."],
     browser_evidence: { required: true, ran: false, tests_passed: 0 },
     release_recommendation: "not_ready_for_release",
   });
 
-  assert.equal(artifact.status, "failed_retryable");
+  assert.equal(implementationArtifact.status, "failed_retryable");
+
+  const releaseArtifact = validateArtifactPayload({
+    ...common,
+    artifact_kind: "verification_result",
+    status: "failed_retryable",
+    retryable: true,
+    role: "verifier_agent",
+    summary: "PR branch is behind main and GitHub reports mergeable=false.",
+    review: {
+      requirements_passed: true,
+      code_review_passed: true,
+    },
+    functional_review: { required: true, status: "pass" },
+    failure_owner: "release",
+    feedback_for_release: ["Update the PR branch onto current main so GitHub reports it mergeable."],
+    browser_evidence: { required: true, ran: true, tests_passed: 1, screenshots: ["evidence/browser.png"] },
+    workspace_evidence: {
+      path_checked: ".northstar/runtime/worktrees/issue-123",
+      expected_branch: "northstar/123",
+      observed_branch: "northstar/123",
+      expected_head_sha: "abc123",
+      observed_head_sha: "abc123",
+      matches_expected: true,
+    },
+    release_recommendation: "not_ready_for_release",
+  });
+
+  assert.equal(releaseArtifact.status, "failed_retryable");
 });
 
 test("artifact rejection history is compact and auditable", () => {
