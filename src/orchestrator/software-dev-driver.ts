@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { resolve } from "node:path";
 
 import { commandSpec, type CommandSpec } from "../adapters/platform/process.ts";
 import {
@@ -42,6 +43,11 @@ export interface SoftwareDevMetrics {
   merge_conflict_terminal_failures: number;
   resume_duplicate_prs_created: number;
   maxRecoveryAttempts?: number;
+}
+
+export interface SoftwareDevWorkspaceHints {
+  projectRoot?: string;
+  syncWorktreeDir?: string;
 }
 
 export interface SoftwareDevWorker {
@@ -287,6 +293,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
   private readonly host: QueuedHostSessionBridge;
   private readonly metrics: SoftwareDevMetrics;
   private readonly baseBranch: string;
+  private readonly workspaceHints: SoftwareDevWorkspaceHints;
   private branch = "";
   private fixturePath = "";
   private fixtureContent = "";
@@ -302,6 +309,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
     metrics: SoftwareDevMetrics;
     baseBranch?: string;
     worktree?: SoftwareDevWorktree;
+    workspaceHints?: SoftwareDevWorkspaceHints;
   }) {
     this.repo = input.repo;
     this.kind = input.kind;
@@ -311,6 +319,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
     this.metrics = input.metrics;
     initializeMergeConflictMetrics(this.metrics);
     this.baseBranch = input.baseBranch ?? "main";
+    this.workspaceHints = input.workspaceHints ?? {};
   }
 
   async prepareStage(input: DomainDriverContext): Promise<StagePreparation> {
@@ -353,7 +362,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       stage: "verification",
       attempt: numericRuntimeAttempt(input.runtimeContext),
       repo: repoTaskMetadata(this.repo, this.baseBranch),
-      workspace: workspaceTaskMetadata(this.worktreePath, this.branch),
+      workspace: workspaceTaskMetadata(this.worktreePath, this.branch, this.workspaceHints),
       issue: issueTaskMetadata(input),
       expectedArtifactKind: "verification_result",
     });
@@ -392,7 +401,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       stage: input.stage.name,
       attempt: numericRuntimeAttempt(input.runtimeContext),
       repo: repoTaskMetadata(this.repo, this.baseBranch),
-      workspace: workspaceTaskMetadata(this.worktreePath, this.branch),
+      workspace: workspaceTaskMetadata(this.worktreePath, this.branch, this.workspaceHints),
       issue: issueTaskMetadata(input),
       expectedArtifactKind: "implementation_result",
     });
@@ -432,7 +441,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       stage: input.stage.name,
       attempt: numericRuntimeAttempt(input.runtimeContext),
       repo: repoTaskMetadata(this.repo, this.baseBranch),
-      workspace: workspaceTaskMetadata(this.worktreePath, this.branch),
+      workspace: workspaceTaskMetadata(this.worktreePath, this.branch, this.workspaceHints),
       issue: issueTaskMetadata(input),
       expectedArtifactKind: "release_result",
     });
@@ -686,12 +695,18 @@ function repoTaskMetadata(repo: string, baseBranch: string) {
   };
 }
 
-function workspaceTaskMetadata(workspaceUri: string, branch: string) {
+function workspaceTaskMetadata(workspaceUri: string, branch: string, hints: SoftwareDevWorkspaceHints = {}) {
   const slug = workspaceUri.split("/").at(-1) ?? "issue";
+  const projectRoot = hints.projectRoot;
+  const syncWorktreePath = projectRoot && hints.syncWorktreeDir
+    ? resolve(projectRoot, hints.syncWorktreeDir)
+    : undefined;
   return {
     workspace_uri: workspaceUri,
     branch,
     worktree_path_hint: `.northstar/runtime/worktrees/${slug}`,
+    ...(projectRoot ? { project_root_path: projectRoot } : {}),
+    ...(syncWorktreePath ? { sync_worktree_path_hint: syncWorktreePath } : {}),
   };
 }
 
@@ -821,6 +836,8 @@ function retryContextInstructions(input: {
   );
   if (verifierFeedback) lines.push(`- Verifier feedback: ${verifierFeedback}`);
 
+  lines.push(...releaseCarryForwardLines(exceptionCarryForwardField(input.context.runtimeContext, "release_context")));
+
   const retryCount = numericRuntimeValue(input.context.runtimeContext.retry_count)
     ?? numericRuntimeValue(exceptionField(input.context.runtimeContext, "attempt_count"));
   if (retryCount !== undefined) lines.push(`- Retry count: ${retryCount}`);
@@ -863,6 +880,20 @@ function sanitizedListSummary(value: unknown): string {
     return value.map(sanitizedString).filter((item) => item.length > 0).join("; ");
   }
   return sanitizedString(value);
+}
+
+function releaseCarryForwardLines(value: unknown): string[] {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return [];
+  const context = value as Record<string, unknown>;
+  return [
+    ["Release merge commit", context.merge_commit],
+    ["Release local head", context.local_head],
+    ["Release remote head", context.remote_head],
+    ["Release worktree cleanup path", context.worktree_cleanup_path],
+  ].flatMap(([label, item]) => {
+    const text = sanitizedString(item);
+    return text ? [`- ${label}: ${text}`] : [];
+  });
 }
 
 function numericRuntimeValue(value: unknown): number | undefined {

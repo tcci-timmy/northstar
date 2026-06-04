@@ -326,6 +326,91 @@ test("operator resume to ready clears quarantined runtime fences", () => {
   assert.equal(resumeHistory?.payload.target, "running");
 });
 
+test("operator resume routes release cleanup exceptions back to release stage", () => {
+  const snapshot = newIssueSnapshot("19d", {
+    lifecycle_state: "quarantined",
+    stage_cursor: "release",
+    runtime_context_json: {
+      exception: {
+        id: "exc-release",
+        source_stage: "release",
+        artifact_kind: "release_result",
+        status: "blocked",
+        summary: "PR #6 is already merged but local sync and worktree cleanup are incomplete.",
+        payload: {
+          release: {
+            merge_commit: "merge-sha-6",
+            local_sync: {
+              base_branch: "main",
+              local_head: "old-main",
+              remote_head: "merge-sha-6",
+              matches_remote: false,
+            },
+            worktree_cleanup: {
+              path: ".northstar/runtime/worktrees/issue-6",
+              removed: false,
+            },
+          },
+        },
+      },
+      child_runs: [{ child_run_id: "child-release", lease_id: "lease-release", root_session_id: "root-release", role: "release_agent", status: "blocked" }],
+    },
+  });
+
+  const result = applyRuntimeEvents(snapshot, workflow, [{
+    type: "operator_resume_to_ready",
+    reason: "release prompt fixed",
+    target: "ready",
+  }]);
+
+  assert.equal(result.snapshot.lifecycle_state, "ready");
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "release");
+  assert.equal(result.snapshot.runtime_context_json.exception, undefined);
+  assert.equal(result.snapshot.runtime_context_json.child_runs, undefined);
+  assert.deepEqual(result.snapshot.runtime_context_json.exception_carry_forward, {
+    error: "PR #6 is already merged but local sync and worktree cleanup are incomplete.",
+    release_context: {
+      merge_commit: "merge-sha-6",
+      local_head: "old-main",
+      remote_head: "merge-sha-6",
+      worktree_cleanup_path: ".northstar/runtime/worktrees/issue-6",
+    },
+  });
+});
+
+test("operator resume routes verifier retryable failures back to implementation with feedback", () => {
+  const snapshot = newIssueSnapshot("19e", {
+    lifecycle_state: "quarantined",
+    stage_cursor: "verification",
+    runtime_context_json: {
+      exception: {
+        id: "exc-verifier",
+        source_stage: "verification",
+        artifact_kind: "verification_result",
+        status: "failed_retryable",
+        summary: "Verifier found incomplete filter behavior.",
+        payload: {
+          feedback_for_implementation: ["Fix completed filter.", "Add reload persistence evidence."],
+        },
+      },
+      child_runs: [{ child_run_id: "child-verifier", lease_id: "lease-verifier", root_session_id: "root-verifier", role: "verifier_agent", status: "failed" }],
+    },
+  });
+
+  const result = applyRuntimeEvents(snapshot, workflow, [{
+    type: "operator_resume_to_ready",
+    reason: "implementation can fix verifier feedback",
+    target: "ready",
+  }]);
+
+  assert.equal(result.snapshot.lifecycle_state, "ready");
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
+  assert.deepEqual(result.snapshot.runtime_context_json.exception_carry_forward, {
+    error: "Verifier found incomplete filter behavior.",
+    feedback_for_implementation: ["Fix completed filter.", "Add reload persistence evidence."],
+  });
+});
+
 test("child run binding explicitly records root session, lease, and stage role", () => {
   const result = applyRuntimeEvents(
     newIssueSnapshot("binding-1", { lifecycle_state: "claimed", owner_lease: lease, stage_cursor: "implementation" }),

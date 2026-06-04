@@ -286,6 +286,56 @@ test("software-dev implementation retry prompt includes verifier feedback carry-
   assert.match(worker.implementationPrompt, /Verifier feedback: Fix completed filter.; Add reload persistence evidence\./);
 });
 
+test("software-dev release retry prompt includes release cleanup carry-forward", async () => {
+  const worker = new RecordingWorker();
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-release-cleanup-retry",
+    github: new ThrowingDeliveryGitHub(),
+    worker,
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  await driver.prepareStage(domainContext({
+    stageName: "release",
+    roleName: "release_agent",
+    runtimeContext: {
+      exception_carry_forward: {
+        error: "PR #6 already merged; local sync incomplete.",
+        release_context: {
+          merge_commit: "merge-sha-6",
+          local_head: "old-main",
+          remote_head: "merge-sha-6",
+          worktree_cleanup_path: ".northstar/runtime/worktrees/issue-6",
+        },
+      },
+    },
+  }));
+  await driver.releaseVerifiedItem(domainContext({
+    stageName: "release",
+    roleName: "release_agent",
+    runtimeContext: {
+      exception_carry_forward: {
+        error: "PR #6 already merged; local sync incomplete.",
+        release_context: {
+          merge_commit: "merge-sha-6",
+          local_head: "old-main",
+          remote_head: "merge-sha-6",
+          worktree_cleanup_path: ".northstar/runtime/worktrees/issue-6",
+        },
+      },
+    },
+  }));
+
+  assert.match(worker.releasePrompt, /Previous failure: PR #6 already merged; local sync incomplete\./);
+  assert.match(worker.releasePrompt, /Release merge commit: merge-sha-6/);
+  assert.match(worker.releasePrompt, /Release local head: old-main/);
+  assert.match(worker.releasePrompt, /Release remote head: merge-sha-6/);
+  assert.match(worker.releasePrompt, /Release worktree cleanup path: \.northstar\/runtime\/worktrees\/issue-6/);
+});
+
 test("software-dev driver delegates git operations to implementation and release worker subagents", async () => {
   const github = new ThrowingDeliveryGitHub();
   const worker = new RecordingWorker();
@@ -301,6 +351,10 @@ test("software-dev driver delegates git operations to implementation and release
     worker,
     host,
     metrics: emptyMetrics(),
+    workspaceHints: {
+      projectRoot: "/repo",
+      syncWorktreeDir: ".northstar/runtime/sync-worktrees/main",
+    },
   });
 
   const prepared = await driver.prepareStage(domainContext({}));
@@ -353,6 +407,9 @@ test("software-dev driver delegates git operations to implementation and release
   assert.match(worker.releasePrompt, /release worker subagent owns release git operations/i);
   assert.match(worker.releasePrompt, /merge the PR/);
   assert.match(worker.releasePrompt, /sync the local base branch to the remote base branch/i);
+  assert.match(worker.releasePrompt, /If the pull request is already merged during a retry/);
+  assert.match(worker.releasePrompt, /sync_worktree_path_hint/);
+  assert.match(worker.releasePrompt, /\/repo\/\.northstar\/runtime\/sync-worktrees\/main/);
   assert.match(worker.releasePrompt, /remove the issue worktree/i);
   assert.match(worker.releasePrompt, /"release_worker_owns_local_base_branch_sync": true/);
   assert.match(worker.releasePrompt, /"release_worker_owns_worktree_cleanup": true/);

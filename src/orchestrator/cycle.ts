@@ -129,7 +129,7 @@ export function createProductionOrchestrator(options: {
         return snapshot;
       }
       const issueNumber = Number((snapshot.runtime_context_json.issue_packet as { issue_number?: string } | undefined)?.issue_number ?? "0");
-      const stageName = firstStageName(workflow);
+      const stageName = currentStageName(snapshot, workflow);
       const roleName = roleNameForStage(workflow, stageName);
       await emitProgress(options.progress, {
         event: "issue_started",

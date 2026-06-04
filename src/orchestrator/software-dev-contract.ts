@@ -25,6 +25,8 @@ export interface SoftwareDevAgentTask {
     workspace_uri: string;
     branch: string;
     worktree_path_hint: string;
+    project_root_path?: string;
+    sync_worktree_path_hint?: string;
   };
   issue: {
     number: number;
@@ -123,8 +125,11 @@ function gitOwnershipInstructions(task: SoftwareDevAgentTask): string[] {
   if (task.task_kind === "release") {
     return [
       "The release worker subagent owns release git operations, including verifying PR state, merging the pull request into task.repo.base_branch, syncing the local base branch to the remote base branch, removing the issue worktree, and reporting the merge commit.",
+      "If the pull request is already merged during a retry, do not create another merge or new pull request. Reuse the merged PR state and continue with local base sync and issue worktree cleanup.",
       "After merge, sync the local base branch to the remote base branch and confirm local code matches remote code at the merge commit.",
+      "Use task.workspace.project_root_path as the repo root when it is writable. If the repo root git metadata is read-only or unsafe to update, use task.workspace.sync_worktree_path_hint as the managed local base sync workspace and report that path in release.local_sync.",
       "After local/remote sync is confirmed, remove the issue worktree at task.workspace.worktree_path_hint.",
+      "Before returning completed, self-check that the reported local sync head equals the remote merge commit and that the reported issue worktree path no longer exists.",
       "Northstar will not run git, push, merge, sync local code, or remove worktrees on behalf of the release worker.",
     ];
   }

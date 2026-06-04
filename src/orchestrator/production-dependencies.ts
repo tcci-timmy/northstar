@@ -128,6 +128,10 @@ export async function createProductionDependencies(input: {
       host,
       metrics: softwareMetrics,
       baseBranch: input.config.git.baseBranch,
+      workspaceHints: {
+        projectRoot: input.config.project.root,
+        syncWorktreeDir: input.config.git.syncWorktreeDir,
+      },
     }),
   });
 

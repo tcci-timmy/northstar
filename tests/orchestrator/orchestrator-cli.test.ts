@@ -484,6 +484,123 @@ test("resumeIssue can immediately restart quarantined issue", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("resumeIssue restarts release-quarantined merged issue at release stage", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-resume-release-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 305,
+      title: "Resume release cleanup",
+      body: "Release cleanup should resume without implementation rerun",
+      sourceUrl: "https://github.test/issues/305",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.startIssue({ issueId: "github:305" });
+    const running = store.getIssue("github:305");
+    store.appendHistoryBatchAndUpdateSnapshot("github:305", [], {
+      ...running,
+      lifecycle_state: "quarantined",
+      runtime_context_json: {
+        ...running.runtime_context_json,
+        stage_cursor: "release",
+        exception: {
+          id: "exc-release",
+          source_stage: "release",
+          artifact_kind: "release_result",
+          status: "blocked",
+          summary: "PR #9 is already merged but local sync and worktree cleanup are incomplete.",
+          payload: {
+            release: {
+              merge_commit: "merge-sha-9",
+              local_sync: { local_head: "old-main", remote_head: "merge-sha-9", matches_remote: false },
+              worktree_cleanup: { path: ".northstar/runtime/worktrees/issue-305", removed: false },
+            },
+          },
+        },
+      },
+    });
+
+    const resumed = await orchestrator.resumeIssue({
+      issueId: "github:305",
+      reason: "release cleanup prompt fixed",
+      targetLifecycle: "running",
+    });
+    const snapshot = store.getIssue("github:305");
+
+    assert.equal(snapshot.lifecycle_state, "release_pending");
+    assert.equal(snapshot.runtime_context_json.stage_cursor, "release");
+    assert.equal(snapshot.runtime_context_json.owner_lease?.role, "release_agent");
+    assert.equal(snapshot.runtime_context_json.child_runs?.at(-1)?.role, "release_agent");
+    assert.deepEqual(snapshot.runtime_context_json.exception_carry_forward, {
+      error: "PR #9 is already merged but local sync and worktree cleanup are incomplete.",
+      release_context: {
+        merge_commit: "merge-sha-9",
+        local_head: "old-main",
+        remote_head: "merge-sha-9",
+        worktree_cleanup_path: ".northstar/runtime/worktrees/issue-305",
+      },
+    });
+    assert.equal(resumed.target_lifecycle, "release_pending");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("startIssue dispatches verifier when ready issue carries verification stage cursor", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-start-verifier-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 306,
+      title: "Resume verifier",
+      body: "Verifier should resume directly when stage cursor says verification",
+      sourceUrl: "https://github.test/issues/306",
+      labels: ["northstar:ready"],
+    });
+    const ready = store.getIssue("github:306");
+    store.appendHistoryBatchAndUpdateSnapshot("github:306", [], {
+      ...ready,
+      runtime_context_json: {
+        ...ready.runtime_context_json,
+        stage_cursor: "verification",
+      },
+    });
+
+    await orchestrator.startIssue({ issueId: "github:306" });
+    const snapshot = store.getIssue("github:306");
+
+    assert.equal(snapshot.lifecycle_state, "verifying");
+    assert.equal(snapshot.runtime_context_json.stage_cursor, "verification");
+    assert.equal(snapshot.runtime_context_json.owner_lease?.role, "verifier_agent");
+    assert.equal(snapshot.runtime_context_json.child_runs?.at(-1)?.role, "verifier_agent");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 class CapturingDomainDriver implements DomainDriver {
   prepareInput?: Parameters<DomainDriver["prepareStage"]>[0];
 

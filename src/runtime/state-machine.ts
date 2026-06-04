@@ -310,7 +310,7 @@ function applyRuntimeEvent(
       resumeQuarantined(result, event);
       return;
     case "operator_resume_to_ready":
-      operatorResumeToReady(result, event);
+      operatorResumeToReady(result, workflow, event);
       return;
     case "verifier_artifact_recovered":
       recordVerifierArtifactRecovered(result, workflow, event);
@@ -956,12 +956,17 @@ function resumeQuarantined(
 
 function operatorResumeToReady(
   result: StateMachineResult,
+  workflow: WorkflowDefinition,
   event: Extract<RuntimeEvent, { type: "operator_resume_to_ready" }>,
 ): void {
   if (result.snapshot.lifecycle_state !== "quarantined") {
     addMessage(result, "resume_requires_quarantined", "Only quarantined issues can be resumed.");
     return;
   }
+
+  const exception = objectLike(result.snapshot.runtime_context_json.exception);
+  const targetStage = operatorResumeTargetStage(result.snapshot, workflow, exception);
+  const carryForward = operatorResumeCarryForward(result.snapshot, exception);
 
   result.snapshot.lifecycle_state = "ready";
   delete result.snapshot.current_session_id;
@@ -974,10 +979,88 @@ function operatorResumeToReady(
   delete result.snapshot.runtime_context_json.exception_carry_forward;
   delete result.snapshot.runtime_context_json.runtime_recovery;
   delete result.snapshot.runtime_context_json.child_runs;
+  if (targetStage) {
+    result.snapshot.runtime_context_json.stage_cursor = targetStage;
+  }
+  if (Object.keys(carryForward).length > 0) {
+    result.snapshot.runtime_context_json.exception_carry_forward = carryForward;
+  }
   appendHistory(result, "operator_resume", {
     reason: event.reason,
     target: event.target ?? "ready",
+    ...(targetStage ? { target_stage: targetStage } : {}),
   });
+}
+
+function operatorResumeTargetStage(
+  snapshot: IssueSnapshot,
+  workflow: WorkflowDefinition,
+  exception: Record<string, unknown>,
+): string | undefined {
+  const sourceStage = stringValueForException(exception.source_stage);
+  if (!sourceStage || !workflow.stages[sourceStage]) return undefined;
+
+  if (
+    exception.artifact_kind === "verification_result" &&
+    exception.status === "failed_retryable" &&
+    sourceStage === verificationStageName(workflow)
+  ) {
+    return firstStageName(workflow);
+  }
+
+  if (
+    exception.artifact_kind === "release_result" ||
+    workflow.stages[sourceStage]?.lifecycle_state === "release_pending"
+  ) {
+    return sourceStage;
+  }
+
+  return snapshot.runtime_context_json.stage_cursor && workflow.stages[snapshot.runtime_context_json.stage_cursor]
+    ? snapshot.runtime_context_json.stage_cursor
+    : sourceStage;
+}
+
+function operatorResumeCarryForward(
+  snapshot: IssueSnapshot,
+  exception: Record<string, unknown>,
+): Record<string, unknown> {
+  const hasResumeContext = typeof exception.source_stage === "string" || typeof exception.artifact_kind === "string";
+  const carry: Record<string, unknown> = hasResumeContext
+    ? { ...objectLike(snapshot.runtime_context_json.exception_carry_forward) }
+    : {};
+  const payload = objectLike(exception.payload);
+  const summary = stringValueForException(exception.summary);
+
+  if (summary && carry.error === undefined) {
+    carry.error = summary;
+  }
+
+  if (exception.artifact_kind === "verification_result" && exception.status === "failed_retryable") {
+    const feedback = payload.feedback_for_implementation;
+    if (Array.isArray(feedback) && feedback.some((item) => typeof item === "string" && item.length > 0)) {
+      carry.feedback_for_implementation = feedback.filter((item): item is string => typeof item === "string" && item.length > 0);
+    }
+  }
+
+  if (exception.artifact_kind === "release_result") {
+    const release = objectLike(payload.release);
+    const localSync = objectLike(release.local_sync);
+    const cleanup = objectLike(release.worktree_cleanup);
+    const releaseContext: Record<string, unknown> = {};
+    const mergeCommit = stringValueForException(release.merge_commit);
+    const localHead = stringValueForException(localSync.local_head);
+    const remoteHead = stringValueForException(localSync.remote_head);
+    const cleanupPath = stringValueForException(cleanup.path);
+    if (mergeCommit) releaseContext.merge_commit = mergeCommit;
+    if (localHead) releaseContext.local_head = localHead;
+    if (remoteHead) releaseContext.remote_head = remoteHead;
+    if (cleanupPath) releaseContext.worktree_cleanup_path = cleanupPath;
+    if (Object.keys(releaseContext).length > 0) {
+      carry.release_context = releaseContext;
+    }
+  }
+
+  return carry;
 }
 
 function applyGateResult(
