@@ -54,6 +54,63 @@ Planning content contracts:
 - Use package or `npx northstar` mode only when configured or when local mode is unavailable and the user confirms.
 - Use safety-gated recovery. Low-risk inspect/reconcile actions may run automatically; medium/high-risk actions require confirmation.
 - When the user asks to guide a project from zero to completion, use the Interactive Ask-Question Workflow.
+- Do not take over implementation, verification, browser/UI testing, merge, branch, or worktree cleanup for Northstar issues. Those are worker responsibilities. The operator may observe, approve a manual release gate, run low-risk reconcile, or repair runtime bugs in Northstar itself.
+- When creating validation issues after runtime changes, prefer the requested host adapter in `.northstar.yaml` before issue creation. For Pi validation use `runtime.host_adapter: pi` and confirm doctor accepts `@earendil-works/pi-coding-agent`.
+
+## Fast Path Commands
+
+Set paths once and reuse explicit argv. Replace issue numbers and repo paths; do not rely on shell aliases or implicit config discovery.
+
+```bash
+export NORTHSTAR_ROOT=/path/to/northstar
+npm run northstar -- doctor --config /path/to/consumer/.northstar.yaml --json
+npm run northstar -- inspect --config /path/to/consumer/.northstar.yaml --issue 15 --json
+npm run northstar -- watch --config /path/to/consumer/.northstar.yaml --bounded --max-cycles 40 --idle-timeout-seconds 120
+npm run northstar -- release --config /path/to/consumer/.northstar.yaml --issue 15 --confirmed
+npm run northstar -- reconcile --config /path/to/consumer/.northstar.yaml --issue 15
+npm run northstar -- repair-runtime --config /path/to/consumer/.northstar.yaml --issue 15 --dry-run
+```
+
+Use GitHub CLI for read-only cross-checks when authenticated:
+
+```bash
+gh issue view 15 --repo owner/repo --json number,state,closedAt,labels,url
+gh pr view 16 --repo owner/repo --json number,state,mergedAt,mergeCommit,headRefName,baseRefName,url
+```
+
+## Lifecycle Semantics
+
+Use these meanings when interpreting the board, runtime DB, and Project fields:
+
+| State | Meaning | Operator action |
+| --- | --- | --- |
+| `ready` | Ready to dispatch the current `stage_cursor` stage. | `start` or `watch`. |
+| `running` | Implementation worker active. | Observe or reconcile only. |
+| `verifying` | Verifier worker active. | Observe or reconcile only. |
+| `verified` | Verification passed and release can be started. | Auto release may dispatch release; manual mode moves to `release_pending`. |
+| `release_pending` | Waiting for human release approval. No worker is active. | Show/press `Approve Release`, then run `release --confirmed`. |
+| `releasing` | Release worker active and owns git/merge/cleanup. | Observe or reconcile only. |
+| `quarantined` | Automatic exception policy stopped and requires operator resume. | Inspect evidence before resume; do not clear fields blindly. |
+| `completed` | Release confirmed and terminal cleanup recorded. | Report evidence. |
+
+`release_pending` is not an active worker state. `releasing` is the active release state. A dashboard that cannot show both states is stale.
+
+## Worker And Git Boundaries
+
+- Implementation worker owns issue branch/worktree creation and code commits for the feature. It should reuse an existing issue worktree/branch on retry or resume unless the worktree is corrupt; prompts must say this explicitly.
+- Verifier worker owns functional acceptance checks, tests, and browser/UI validation when the issue has UI acceptance criteria. It must return evidence, not just `pass`.
+- Release worker owns PR merge, release evidence, managed sync worktree update, and issue worktree cleanup. If repo root cannot be checked out or pulled because it is dirty or on another branch, release may still complete when the managed sync worktree matches `origin/main` and `repo_root_sync` records `skipped` with the reason.
+- Root/operator code must not run feature git operations for the worker. Root may repair Northstar runtime bugs, run read-only git status/log checks, or commit Northstar/pi-web code changes when the user explicitly asks.
+- For local repo development, inspect scope with `git status -sb` and `git diff --stat`; stage explicit paths; commit separately per repo; push the current branch. Avoid `git add -A` when the worktree contains unrelated changes.
+
+## Artifact And Retry Rules
+
+- Artifacts must be contract-shaped before a worker finishes. Prompts should require the worker to self-check required fields against the contract.
+- Implementation artifacts must include workspace evidence such as branch/worktree id, `base_source`, and `base_commit` so stale-base failures are diagnosable.
+- Verifier `failed_retryable` must carry actionable feedback forward to the next implementation or release stage even when the artifact lacks a dedicated feedback field. Preserve status, stage, failing area, command output summary, and concrete next action.
+- Route verifier failures by failure domain: product/build/test/UI acceptance failures return to implementation; GitHub mergeability, branch freshness, PR merge, local sync, or cleanup failures belong to release when the implementation artifact is otherwise accepted.
+- Exception flow should retry the same stage under the same conditions first. After configured retries are exhausted, apply stage-aware field clearing and quarantine for human resume.
+- Resuming from quarantine should continue with the original issue branch/worktree when available and healthy. It should not start a new worktree just because the issue was quarantined.
 
 ## Natural Language Intents
 
