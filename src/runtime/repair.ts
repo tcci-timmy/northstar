@@ -92,14 +92,11 @@ export function releaseActiveRuntimeOwnership(
 
   next.lifecycle_state = nextLifecycle;
   if (nextLifecycle === "exception") {
-    const previousException = next.runtime_context_json.exception;
-    const previousAttemptCount =
-      typeof previousException === "object" &&
-      previousException !== null &&
-      typeof (previousException as { attempt_count?: unknown }).attempt_count === "number" &&
-      Number.isFinite((previousException as { attempt_count: number }).attempt_count)
-        ? (previousException as { attempt_count: number }).attempt_count
-        : 0;
+    const previousAttemptCount = repairAttemptCount(
+      next.runtime_context_json.exception,
+      input.reasonCode,
+      previousStage,
+    );
     next.runtime_context_json.exception = {
       id: `exc_repair_${Date.parse(input.now) || 0}`,
       state: "pending_reconcile",
@@ -136,6 +133,22 @@ export function releaseActiveRuntimeOwnership(
       ...(input.details ?? {}),
     })],
   };
+}
+
+function repairAttemptCount(exception: unknown, reasonCode: string, previousStage: string | undefined): number {
+  if (typeof exception !== "object" || exception === null || Array.isArray(exception)) return 0;
+  const record = exception as Record<string, unknown>;
+  if (
+    record.state !== "pending_reconcile" ||
+    record.category !== "runtime_invariant" ||
+    record.summary !== reasonCode ||
+    record.source_stage !== previousStage
+  ) {
+    return 0;
+  }
+  return typeof record.attempt_count === "number" && Number.isFinite(record.attempt_count)
+    ? record.attempt_count
+    : 0;
 }
 
 function lifecycleAfterOwnershipRelease(previousLifecycle: LifecycleState): LifecycleState {

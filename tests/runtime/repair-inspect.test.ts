@@ -268,6 +268,43 @@ test("repair releases stale release owner into exception for policy-driven retry
   assert.equal(repaired.snapshot.runtime_context_json.child_runs?.[0]?.status, "lost");
 });
 
+test("repair starts a fresh runtime invariant attempt after unrelated resolved exception", () => {
+  const repaired = repairSnapshot(newIssueSnapshot("repair-release-owner-after-verifier-1", {
+    lifecycle_state: "release_pending",
+    current_session_id: "root-release",
+    owner_lease: {
+      ...lease,
+      lease_id: "lease-release",
+      root_session_id: "root-release",
+      role: "release_worker",
+      expires_at: "2026-05-29T02:59:00.000Z",
+    },
+    stage_cursor: "release",
+    runtime_context_json: {
+      exception: {
+        id: "exc-verifier",
+        state: "resolved",
+        source_stage: "verification",
+        artifact_kind: "verification_result",
+        status: "failed_retryable",
+        attempt_count: 1,
+        resolved_action: "return_to_stage",
+      },
+      exception_carry_forward: {
+        feedback_for_release: ["PR is draft."],
+      },
+    },
+  }), now, workflow);
+
+  assert.equal(repaired.snapshot.lifecycle_state, "exception");
+  assert.equal(repaired.snapshot.runtime_context_json.exception?.summary, "active_issue_invalid_owner_lease");
+  assert.equal(repaired.snapshot.runtime_context_json.exception?.source_stage, "release");
+  assert.equal(repaired.snapshot.runtime_context_json.exception?.attempt_count, 1);
+  assert.deepEqual(repaired.snapshot.runtime_context_json.exception_carry_forward, {
+    feedback_for_release: ["PR is draft."],
+  });
+});
+
 test("inspect separates lifecycle, lease, child runs, and projection sync", () => {
   const report = inspectSnapshot(newIssueSnapshot("inspect-1", {
     lifecycle_state: "running",
