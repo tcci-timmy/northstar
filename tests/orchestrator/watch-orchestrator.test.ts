@@ -3,10 +3,11 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createWatchOrchestratorRunner, runWatchCycleWithProductionIntake } from "../../src/cli/watch-command.ts";
+import { createWatchCycleWithCachedProduction, createWatchOrchestratorRunner, runWatchCycleWithProductionIntake } from "../../src/cli/watch-command.ts";
 import { createProductionOrchestrator, type ProductionObservability } from "../../src/orchestrator/cycle.ts";
 import { FakeDomainDriver, type DomainDriverContext } from "../../src/orchestrator/domain-driver.ts";
 import { ArtifactValidationError } from "../../src/runtime/artifacts.ts";
+import { loadConfig } from "../../src/config/load-config.ts";
 import { SqliteControlPlaneStore } from "../../src/runtime/store.ts";
 import { newIssueSnapshot } from "../../src/runtime/state-machine.ts";
 import type { HostAdapter, StartBackgroundChildRequest, StartRootSessionRequest } from "../../src/types/host.ts";
@@ -78,6 +79,76 @@ test("watch skips github ready issue discovery when intake is disabled", async (
   assert.equal(listed, 0);
   assert.equal(result.activeIssues, 1);
   assert.equal(result.historyRows, 2);
+});
+
+test("watch reuses production dependencies across cycles", async () => {
+  const config = loadConfig("tests/fixtures/.northstar.yaml");
+  let productionBuilds = 0;
+  let cycleRuns = 0;
+  const runCycle = createWatchCycleWithCachedProduction({
+    config,
+    autoRelease: config.runtime.autoRelease,
+    maxStarts: config.runtime.developmentCapacity,
+    intakeEnabled: config.github.intake.enabled,
+    createProduction: async () => {
+      productionBuilds += 1;
+      return {
+        dependencies: {
+          issueIntake: {
+            listReadyIssues: async () => [],
+          },
+        },
+        orchestrator: {
+          intakeIssue: async () => undefined,
+          runCycle: async () => {
+            cycleRuns += 1;
+            return { activeIssues: 0, effectsStarted: 0, historyRows: cycleRuns };
+          },
+        },
+      };
+    },
+  });
+
+  const first = await runCycle();
+  const second = await runCycle();
+
+  assert.equal(productionBuilds, 1);
+  assert.equal(first.historyRows, 1);
+  assert.equal(second.historyRows, 2);
+});
+
+test("watch retries production bootstrap after transient failure", async () => {
+  const config = loadConfig("tests/fixtures/.northstar.yaml");
+  let bootstrapAttempts = 0;
+  const runCycle = createWatchCycleWithCachedProduction({
+    config,
+    autoRelease: config.runtime.autoRelease,
+    maxStarts: config.runtime.developmentCapacity,
+    intakeEnabled: config.github.intake.enabled,
+    createProduction: async () => {
+      bootstrapAttempts += 1;
+      if (bootstrapAttempts === 1) {
+        throw new Error("transient bootstrap failure");
+      }
+      return {
+        dependencies: {
+          issueIntake: {
+            listReadyIssues: async () => [],
+          },
+        },
+        orchestrator: {
+          intakeIssue: async () => undefined,
+          runCycle: async () => ({ activeIssues: 0, effectsStarted: 0, historyRows: 1 }),
+        },
+      };
+    },
+  });
+
+  await assert.rejects(async () => await runCycle(), /transient bootstrap failure/);
+  const result = await runCycle();
+
+  assert.equal(bootstrapAttempts, 2);
+  assert.equal(result.historyRows, 1);
 });
 
 test("production orchestrator syncs Project fields at each lifecycle transition", async () => {

@@ -1,8 +1,10 @@
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { loadConfig } from "../config/load-config.ts";
+import type { RuntimeConfig } from "../config/schema.ts";
 import type { GitHubReadyIssue } from "../adapters/github/issues.ts";
 import { createProductionOrchestratorFromDefaultFactory } from "../orchestrator/production-factory.ts";
+import type { ProductionProgressReporter } from "../orchestrator/cycle.ts";
 import { compactWatchLogLine } from "../runtime/watch-logger.ts";
 import { acquireFileWatchWriter } from "../runtime/watch-lock.ts";
 import { createWatchLoop } from "../runtime/watch.ts";
@@ -63,6 +65,58 @@ export async function runWatchCycleWithProductionIntake(input: {
   });
 }
 
+export interface WatchCycleProduction {
+  dependencies: {
+    issueIntake: {
+      listReadyIssues(): Promise<GitHubReadyIssue[]>;
+    };
+  };
+  orchestrator: {
+    intakeIssue(input: { issueNumber: number; title: string; body: string; sourceUrl: string; labels: string[] }): Promise<unknown>;
+    runCycle(input: { autoRelease: boolean; maxStarts: number }): Promise<{ activeIssues: number; effectsStarted: number; historyRows?: number }>;
+  };
+}
+
+export function createWatchCycleWithCachedProduction(input: {
+  config: RuntimeConfig;
+  autoRelease: boolean;
+  maxStarts: number;
+  intakeEnabled: boolean;
+  progress?: ProductionProgressReporter;
+  createProduction?: (input: {
+    config: RuntimeConfig;
+    usage: "watch";
+    progress?: ProductionProgressReporter;
+  }) => Promise<WatchCycleProduction>;
+}): () => Promise<{ activeIssues: number; effectsStarted: number; historyRows?: number }> {
+  const createProduction = input.createProduction ?? createProductionOrchestratorFromDefaultFactory;
+  let cachedProduction: Promise<WatchCycleProduction> | undefined;
+  const productionForCycle = (): Promise<WatchCycleProduction> => {
+    if (!cachedProduction) {
+      cachedProduction = createProduction({
+        config: input.config,
+        usage: "watch",
+        ...(input.progress ? { progress: input.progress } : {}),
+      }).catch((error) => {
+        cachedProduction = undefined;
+        throw error;
+      });
+    }
+    return cachedProduction;
+  };
+
+  return async () => {
+    const production = await productionForCycle();
+    return await runWatchCycleWithProductionIntake({
+      listReadyIssues: async () => await production.dependencies.issueIntake.listReadyIssues(),
+      orchestrator: production.orchestrator,
+      autoRelease: input.autoRelease,
+      maxStarts: input.maxStarts,
+      intakeEnabled: input.intakeEnabled,
+    });
+  };
+}
+
 export async function runWatchCommand(args: string[], io: { log(line: string): void } = { log: console.log }): Promise<number> {
   const options = parseWatchOptions(args);
   const config = loadConfig(options.configPath);
@@ -75,23 +129,17 @@ export async function runWatchCommand(args: string[], io: { log(line: string): v
   };
   process.once("SIGTERM", onSigterm);
   try {
-    const runner = createWatchOrchestratorRunner({
-      runCycle: async () => {
-        const production = await createProductionOrchestratorFromDefaultFactory({
-          config,
-          usage: "watch",
-          progress: async (event) => {
-            io.log(compactWatchLogLine(event));
-          },
-        });
-        return await runWatchCycleWithProductionIntake({
-          listReadyIssues: async () => await production.dependencies.issueIntake.listReadyIssues(),
-          orchestrator: production.orchestrator,
-          autoRelease: config.runtime.autoRelease,
-          maxStarts: config.runtime.developmentCapacity,
-          intakeEnabled: config.github.intake.enabled,
-        });
+    const runCycleWithProduction = createWatchCycleWithCachedProduction({
+      config,
+      autoRelease: config.runtime.autoRelease,
+      maxStarts: config.runtime.developmentCapacity,
+      intakeEnabled: config.github.intake.enabled,
+      progress: async (event) => {
+        io.log(compactWatchLogLine(event));
       },
+    });
+    const runner = createWatchOrchestratorRunner({
+      runCycle: async () => await runCycleWithProduction(),
     });
     const loop = createWatchLoop({
       intervalMs: options.intervalMs,
