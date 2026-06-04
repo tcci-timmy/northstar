@@ -111,6 +111,9 @@ function applyAction(
     for (const field of action.carry_forward) {
       if (payload[field] !== undefined) {
         carry[field] = payload[field];
+      } else if (field === "feedback_for_implementation") {
+        const synthesized = synthesizeImplementationFeedback(exception, payload);
+        if (synthesized.length > 0) carry[field] = synthesized;
       }
     }
     snapshot.runtime_context_json.exception_carry_forward = carry;
@@ -161,4 +164,45 @@ function stringValue(value: unknown, fallback: string): string {
   return typeof value === "string" && value.length > 0
     ? value
     : fallback;
+}
+
+function synthesizeImplementationFeedback(
+  exception: Record<string, unknown>,
+  payload: Record<string, unknown>,
+): string[] {
+  const feedback: string[] = [];
+  const summary = sanitizedString(payload.summary) || sanitizedString(exception.summary);
+  if (summary) feedback.push(summary);
+
+  for (const finding of reviewFindings(payload.review)) {
+    const text = findingSummary(finding);
+    if (text) feedback.push(text);
+  }
+
+  return feedback;
+}
+
+function reviewFindings(value: unknown): Record<string, unknown>[] {
+  const review = objectValue(value);
+  const findings = review.findings;
+  return Array.isArray(findings)
+    ? findings.filter((finding): finding is Record<string, unknown> =>
+      typeof finding === "object" && finding !== null && !Array.isArray(finding))
+    : [];
+}
+
+function findingSummary(finding: Record<string, unknown>): string {
+  const summary = sanitizedString(finding.summary) || sanitizedString(finding.message);
+  if (!summary) return "";
+  const severity = sanitizedString(finding.severity);
+  const area = sanitizedString(finding.area) || sanitizedString(finding.category);
+  const prefix = [
+    severity ? `[${severity}]` : "",
+    area ? `${area}:` : "",
+  ].filter(Boolean).join(" ");
+  return prefix ? `${prefix} ${summary}` : summary;
+}
+
+function sanitizedString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
 }

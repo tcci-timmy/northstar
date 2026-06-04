@@ -93,6 +93,11 @@ test("parses exact JSON agent result and rejects markdown", () => {
       role: "verifier_agent",
       observed_at: "2026-06-03T12:30:00.000Z",
       summary: "Functional review failed.",
+      review: {
+        requirements_passed: false,
+        code_review_passed: false,
+        findings: [{ severity: "high", area: "functional", summary: "Completed filter still shows active todos." }],
+      },
       feedback_for_implementation: ["Fix completed filter."],
       next_action: "return_to_implementation",
     }),

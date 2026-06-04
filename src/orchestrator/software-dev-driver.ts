@@ -949,7 +949,10 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
       "- Set artifact_kind to verification_result.",
       "- Allowed status values: pass, blocked, failed_retryable, failed_terminal.",
       "- For status blocked or failed_retryable, set retryable=true. For pass or failed_terminal, set retryable=false.",
-      "- If browser acceptance is required, browser_evidence.ran must be true and browser_evidence.tests_passed must be a positive number.",
+      "- Always include workspace_evidence with path_checked, expected_branch, observed_branch, expected_head_sha, observed_head_sha, and matches_expected.",
+      "- For status pass, workspace_evidence.matches_expected must be true and release_recommendation must be ready_for_release.",
+      "- For status failed_retryable, include feedback_for_implementation as a non-empty array of actionable implementation fixes.",
+      "- If browser acceptance is required and browser_evidence.ran is true, browser_evidence.tests_passed must be a positive number and browser_evidence.screenshots must include at least one screenshot or evidence image path.",
       "Canonical verification_result JSON example:",
       JSON.stringify({
         schema_version: "1.0",
@@ -963,6 +966,14 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
         review: { requirements_passed: true, code_review_passed: true },
         functional_review: { required: false, status: "pass" },
         browser_evidence: { required: false, ran: true, tests_passed: 1, screenshots: ["evidence/browser.png"] },
+        workspace_evidence: {
+          path_checked: issueWorktreePath,
+          expected_branch: input.branch,
+          observed_branch: input.branch,
+          expected_head_sha: input.artifactMetadata?.commitSha ?? "0000000000000000000000000000000000000000",
+          observed_head_sha: input.artifactMetadata?.commitSha ?? "0000000000000000000000000000000000000000",
+          matches_expected: true,
+        },
         release_recommendation: "ready_for_release",
       }, null, 2),
     ];
@@ -979,6 +990,7 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
       "- Set artifact_kind to implementation_result.",
       "- Allowed status values: ready_for_verification, blocked, failed_retryable, failed_terminal.",
       "- For status blocked or failed_retryable, set retryable=true. For ready_for_verification or failed_terminal, set retryable=false.",
+      "- For status ready_for_verification, include workspace_evidence proving task.workspace.worktree_path_hint is on task.workspace.branch at the PR head commit with matches_expected=true.",
       "Canonical implementation_result JSON example:",
       JSON.stringify({
         schema_version: "1.0",
@@ -999,6 +1011,14 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
         commands_run: [{ command: "npm test", status: "passed" }],
         self_check_summary: "implementation verified",
         evidence: [{ type: "test", value: "npm test" }],
+        workspace_evidence: {
+          path_checked: issueWorktreePath,
+          expected_branch: input.branch,
+          observed_branch: input.branch,
+          expected_head_sha: "0000000000000000000000000000000000000000",
+          observed_head_sha: "0000000000000000000000000000000000000000",
+          matches_expected: true,
+        },
       }, null, 2),
     ];
   }

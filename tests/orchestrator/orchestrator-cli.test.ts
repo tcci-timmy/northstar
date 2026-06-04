@@ -536,6 +536,14 @@ class VerifyingDomainDriver extends FakeDomainDriver {
       review: { requirements_passed: true, code_review_passed: true },
       functional_review: { required: false, status: "pass" },
       browser_evidence: { required: false, ran: false },
+      workspace_evidence: {
+        path_checked: ".northstar/runtime/worktrees/issue-1",
+        expected_branch: "northstar/1",
+        observed_branch: "northstar/1",
+        expected_head_sha: "head-sha-1",
+        observed_head_sha: "head-sha-1",
+        matches_expected: true,
+      },
       release_recommendation: "ready_for_release",
     };
   }

@@ -29,6 +29,14 @@ const IMPLEMENTATION_ARTIFACT = {
   commands_run: [{ command: "npm test", status: "passed" }],
   self_check_summary: "implementation verified",
   evidence: [{ type: "test", value: "npm test" }],
+  workspace_evidence: {
+    path_checked: ".northstar/runtime/worktrees/issue-7-template-issue",
+    expected_branch: "northstar/issue-7-template-issue",
+    observed_branch: "northstar/issue-7-template-issue",
+    expected_head_sha: "head-sha-17",
+    observed_head_sha: "head-sha-17",
+    matches_expected: true,
+  },
 };
 
 function verificationArtifact(input: {
@@ -53,6 +61,14 @@ function verificationArtifact(input: {
       ran: input.browserRan ?? true,
       tests_passed: input.browserTestsPassed ?? 1,
       screenshots: ["evidence/browser.png"],
+    },
+    workspace_evidence: {
+      path_checked: ".northstar/runtime/worktrees/issue-7-template-issue",
+      expected_branch: "northstar/issue-7-template-issue",
+      observed_branch: "northstar/issue-7-template-issue",
+      expected_head_sha: "head-sha-17",
+      observed_head_sha: "head-sha-17",
+      matches_expected: true,
     },
     release_recommendation: "ready_for_release",
   };

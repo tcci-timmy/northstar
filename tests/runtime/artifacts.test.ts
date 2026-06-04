@@ -200,11 +200,71 @@ test("implementation_result ready_for_verification requires PR and command evide
     commands_run: [{ command: "npm test", status: "passed", summary: "12 tests passed." }],
     self_check_summary: "All issue requirements implemented and locally tested.",
     evidence: [{ type: "pull_request", url: "https://github.com/owner/repo/pull/456" }],
+    workspace_evidence: {
+      path_checked: ".northstar/runtime/worktrees/issue-123-todo-filter",
+      expected_branch: "northstar/issue-123-todo-filter",
+      observed_branch: "northstar/issue-123-todo-filter",
+      expected_head_sha: "abc123",
+      observed_head_sha: "abc123",
+      matches_expected: true,
+    },
     next_action: "verify",
   });
 
   assert.equal(artifact.artifact_kind, "implementation_result");
   assert.equal(artifact.status, "ready_for_verification");
+});
+
+test("implementation_result ready_for_verification requires matching workspace evidence", () => {
+  assert.throws(() => validateArtifactPayload({
+    schema_version: "1.0",
+    artifact_kind: "implementation_result",
+    status: "ready_for_verification",
+    retryable: false,
+    issue_number: 123,
+    role: "implementation_agent",
+    observed_at: "2026-06-03T12:00:00.000Z",
+    summary: "Implemented todo filtering and opened PR #456.",
+    pr: {
+      url: "https://github.com/owner/repo/pull/456",
+      number: 456,
+      head_ref: "northstar/issue-123-todo-filter",
+      head_sha: "abc123",
+    },
+    changed_files: ["app.js"],
+    commands_run: [{ command: "npm test", status: "passed" }],
+    self_check_summary: "All issue requirements implemented and locally tested.",
+    evidence: [{ type: "pull_request", url: "https://github.com/owner/repo/pull/456" }],
+  }), /ARTIFACT_MISSING_FIELD at workspace_evidence/);
+
+  assert.throws(() => validateArtifactPayload({
+    schema_version: "1.0",
+    artifact_kind: "implementation_result",
+    status: "ready_for_verification",
+    retryable: false,
+    issue_number: 123,
+    role: "implementation_agent",
+    observed_at: "2026-06-03T12:00:00.000Z",
+    summary: "Implemented todo filtering and opened PR #456.",
+    pr: {
+      url: "https://github.com/owner/repo/pull/456",
+      number: 456,
+      head_ref: "northstar/issue-123-todo-filter",
+      head_sha: "abc123",
+    },
+    changed_files: ["app.js"],
+    commands_run: [{ command: "npm test", status: "passed" }],
+    self_check_summary: "All issue requirements implemented and locally tested.",
+    evidence: [{ type: "pull_request", url: "https://github.com/owner/repo/pull/456" }],
+    workspace_evidence: {
+      path_checked: ".northstar/runtime/worktrees/issue-123-todo-filter",
+      expected_branch: "northstar/issue-123-todo-filter",
+      observed_branch: "main",
+      expected_head_sha: "abc123",
+      observed_head_sha: "base123",
+      matches_expected: false,
+    },
+  }), /ARTIFACT_FIELD_TYPE at workspace_evidence.matches_expected/);
 });
 
 test("release_result completed requires confirmed release and issue update", () => {
@@ -379,6 +439,14 @@ test("artifact validators enforce verification recommendation, release confirmat
       review: { requirements_passed: true, code_review_passed: true },
       functional_review: { required: false, status: "pass" },
       browser_evidence: { required: false, ran: true, tests_passed: 1 },
+      workspace_evidence: {
+        path_checked: ".northstar/runtime/worktrees/issue-123",
+        expected_branch: "northstar/123",
+        observed_branch: "northstar/123",
+        expected_head_sha: "abc123",
+        observed_head_sha: "abc123",
+        matches_expected: true,
+      },
       release_recommendation: "blocked",
     }),
     /ARTIFACT_FIELD_TYPE at release_recommendation/,
@@ -430,6 +498,79 @@ test("artifact validators enforce verification recommendation, release confirmat
     }),
     /ARTIFACT_FIELD_TYPE at changed_files/,
   );
+});
+
+test("verification_result pass requires matching workspace evidence and screenshot-backed browser evidence", () => {
+  assert.throws(() => validateArtifactPayload({
+    ...common,
+    artifact_kind: "verification_result",
+    status: "pass",
+    role: "verifier_agent",
+    review: { requirements_passed: true, code_review_passed: true },
+    functional_review: { required: true, status: "pass" },
+    browser_evidence: { required: true, ran: true, tests_passed: 1, screenshots: [] },
+    workspace_evidence: {
+      path_checked: ".northstar/runtime/worktrees/issue-123",
+      expected_branch: "northstar/123",
+      observed_branch: "northstar/123",
+      expected_head_sha: "abc123",
+      observed_head_sha: "abc123",
+      matches_expected: true,
+    },
+    release_recommendation: "ready_for_release",
+  }), /ARTIFACT_BROWSER_EVIDENCE_REQUIRED at browser_evidence.screenshots/);
+
+  assert.throws(() => validateArtifactPayload({
+    ...common,
+    artifact_kind: "verification_result",
+    status: "pass",
+    role: "verifier_agent",
+    review: { requirements_passed: true, code_review_passed: true },
+    functional_review: { required: false, status: "pass" },
+    browser_evidence: { required: false, ran: true, tests_passed: 1 },
+    workspace_evidence: {
+      path_checked: ".northstar/runtime/worktrees/issue-123",
+      expected_branch: "northstar/123",
+      observed_branch: "main",
+      expected_head_sha: "abc123",
+      observed_head_sha: "base123",
+      matches_expected: false,
+    },
+    release_recommendation: "ready_for_release",
+  }), /ARTIFACT_FIELD_TYPE at workspace_evidence.matches_expected/);
+});
+
+test("verification_result failed_retryable requires actionable implementation feedback", () => {
+  assert.throws(() => validateArtifactPayload({
+    ...common,
+    artifact_kind: "verification_result",
+    status: "failed_retryable",
+    retryable: true,
+    role: "verifier_agent",
+    review: {
+      requirements_passed: false,
+      code_review_passed: false,
+      findings: [{ severity: "high", area: "build", summary: "npm run build failed" }],
+    },
+  }), /ARTIFACT_MISSING_FIELD at feedback_for_implementation/);
+
+  const artifact = validateArtifactPayload({
+    ...common,
+    artifact_kind: "verification_result",
+    status: "failed_retryable",
+    retryable: true,
+    role: "verifier_agent",
+    review: {
+      requirements_passed: false,
+      code_review_passed: false,
+      findings: [{ severity: "high", area: "build", summary: "npm run build failed" }],
+    },
+    feedback_for_implementation: ["Fix npm run build failure before requesting verification again."],
+    browser_evidence: { required: true, ran: false, tests_passed: 0 },
+    release_recommendation: "not_ready_for_release",
+  });
+
+  assert.equal(artifact.status, "failed_retryable");
 });
 
 test("artifact rejection history is compact and auditable", () => {

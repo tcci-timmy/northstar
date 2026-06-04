@@ -186,6 +186,57 @@ test("exception resolver returns verification retryable failures to implementati
   assert.equal(result.history.at(-1)?.event_type, "exception_resolved");
 });
 
+test("exception resolver synthesizes implementation feedback from verifier failure details", () => {
+  const snapshot = newIssueSnapshot("github:7b", {
+    lifecycle_state: "exception",
+    runtime_context_json: {
+      exception: {
+        id: "exc-1b",
+        source_stage: "verification",
+        source_lifecycle: "verifying",
+        source_role: "verifier_agent",
+        artifact_kind: "verification_result",
+        status: "failed_retryable",
+        category: "agent_reported_failure",
+        severity: "retryable",
+        retryable: true,
+        summary: "Verification failed because npm run build failed and workspace evidence did not match PR head.",
+        attempt_count: 1,
+        payload: {
+          review: {
+            findings: [
+              {
+                severity: "high",
+                area: "build",
+                summary: "npm run build fails because React type declarations are missing.",
+              },
+              {
+                severity: "medium",
+                category: "workspace_evidence",
+                message: "Observed branch main instead of northstar/7.",
+              },
+            ],
+          },
+        },
+      },
+    },
+  });
+
+  const result = resolveExceptionPolicy(snapshot, workflow, {
+    maxRecoveryAttempts: 2,
+    now: "2026-06-03T00:00:00.000Z",
+  });
+
+  assert.equal(result.snapshot.lifecycle_state, "ready");
+  assert.deepEqual(result.snapshot.runtime_context_json.exception_carry_forward, {
+    feedback_for_implementation: [
+      "Verification failed because npm run build failed and workspace evidence did not match PR head.",
+      "[high] build: npm run build fails because React type declarations are missing.",
+      "[medium] workspace_evidence: Observed branch main instead of northstar/7.",
+    ],
+  });
+});
+
 test("exception resolver exhausts retry budget to quarantined", () => {
   const snapshot = newIssueSnapshot("github:8", {
     lifecycle_state: "exception",

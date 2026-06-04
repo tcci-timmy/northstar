@@ -535,6 +535,14 @@ test("child artifact history preserves artifact status separately from child sta
         commands_run: [{ command: "npm test", status: "passed" }],
         self_check_summary: "contract checked",
         evidence: [{ type: "test", value: "npm test" }],
+        workspace_evidence: {
+          path_checked: ".northstar/runtime/worktrees/issue-41-artifact-status",
+          expected_branch: "northstar/41",
+          observed_branch: "northstar/41",
+          expected_head_sha: "head-sha-41",
+          observed_head_sha: "head-sha-41",
+          matches_expected: true,
+        },
       },
     }],
   );

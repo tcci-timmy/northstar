@@ -156,6 +156,7 @@ export function validateArtifactPayload(value: unknown, workflow?: WorkflowDefin
     requireArray(record.commands_run, "commands_run");
     requireString(record.self_check_summary, "self_check_summary");
     requireArray(record.evidence, "evidence");
+    requireMatchingWorkspaceEvidence(record.workspace_evidence, "workspace_evidence");
   }
 
   if (artifact_kind === "verification_result" && normalized.status === "pass") {
@@ -184,6 +185,8 @@ export function validateArtifactPayload(value: unknown, workflow?: WorkflowDefin
         "required browser evidence must run",
       );
     }
+    requireBrowserScreenshotsWhenRan(browserEvidence, "browser_evidence");
+    requireMatchingWorkspaceEvidence(record.workspace_evidence, "workspace_evidence");
 
     if (record.release_recommendation !== "ready_for_release") {
       throw new ArtifactValidationError(
@@ -191,6 +194,15 @@ export function validateArtifactPayload(value: unknown, workflow?: WorkflowDefin
         "release_recommendation",
         "pass verification_result requires release_recommendation=ready_for_release",
       );
+    }
+  }
+
+  if (artifact_kind === "verification_result" && normalized.status === "failed_retryable") {
+    objectValue(record.review, "review");
+    requireNonEmptyStringArray(record.feedback_for_implementation, "feedback_for_implementation");
+    if (record.browser_evidence !== undefined) {
+      const browserEvidence = objectValue(record.browser_evidence, "browser_evidence");
+      requireBrowserScreenshotsWhenRan(browserEvidence, "browser_evidence");
     }
   }
 
@@ -368,4 +380,41 @@ function requireStringArray(value: unknown, path: string): string[] {
     throw new ArtifactValidationError("ARTIFACT_FIELD_TYPE", path, `${path} must be an array of strings`);
   }
   return array as string[];
+}
+
+function requireNonEmptyStringArray(value: unknown, path: string): string[] {
+  const array = requireStringArray(value, path);
+  if (array.length === 0 || array.some((item) => item.trim().length === 0)) {
+    throw new ArtifactValidationError("ARTIFACT_FIELD_TYPE", path, `${path} must include at least one non-empty string`);
+  }
+  return array;
+}
+
+function requireBrowserScreenshotsWhenRan(browserEvidence: Record<string, unknown>, path: string): void {
+  if (browserEvidence.required === true && booleanValue(browserEvidence.ran, `${path}.ran`) === true) {
+    try {
+      requireNonEmptyStringArray(browserEvidence.screenshots, `${path}.screenshots`);
+    } catch (error) {
+      if (error instanceof ArtifactValidationError) {
+        throw new ArtifactValidationError(
+          "ARTIFACT_BROWSER_EVIDENCE_REQUIRED",
+          `${path}.screenshots`,
+          "browser evidence must include at least one screenshot or evidence image path",
+        );
+      }
+      throw error;
+    }
+  }
+}
+
+function requireMatchingWorkspaceEvidence(value: unknown, path: string): void {
+  const workspace = objectValue(value, path);
+  requireString(workspace.path_checked, `${path}.path_checked`);
+  requireString(workspace.expected_branch, `${path}.expected_branch`);
+  requireString(workspace.observed_branch, `${path}.observed_branch`);
+  requireString(workspace.expected_head_sha, `${path}.expected_head_sha`);
+  requireString(workspace.observed_head_sha, `${path}.observed_head_sha`);
+  if (booleanValue(workspace.matches_expected, `${path}.matches_expected`) !== true) {
+    throw new ArtifactValidationError("ARTIFACT_FIELD_TYPE", `${path}.matches_expected`, `${path}.matches_expected must be true`);
+  }
 }
