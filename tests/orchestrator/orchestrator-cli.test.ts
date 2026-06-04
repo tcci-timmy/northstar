@@ -9,6 +9,7 @@ import { FakeDomainDriver, type DomainDriver, type PullRequestResult, type Relea
 import { createProductionOrchestrator } from "../../src/orchestrator/cycle.ts";
 import { formatManualCliSummary, assertManualCliMetrics } from "../../src/orchestrator/metrics.ts";
 import { ArtifactValidationError } from "../../src/runtime/artifacts.ts";
+import { newIssueSnapshot } from "../../src/runtime/state-machine.ts";
 
 test("manual orchestrator runs one issue from intake to completed", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-cli-"));
@@ -252,6 +253,50 @@ test("watch cycle retries release_pending issues", async () => {
   }
 });
 
+test("releaseIssue does not rerun release worker for completed issues", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-completed-release-noop-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  try {
+    store.createIssue(newIssueSnapshot("github:404", {
+      lifecycle_state: "completed",
+      runtime_context_json: {
+        child_runs: [],
+        pr: {
+          prNumber: 9,
+          prUrl: "https://github.test/pull/9",
+          branch: "northstar/404",
+          commitSha: "head-404",
+        },
+        release: {
+          confirmed: true,
+          merge_commit: "merge-404",
+        },
+      },
+    }));
+    const domain = new ThrowIfReleaseDomainDriver();
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain,
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    const result = await orchestrator.releaseIssue({ issueId: "github:404", autoRelease: true });
+    const historyTypes = store.listHistory("github:404").map((entry) => entry.event_type);
+
+    assert.equal(result.lifecycle_state, "completed");
+    assert.equal(domain.releaseCalls, 0);
+    assert.equal(historyTypes.includes("release_started"), false);
+    assert.equal(historyTypes.includes("owner_lease_acquired"), false);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("release verifier artifact rejection transitions to exception without hard exit", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-release-verifier-reject-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
@@ -429,5 +474,14 @@ class ReleaseVerifierRejectedDomainDriver extends FakeDomainDriver {
       "status",
       "unknown artifact status PASS_WITH_REPORTED_REGRESSION",
     );
+  }
+}
+
+class ThrowIfReleaseDomainDriver extends FakeDomainDriver {
+  releaseCalls = 0;
+
+  async releaseVerifiedItem(): Promise<ReleaseResult> {
+    this.releaseCalls += 1;
+    throw new Error("release worker should not run for completed issue");
   }
 }

@@ -7,7 +7,7 @@ import { issuePacketId, type IssuePacket } from "../intake/types.ts";
 import { ArtifactValidationError } from "../runtime/artifacts.ts";
 import { releaseActiveRuntimeOwnership, repairSnapshot } from "../runtime/repair.ts";
 import { resolveExceptionPolicy } from "../runtime/exception-policy.ts";
-import { activeLifecycleStates, applyRuntimeEvents, type RuntimeEvent } from "../runtime/state-machine.ts";
+import { activeLifecycleStates, applyRuntimeEvents, terminalLifecycleStates, type RuntimeEvent } from "../runtime/state-machine.ts";
 import { SqliteControlPlaneStore } from "../runtime/store.ts";
 import type { HistoryEntry, IssueSnapshot, RuntimeContext } from "../types/control-plane.ts";
 import type { HostAdapter } from "../types/host.ts";
@@ -492,6 +492,9 @@ export function createProductionOrchestrator(options: {
 
     async releaseIssue(input: { issueId: string; autoRelease: boolean }) {
       let snapshot = options.store.getIssue(input.issueId);
+      if (terminalLifecycleStates.includes(snapshot.lifecycle_state)) {
+        return snapshot;
+      }
       const prRecord = snapshot.runtime_context_json.pr as
         | { prNumber?: unknown; prUrl?: unknown; branch?: unknown; commitSha?: unknown; headCommit?: unknown }
         | undefined;
