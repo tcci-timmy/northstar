@@ -64,6 +64,83 @@ test("board groups issues by lifecycle and preserves host adapter parity", () =>
   assert.equal(board.project.capabilities.mcpServers.configurable, false);
 });
 
+test("board selects the active stage stream session instead of the latest completed run", () => {
+  const snapshot = newIssueSnapshot("github:stream", {
+    lifecycle_state: "verifying",
+    owner_lease: {
+      lease_id: "lease-verification",
+      root_session_id: "planned-root-verification",
+      role: "verifier_agent",
+      generation: 1,
+      heartbeat_seq: 0,
+      last_heartbeat_at: "2026-06-02T01:04:00.000Z",
+      expires_at: "2026-06-02T01:14:00.000Z",
+    },
+    stage_cursor: "verification",
+  });
+  snapshot.runtime_context_json.child_runs = [
+    {
+      child_run_id: "planned-child-implementation",
+      lease_id: "lease-implementation",
+      root_session_id: "planned-root-implementation",
+      role: "implementation_agent",
+      status: "succeeded",
+      session_id: "planned-root-implementation",
+      stream_adapter: "codex",
+      stream_session_id: "codex-implementation-session",
+      started_at: "2026-06-02T01:00:00.000Z",
+      last_seen_at: "2026-06-02T01:02:00.000Z",
+      capability_report: {
+        host: "codex",
+        applied: [],
+        defaulted: [],
+        unsupported: [],
+      },
+    },
+    {
+      child_run_id: "planned-child-verification",
+      lease_id: "lease-verification",
+      root_session_id: "planned-root-verification",
+      role: "verifier_agent",
+      status: "running",
+      session_id: "planned-root-verification",
+      stream_adapter: "codex",
+      stream_session_id: "codex-verification-session",
+      started_at: "2026-06-02T01:03:00.000Z",
+      last_seen_at: "2026-06-02T01:04:00.000Z",
+      capability_report: {
+        host: "codex",
+        applied: [],
+        defaulted: [],
+        unsupported: [],
+      },
+    },
+    {
+      child_run_id: "planned-child-release",
+      lease_id: "lease-release",
+      root_session_id: "planned-root-release",
+      role: "release_agent",
+      status: "queued",
+      session_id: "planned-root-release",
+      started_at: "2026-06-02T01:05:00.000Z",
+      last_seen_at: "2026-06-02T01:05:00.000Z",
+    },
+  ];
+
+  const board = buildNorthstarBoard({
+    project,
+    issues: [snapshot],
+    historiesByIssueId: new Map(),
+    now: "2026-06-02T01:05:00.000Z",
+  });
+
+  const card = board.groups.find((group) => group.lifecycle === "verifying")?.cards[0];
+  assert.equal(card?.activeStreamAdapter, "codex");
+  assert.equal(card?.activeStreamSessionId, "codex-verification-session");
+  assert.equal(card?.activeStreamChildRunId, "planned-child-verification");
+  assert.equal(card?.latestRootSessionId, "planned-root-release");
+});
+
 test("issue detail includes compact timeline, redacted payload preview, and Pi session link", () => {
   const snapshot = newIssueSnapshot("github:7", { lifecycle_state: "running" });
   snapshot.runtime_context_json.issue_packet = {

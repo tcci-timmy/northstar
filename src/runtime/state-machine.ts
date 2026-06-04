@@ -40,6 +40,15 @@ export type RuntimeEvent =
       capability_report?: HostCapabilityReport;
     }
   | {
+      type: "record_stream_session";
+      child_run_id: string;
+      stream_adapter: HostCapabilityReport["host"];
+      stream_session_id: string;
+      at: string;
+      stream_child_run_id?: string;
+      stream_root_session_id?: string;
+    }
+  | {
       type: "child_artifact";
       child_run_id: string;
       status: "succeeded" | "blocked" | "failed_retryable" | "failed_terminal";
@@ -276,6 +285,9 @@ function applyRuntimeEvent(
     case "start_stage":
       startStage(result, workflow, event);
       return;
+    case "record_stream_session":
+      recordStreamSession(result, event);
+      return;
     case "child_artifact":
       applyChildArtifact(result, workflow, event);
       return;
@@ -408,6 +420,34 @@ function startStage(
   snapshot.lifecycle_state = stage.lifecycle_state as LifecycleState;
   snapshot.runtime_context_json.child_runs = [...(snapshot.runtime_context_json.child_runs ?? []), childRun];
   appendHistory(result, "child_run_started", { child_run_id: childRun.child_run_id, role: childRun.role });
+}
+
+function recordStreamSession(
+  result: StateMachineResult,
+  event: Extract<RuntimeEvent, { type: "record_stream_session" }>,
+): void {
+  const childRun = result.snapshot.runtime_context_json.child_runs?.find((run) => run.child_run_id === event.child_run_id);
+  if (!childRun) {
+    addMessage(result, "unknown_child_run", "Stream session child run does not match a known child run.");
+    return;
+  }
+
+  childRun.stream_adapter = event.stream_adapter;
+  childRun.stream_session_id = event.stream_session_id;
+  childRun.last_seen_at = event.at;
+  if (event.stream_child_run_id) {
+    childRun.stream_child_run_id = event.stream_child_run_id;
+  }
+  if (event.stream_root_session_id) {
+    childRun.stream_root_session_id = event.stream_root_session_id;
+  }
+
+  appendHistory(result, "host_stream_session_recorded", {
+    child_run_id: childRun.child_run_id,
+    role: childRun.role,
+    stream_adapter: event.stream_adapter,
+    stream_session_id: event.stream_session_id,
+  });
 }
 
 function applyChildArtifact(

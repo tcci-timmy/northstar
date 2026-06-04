@@ -75,6 +75,46 @@ test("codex sdk worker starts a thread and returns implementation output", async
   assert.equal(result.shell_fallbacks, 0);
 });
 
+test("codex sdk worker reports stream session before sending the prompt", async () => {
+  const calls: string[] = [];
+  const worker = new CodexSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => ({
+      Codex: class {
+        startThread() {
+          calls.push("startThread");
+          return {
+            id: "codex-stream-root",
+            async run() {
+              calls.push("run");
+              return { finalResponse: "done" };
+            },
+          };
+        }
+      },
+    }),
+  });
+
+  await worker.runImplementation({
+    issue_number: 1,
+    issue_url: "https://github.test/issues/1",
+    repo: "owner/repo",
+    branch: "northstar/1",
+    fixture_path: "fixture.json",
+    fixture_content: "{}",
+    prompt: "implement",
+    on_stream_session_started: async (session) => {
+      calls.push(`stream:${session.stream_session_id}:${session.stream_adapter}`);
+    },
+  });
+
+  assert.deepEqual(calls, [
+    "startThread",
+    "stream:codex-stream-root:codex",
+    "run",
+  ]);
+});
+
 test("codex sdk worker keeps repo root as implementation working directory for agent-owned workspaces", async () => {
   let workingDirectory = "";
   const worker = new CodexSdkSoftwareDevWorker({

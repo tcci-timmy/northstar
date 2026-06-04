@@ -1,5 +1,6 @@
 import { tmpdir } from "node:os";
 import path from "node:path";
+import type { HostCapabilityReport } from "../adapters/host/capabilities.ts";
 import type { RuntimeContext } from "../types/control-plane.ts";
 import type { RoleDefinition, WorkflowDefinition } from "../types/workflow.ts";
 
@@ -70,12 +71,20 @@ export interface DomainRoleContext {
   definition: RoleDefinition;
 }
 
+export interface DomainStreamSessionRecord {
+  stream_adapter: HostCapabilityReport["host"];
+  stream_session_id: string;
+  stream_child_run_id?: string;
+  stream_root_session_id?: string;
+}
+
 export interface DomainDriverContext {
   issue: DomainIssueContext;
   workflow: DomainWorkflowContext;
   stage: DomainStageContext;
   role: DomainRoleContext;
   runtimeContext: RuntimeContext;
+  recordStreamSession?: (session: DomainStreamSessionRecord) => void | Promise<void>;
 }
 
 export interface FinalizeWorkerArtifactInput extends DomainDriverContext {

@@ -55,6 +55,12 @@ export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
       ...(modelResolution.model ? { model: modelResolution.model } : {}),
     });
     const session = adaptPiSession(result);
+    await input.on_stream_session_started?.({
+      stream_adapter: "pi",
+      stream_session_id: session.sessionId,
+      stream_root_session_id: session.sessionId,
+      stream_child_run_id: `${session.sessionId}:${role}`,
+    });
     const promptRun = startPromptForFinalAssistantText(session, input.prompt);
     let finalResponse: string;
     try {

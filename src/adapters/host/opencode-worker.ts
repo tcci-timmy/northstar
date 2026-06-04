@@ -53,6 +53,11 @@ export class OpenCodeSdkSoftwareDevWorker implements SoftwareDevWorker {
     const agent = input.role?.agent ?? "build";
     const client = await this.client();
     const root = await withTimeout(client.startRoot(input.prompt, workingDirectory, agent), timeoutMs, `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} root session timed out or could not authenticate`);
+    await input.on_stream_session_started?.({
+      stream_adapter: "opencode",
+      stream_session_id: root.id,
+      stream_root_session_id: root.id,
+    });
     const child = await withTimeout(client.startChild(root.id, input.prompt, workingDirectory), timeoutMs, `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} child run timed out or could not authenticate`);
     return {
       root_session_id: root.id,

@@ -67,6 +67,12 @@ export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
       approvalPolicy: "never",
       modelReasoningEffort: "low",
     });
+    await input.on_stream_session_started?.({
+      stream_adapter: "codex",
+      stream_session_id: root.id,
+      stream_root_session_id: root.id,
+      stream_child_run_id: `${root.id}:${role}`,
+    });
     const turn = await withTimeout(root.run(input.prompt), timeoutMs, `CODEX_CREDENTIAL_MISSING: Codex ${role} worker timed out or could not authenticate`);
     return {
       root_session_id: root.id,

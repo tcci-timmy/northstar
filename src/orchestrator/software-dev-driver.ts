@@ -61,6 +61,14 @@ export interface SoftwareDevWorkerRoleContext {
   role_name?: string;
   role?: RoleDefinition;
   timeout_ms?: number;
+  on_stream_session_started?: (session: SoftwareDevStreamSession) => void | Promise<void>;
+}
+
+export interface SoftwareDevStreamSession {
+  stream_adapter: HostCapabilityReport["host"];
+  stream_session_id: string;
+  stream_child_run_id?: string;
+  stream_root_session_id?: string;
 }
 
 export interface SoftwareDevWorkerInput extends SoftwareDevWorkerRoleContext {
@@ -412,6 +420,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
     });
     const implementation = await this.worker.runImplementation({
       ...softwareDevWorkerRoleContext(input.role),
+      on_stream_session_started: input.recordStreamSession,
       issue_number: input.issue.number,
       issue_url: input.issue.sourceUrl,
       repo: this.repo,
@@ -453,6 +462,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
     });
     const release = await this.worker.runRelease({
       ...softwareDevWorkerRoleContext(input.role),
+      on_stream_session_started: input.recordStreamSession,
       prompt,
       worktree_path: this.worktreePath,
       task_json: task,
@@ -514,6 +524,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
     });
     const verification = await this.worker.runVerification({
       ...softwareDevWorkerRoleContext(verificationRole),
+      on_stream_session_started: input.recordStreamSession,
       pr_url: pullRequest.prUrl,
       expected_fixture_path: this.fixturePath,
       worktree_path: this.worktreePath,

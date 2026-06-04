@@ -52,6 +52,10 @@ export interface ChildRun {
   role: string;
   status: ChildRunStatus;
   session_id: string;
+  stream_adapter?: HostCapabilityReport["host"];
+  stream_session_id?: string;
+  stream_child_run_id?: string;
+  stream_root_session_id?: string;
   started_at: string;
   last_seen_at: string;
   artifact_history_id?: number;

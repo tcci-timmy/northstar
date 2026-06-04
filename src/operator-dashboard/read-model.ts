@@ -67,6 +67,7 @@ function issueCardForSnapshot(snapshot: IssueSnapshot, history: HistoryEntry[]):
   const packet = issuePacket(snapshot);
   const inspect = inspectIssueSnapshot(snapshot, history);
   const latestRun = [...(snapshot.runtime_context_json.child_runs ?? [])].at(-1);
+  const activeStream = activeStreamRun(snapshot);
   return {
     issueId: snapshot.issue_id,
     issueNumber: stringValue(packet.issue_number ?? packet.issueNumber),
@@ -80,6 +81,9 @@ function issueCardForSnapshot(snapshot: IssueSnapshot, history: HistoryEntry[]):
     mergeSha: inspect.merge_sha,
     latestRootSessionId: latestRun?.root_session_id ?? null,
     latestChildRunId: latestRun?.child_run_id ?? null,
+    activeStreamAdapter: activeStream?.adapter ?? null,
+    activeStreamSessionId: activeStream?.sessionId ?? null,
+    activeStreamChildRunId: activeStream?.childRunId ?? null,
     lastHeartbeatAt: latestRun?.last_seen_at ?? inspect.last_heartbeat,
     nextRecommendedAction: nextRecommendedAction(snapshot.lifecycle_state, history, snapshot.runtime_context_json.projection_sync ?? []),
     projectionFailure: projectionFailure(snapshot),
@@ -140,18 +144,48 @@ function latestHostAdapter(snapshot: IssueSnapshot): HostAdapterName | null {
   return host && hostAdapters.has(host) ? host : null;
 }
 
+function activeStreamRun(snapshot: IssueSnapshot): { adapter: HostAdapterName; sessionId: string; childRunId: string } | null {
+  const runs = snapshot.runtime_context_json.child_runs ?? [];
+  const lease = snapshot.runtime_context_json.owner_lease;
+  const candidates = lease
+    ? [
+        ...runs.filter((run) => run.lease_id === lease.lease_id),
+        ...runs.filter((run) => run.role === lease.role),
+      ]
+    : [...runs].reverse();
+
+  for (const run of candidates) {
+    const sessionId = stringValue(run.stream_session_id);
+    const adapter = streamAdapterForRun(run);
+    if (sessionId && adapter) {
+      return { adapter, sessionId, childRunId: run.child_run_id };
+    }
+  }
+
+  return null;
+}
+
 function sessionLinksForSnapshot(snapshot: IssueSnapshot): NorthstarSessionLink[] {
   return (snapshot.runtime_context_json.child_runs ?? []).flatMap((run) => {
-    const host = run.capability_report?.host;
+    const streamAdapter = streamAdapterForRun(run);
+    const host = streamAdapter ?? run.capability_report?.host;
     if (!host || !hostAdapters.has(host)) return [];
+    const streamSessionId = stringValue(run.stream_session_id);
     return [{
       host,
       rootSessionId: run.root_session_id,
       childRunId: run.child_run_id,
       sessionId: run.session_id,
-      href: host === "pi" ? `/?session=${encodeURIComponent(run.session_id)}` : null,
+      streamAdapter,
+      streamSessionId,
+      href: host === "pi" ? `/?session=${encodeURIComponent(streamSessionId ?? run.session_id)}` : null,
     }];
   });
+}
+
+function streamAdapterForRun(run: NonNullable<IssueSnapshot["runtime_context_json"]["child_runs"]>[number]): HostAdapterName | null {
+  const adapter = run.stream_adapter ?? run.capability_report?.host;
+  return adapter && hostAdapters.has(adapter) ? adapter : null;
 }
 
 function acceptedArtifactsForHistory(history: HistoryEntry[]): NorthstarArtifactSummary[] {

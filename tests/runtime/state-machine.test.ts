@@ -490,6 +490,32 @@ test("start stage records optional host capability report on child run", () => {
   });
 });
 
+test("stream session recording preserves planned runtime ownership ids", () => {
+  const started = applyRuntimeEvents(
+    newIssueSnapshot("stream-binding-1", { lifecycle_state: "claimed", owner_lease: lease, stage_cursor: "implementation" }),
+    workflow,
+    [{ type: "start_stage", child_run_id: "planned-child-1", session_id: "planned-root-1", at: now }],
+  );
+
+  const result = applyRuntimeEvents(started.snapshot, workflow, [{
+    type: "record_stream_session",
+    child_run_id: "planned-child-1",
+    stream_adapter: "codex",
+    stream_session_id: "codex-real-session-1",
+    stream_root_session_id: "codex-real-session-1",
+    stream_child_run_id: "codex-real-session-1:implement",
+    at: "2026-05-29T00:01:00.000Z",
+  }]);
+
+  const child = result.snapshot.runtime_context_json.child_runs?.[0];
+  assert.equal(child?.root_session_id, "root-1");
+  assert.equal(child?.session_id, "planned-root-1");
+  assert.equal(child?.stream_adapter, "codex");
+  assert.equal(child?.stream_session_id, "codex-real-session-1");
+  assert.equal(child?.stream_child_run_id, "codex-real-session-1:implement");
+  assert.equal(result.history[0]?.event_type, "host_stream_session_recorded");
+});
+
 test("child artifact submission records artifact history id on the child run", () => {
   const result = applyRuntimeEvents(
     newIssueSnapshot("artifact-binding-1", {

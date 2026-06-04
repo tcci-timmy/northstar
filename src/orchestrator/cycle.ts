@@ -12,7 +12,7 @@ import { SqliteControlPlaneStore } from "../runtime/store.ts";
 import type { HistoryEntry, IssueSnapshot, RuntimeContext } from "../types/control-plane.ts";
 import type { HostAdapter } from "../types/host.ts";
 import { loadWorkflow, type RoleDefinition, type WorkflowDefinition } from "../types/workflow.ts";
-import type { DomainDriverContext, PullRequestResult, ReleaseResult, ReleaseSyncWorktreeResult } from "./domain-driver.ts";
+import type { DomainDriverContext, DomainStreamSessionRecord, PullRequestResult, ReleaseResult, ReleaseSyncWorktreeResult } from "./domain-driver.ts";
 import type { DomainDriver } from "./domain-driver.ts";
 import { parseIssueDependencyMetadata } from "./dependencies.ts";
 import { dispatchStageRoot } from "./host-dispatch.ts";
@@ -325,11 +325,19 @@ export function createProductionOrchestrator(options: {
             workflow,
             stageName: implementationStageName,
             roleName: implementationRoleName,
+            recordStreamSession: streamSessionRecorder({
+              store: options.store,
+              workflow,
+              issueId: input.issueId,
+              childRunId: implementationChild.child_run_id,
+              now: options.now,
+            }),
           }),
           branch: String(snapshot.runtime_context_json.branch ?? `northstar/${input.issueId}`),
           changedFiles: ["northstar-orchestrator-smoke.txt"],
         }));
       } catch (error) {
+        snapshot = options.store.getIssue(input.issueId);
         if (!isAgentArtifactRejection(error)) throw error;
         const externallyCompletedAfterFailure = options.externalCompletionEnabled === false
           ? undefined
@@ -383,6 +391,7 @@ export function createProductionOrchestrator(options: {
         });
         return { next_action: eventType, issue: rejected.snapshot };
       }
+      snapshot = options.store.getIssue(input.issueId);
       let result = submitPullRequestRecorded({
         snapshot,
         workflow,
@@ -473,10 +482,18 @@ export function createProductionOrchestrator(options: {
               workflow,
               stageName: verificationStageName,
               roleName: verificationRoleName,
+              recordStreamSession: streamSessionRecorder({
+                store: options.store,
+                workflow,
+                issueId: input.issueId,
+                childRunId: dispatch.childRun.child_run_id,
+                now: options.now,
+              }),
             }),
             pullRequest: pr,
           }));
         } catch (error) {
+          snapshot = options.store.getIssue(input.issueId);
           const rejected = agentArtifactRejectedResultOrThrow({
             snapshot,
             workflow,
@@ -495,6 +512,7 @@ export function createProductionOrchestrator(options: {
           return { next_action: "verifier_artifact_rejected", issue: rejected.snapshot };
         }
       }
+      snapshot = options.store.getIssue(input.issueId);
 
       result = verifierArtifact
         ? submitChildArtifactPayload({
@@ -595,10 +613,18 @@ export function createProductionOrchestrator(options: {
             workflow,
             stageName: "release",
             roleName: releaseRole,
+            recordStreamSession: streamSessionRecorder({
+              store: options.store,
+              workflow,
+              issueId: input.issueId,
+              childRunId: latestChildRunIdForRole(snapshot, releaseRole) ?? `release-${input.issueId}`,
+              now: options.now,
+            }),
           }),
           releaseMetadata: currentPr,
         }));
       } catch (error) {
+        snapshot = options.store.getIssue(input.issueId);
         const rejected = agentArtifactRejectedResultOrThrow({
           snapshot,
           workflow,
@@ -616,6 +642,7 @@ export function createProductionOrchestrator(options: {
         });
         return { next_action: "verifier_artifact_rejected", issue: rejected.snapshot };
       }
+      snapshot = options.store.getIssue(input.issueId);
 
       const releasePullRequest = pullRequestFromReleaseResult(release);
       if (releasePullRequest &&
@@ -2985,6 +3012,7 @@ function domainContext(input: {
   workflow: WorkflowDefinition;
   stageName: string;
   roleName: string;
+  recordStreamSession?: (session: DomainStreamSessionRecord) => void | Promise<void>;
 }): DomainDriverContext {
   const packet = issuePacket(input.snapshot.runtime_context_json);
   return {
@@ -3007,6 +3035,29 @@ function domainContext(input: {
       definition: input.workflow.roles[input.roleName] as RoleDefinition,
     },
     runtimeContext: input.snapshot.runtime_context_json,
+    recordStreamSession: input.recordStreamSession,
+  };
+}
+
+function streamSessionRecorder(input: {
+  store: SqliteControlPlaneStore;
+  workflow: WorkflowDefinition;
+  issueId: string;
+  childRunId: string;
+  now: () => string;
+}): (session: DomainStreamSessionRecord) => void {
+  return (session) => {
+    const snapshot = input.store.getIssue(input.issueId);
+    const result = applyRuntimeEvents(snapshot, input.workflow, [{
+      type: "record_stream_session",
+      child_run_id: input.childRunId,
+      stream_adapter: session.stream_adapter,
+      stream_session_id: session.stream_session_id,
+      stream_child_run_id: session.stream_child_run_id,
+      stream_root_session_id: session.stream_root_session_id,
+      at: input.now(),
+    }]);
+    input.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
   };
 }
 
