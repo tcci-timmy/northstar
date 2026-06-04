@@ -455,13 +455,54 @@ export function createProductionOrchestrator(options: {
       manual.manual_cli_root_sessions_started += 1;
       manual.manual_cli_child_runs_started += 1;
 
-      result = pr.verifierArtifact
+      let verifierArtifact = pr.verifierArtifact;
+      if (!verifierArtifact && options.domain.verifyPullRequest) {
+        try {
+          verifierArtifact = await withOwnerLeaseHeartbeat({
+            store: options.store,
+            host: options.host,
+            workflow,
+            issueId: input.issueId,
+            leaseId: snapshot.runtime_context_json.owner_lease?.lease_id,
+            now: options.now,
+            ttlSeconds: options.leaseTimeoutSeconds,
+            intervalSeconds: options.heartbeatIntervalSeconds,
+          }, () => options.domain.verifyPullRequest?.({
+            ...domainContext({
+              snapshot,
+              workflow,
+              stageName: verificationStageName,
+              roleName: verificationRoleName,
+            }),
+            pullRequest: pr,
+          }));
+        } catch (error) {
+          const rejected = agentArtifactRejectedResultOrThrow({
+            snapshot,
+            workflow,
+            error,
+            now: options.now(),
+            eventType: "verifier_artifact_rejected",
+          });
+          options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, rejected.history, rejected.snapshot);
+          await syncIssueProgress(options.observability, rejected.snapshot, options.now(), errorMessage(error));
+          await syncProjectProjection(options.observability, manual, options.store, rejected.snapshot, workflow, options.projectId, {
+            persistSyncedMarker: true,
+            persistRetryMarker: true,
+            now: options.now(),
+            progress: options.progress,
+          });
+          return { next_action: "verifier_artifact_rejected", issue: rejected.snapshot };
+        }
+      }
+
+      result = verifierArtifact
         ? submitChildArtifactPayload({
             snapshot,
             workflow,
             childRunId: dispatch.childRun.child_run_id,
             artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
-            artifact: pr.verifierArtifact,
+            artifact: verifierArtifact,
             now: options.now(),
           })
         : submitVerifierArtifact({

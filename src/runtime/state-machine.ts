@@ -1064,6 +1064,7 @@ function gateTarget(stage: ReturnType<typeof currentStage>, status: string): str
 
 function applyTransitionTarget(snapshot: IssueSnapshot, workflow: WorkflowDefinition, target: string): void {
   if (workflow.stages[target]) {
+    releaseActiveOwnership(snapshot);
     snapshot.runtime_context_json.stage_cursor = target;
     snapshot.lifecycle_state = workflow.stages[target].lifecycle_state as LifecycleState;
     normalizeTerminalRuntime(snapshot);
@@ -1071,9 +1072,15 @@ function applyTransitionTarget(snapshot: IssueSnapshot, workflow: WorkflowDefini
   }
 
   if (isLifecycleState(target)) {
+    releaseActiveOwnership(snapshot);
     snapshot.lifecycle_state = target;
     normalizeTerminalRuntime(snapshot);
   }
+}
+
+function releaseActiveOwnership(snapshot: IssueSnapshot): void {
+  delete snapshot.current_session_id;
+  delete snapshot.runtime_context_json.owner_lease;
 }
 
 function childStatusForTerminal(state: "completed" | "cancelled" | "failed" | "quarantined") {

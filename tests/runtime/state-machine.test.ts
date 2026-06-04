@@ -94,6 +94,7 @@ const transitionCases = [
     events: [{ type: "child_artifact", child_run_id: "child-1", status: "succeeded", artifact_history_id: 10, at: now }],
     expectedLifecycle: "verifying",
     expectedStage: "verification",
+    expectedOwnerLeaseReleased: true,
   },
   {
     name: "child blocked enters exception lifecycle",
@@ -270,6 +271,10 @@ for (const transitionCase of transitionCases) {
         result.snapshot.runtime_context_json.child_runs?.[0]?.root_session_id,
         transitionCase.expectedChildRootSessionId,
       );
+    }
+    if (transitionCase.expectedOwnerLeaseReleased) {
+      assert.equal(result.snapshot.current_session_id, undefined);
+      assert.equal(result.snapshot.runtime_context_json.owner_lease, undefined);
     }
   });
 }
@@ -789,9 +794,10 @@ test("domain workflow records gate, heartbeat, projection, and effect facts thro
     },
   ]);
 
-  assert.equal(result.snapshot.runtime_context_json.owner_lease?.heartbeat_seq, 1);
+  assert.equal(result.snapshot.runtime_context_json.owner_lease, undefined);
   assert.equal(result.snapshot.runtime_context_json.stage_cursor, "publish");
   assert.equal(result.snapshot.lifecycle_state, "release_pending");
+  assert.equal(result.history.some((entry) => entry.event_type === "owner_heartbeat"), true);
   assert.match(JSON.stringify(result.history), /content_calendar/);
   assert.match(JSON.stringify(result.history), /publish_content/);
 });

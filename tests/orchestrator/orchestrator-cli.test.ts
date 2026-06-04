@@ -133,6 +133,48 @@ test("orchestrator sends workflow-general context to domain driver", async () =>
   }
 });
 
+test("orchestrator runs verifier after verifier stage dispatch and binds artifact to verifier child", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-verifier-binding-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const domain = new VerifyingDomainDriver();
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain,
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 505,
+      title: "Verifier binding",
+      body: "Verify after dispatch",
+      sourceUrl: "https://github.test/issues/505",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.startIssue({ issueId: "github:505" });
+    await orchestrator.reconcileIssue({ issueId: "github:505" });
+
+    const history = store.listHistory("github:505");
+    const verifierChild = store.getIssue("github:505").runtime_context_json.child_runs?.find((child) =>
+      child.role === "verifier_agent"
+    );
+    const verifierArtifact = history.find((entry) =>
+      entry.event_type === "child_artifact_received" && entry.payload.artifact_kind === "verification_result"
+    );
+
+    assert.equal(domain.verifyCalls, 1);
+    assert.equal(verifierArtifact?.payload.child_run_id, verifierChild?.child_run_id);
+    assert.equal(history.some((entry) => entry.event_type === "child_run_lost"), false);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("watch cycle does not start dependency-blocked ready issues", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-deps-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
@@ -474,6 +516,28 @@ class ReleaseVerifierRejectedDomainDriver extends FakeDomainDriver {
       "status",
       "unknown artifact status PASS_WITH_REPORTED_REGRESSION",
     );
+  }
+}
+
+class VerifyingDomainDriver extends FakeDomainDriver {
+  verifyCalls = 0;
+
+  async verifyPullRequest(input: Parameters<NonNullable<DomainDriver["verifyPullRequest"]>>[0]): Promise<Record<string, unknown>> {
+    this.verifyCalls += 1;
+    return {
+      schema_version: "1.0",
+      artifact_kind: "verification_result",
+      status: "pass",
+      retryable: false,
+      issue_number: input.issue.number,
+      role: "verifier_agent",
+      observed_at: "2026-05-30T00:00:00.000Z",
+      summary: "verification passed",
+      review: { requirements_passed: true, code_review_passed: true },
+      functional_review: { required: false, status: "pass" },
+      browser_evidence: { required: false, ran: false },
+      release_recommendation: "ready_for_release",
+    };
   }
 }
 

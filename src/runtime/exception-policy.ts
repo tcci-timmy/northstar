@@ -98,7 +98,7 @@ function applyAction(
   }
 
   snapshot.runtime_context_json.stage_cursor = targetStage;
-  if (isRuntimeInvariantRetry(action, exception)) {
+  if (isRuntimeInvariantRetry(action, exception) || restartsFirstStage(action, workflow, targetStage)) {
     snapshot.lifecycle_state = "ready";
     snapshot.runtime_context_json.child_runs = [];
   } else {
@@ -122,6 +122,14 @@ function isRuntimeInvariantRetry(
   exception: Record<string, unknown>,
 ): boolean {
   return action.type === "retry_same_stage" && exception.category === "runtime_invariant";
+}
+
+function restartsFirstStage(
+  action: ExceptionPolicyActionDefinition,
+  workflow: WorkflowDefinition,
+  targetStage: string,
+): boolean {
+  return (action.type === "retry_stage" || action.type === "return_to_stage") && targetStage === Object.keys(workflow.stages)[0];
 }
 
 function exhaustedAction(type: "quarantine" | "fail"): ExceptionPolicyActionDefinition {

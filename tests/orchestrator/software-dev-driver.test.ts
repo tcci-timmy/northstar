@@ -154,6 +154,28 @@ test("queued host bridge planned ids include run issue stage and unique nonce", 
   assert.equal(bridge.readChildStatus(child.child_run_id).status, "queued");
 });
 
+test("software-dev prepareStage reuses durable runtime worktree and branch on resumed issues", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-resume",
+    github: new ThrowingDeliveryGitHub(),
+    worker: new RecordingWorker(),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const prepared = await driver.prepareStage(domainContext({
+    runtimeContext: {
+      worktree_path: "agent-owned://codex/northstar-resume/issue-7-original",
+      branch: "northstar/7-original",
+    },
+  }));
+
+  assert.equal(prepared.worktreePath, "agent-owned://codex/northstar-resume/issue-7-original");
+  assert.equal(prepared.branch, "northstar/7-original");
+});
+
 test("software-dev verifier recovery prompt includes prior rejection reason and PR metadata", async () => {
   const worker = new RecordingWorker();
   const driver = new SoftwareDevDomainDriver({
@@ -220,16 +242,48 @@ test("software-dev implementation retry prompt includes prior artifact rejection
   assert.match(worker.implementationPrompt, /Canonical implementation_result JSON example:/);
 });
 
+test("software-dev implementation retry prompt includes verifier feedback carry-forward", async () => {
+  const worker = new RecordingWorker();
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-verifier-feedback-retry",
+    github: new ThrowingDeliveryGitHub(),
+    worker,
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  await driver.prepareStage(domainContext({}));
+  await driver.finalizeWorkerArtifact({
+    ...domainContext({
+      runtimeContext: {
+        exception_carry_forward: {
+          feedback_for_implementation: ["Fix completed filter.", "Add reload persistence evidence."],
+        },
+      },
+    }),
+    branch: "northstar/7",
+    changedFiles: ["src/example.ts"],
+  });
+
+  assert.match(worker.implementationPrompt, /Verifier feedback: Fix completed filter.; Add reload persistence evidence\./);
+});
+
 test("software-dev driver delegates git operations to implementation and release worker subagents", async () => {
   const github = new ThrowingDeliveryGitHub();
   const worker = new RecordingWorker();
+  const host = new QueuedHostSessionBridge({
+    runId: "northstar-test",
+    idGenerator: () => "verifier-nonce",
+  });
   const driver = new SoftwareDevDomainDriver({
     repo: "owner/repo",
     kind: "codex",
     runId: "northstar-test",
     github,
     worker,
-    host: new QueuedHostSessionBridge(),
+    host,
     metrics: emptyMetrics(),
   });
 
@@ -247,7 +301,28 @@ test("software-dev driver delegates git operations to implementation and release
   assert.match(worker.implementationPrompt, /self-check that artifact_kind, issue_number, and role exactly match/);
   assert.match(worker.implementationPrompt, /Canonical implementation_result JSON example:/);
   assert.equal(pr.workerArtifact?.artifact_kind, "implementation_result");
-  assert.equal(pr.verifierArtifact?.artifact_kind, "verification_result");
+  assert.equal(pr.verifierArtifact, undefined);
+  assert.equal(worker.verificationPrompt, "");
+  const verifierRoot = host.startRootSession({
+    issue_id: "github:7",
+    role_name: "verifier_agent",
+    role: { agent: "review", load_skills: [] },
+  });
+  const verifierChild = host.startBackgroundChild({
+    issue_id: "github:7",
+    lease_id: "lease-verification-github:7",
+    root_session_id: verifierRoot.root_session_id,
+    role_name: "verifier_agent",
+    role: { agent: "review", load_skills: [] },
+  });
+  assert.equal(verifierRoot.root_session_id, "planned-root:northstar-test:github-7:verifier-agent:verifier-nonce");
+  assert.equal(verifierChild.child_run_id, "planned-child:northstar-test:github-7:verifier-agent:verifier-nonce");
+
+  const verifierArtifact = await driver.verifyPullRequest?.({
+    ...domainContext({ roleName: "verifier_agent", stageName: "verification" }),
+    pullRequest: pr,
+  });
+  assert.equal(verifierArtifact?.artifact_kind, "verification_result");
   assert.match(worker.verificationPrompt, /Canonical verification_result JSON example:/);
   assert.equal(worker.verificationRoleName, "verifier_agent");
   assert.equal(pr.prNumber, 17);
@@ -340,11 +415,15 @@ test("software-dev driver requires browser evidence when runtime context demands
   });
 
   await driver.prepareStage(domainContext({}));
+  const pr = await driver.finalizeWorkerArtifact({
+    ...domainContext({}),
+    branch: "",
+    changedFiles: ["src/example.ts"],
+  });
   await assert.rejects(
-    () => driver.finalizeWorkerArtifact({
-      ...domainContext({}),
-      branch: "",
-      changedFiles: ["src/example.ts"],
+    () => driver.verifyPullRequest?.({
+      ...domainContext({ roleName: "verifier_agent", stageName: "verification" }),
+      pullRequest: pr,
     }),
     /ARTIFACT_BROWSER_EVIDENCE_REQUIRED/,
   );

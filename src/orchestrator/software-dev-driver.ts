@@ -25,6 +25,7 @@ import type {
   ReleaseVerifiedItemInput,
   StagePreparation,
   ExternalCompletionResult,
+  VerifyPullRequestInput,
 } from "./domain-driver.ts";
 
 export interface SoftwareDevMetrics {
@@ -316,8 +317,8 @@ export class SoftwareDevDomainDriver implements DomainDriver {
     this.fixturePath = "";
     this.fixtureContent = "";
     const slug = issueSlug(input.issue.number, input.issue.title);
-    this.branch = `northstar/${input.issue.number}`;
-    this.worktreePath = `agent-owned://${this.kind}/${this.runId}/${slug}`;
+    this.branch = stringField(input.runtimeContext.branch) ?? `northstar/${input.issue.number}`;
+    this.worktreePath = stringField(input.runtimeContext.worktree_path) ?? `agent-owned://${this.kind}/${this.runId}/${slug}`;
     return { worktreePath: this.worktreePath, branch: this.branch };
   }
 
@@ -332,15 +333,15 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       );
     }
 
-    const prResult = prFromImplementationArtifact(implementationArtifact);
-    const verificationRole = resolveVerificationRole(input);
-    const verifierArtifact = await this.runAndValidateVerification(input, prResult, undefined, verificationRole);
-
     return {
-      ...prResult,
+      ...prFromImplementationArtifact(implementationArtifact),
       workerArtifact: implementationArtifact,
-      verifierArtifact,
     };
+  }
+
+  async verifyPullRequest(input: VerifyPullRequestInput): Promise<Record<string, unknown>> {
+    const verificationRole = resolveVerificationRole(input);
+    return await this.runAndValidateVerification(input, input.pullRequest, undefined, verificationRole);
   }
 
   async recoverVerifierArtifact(input: RecoverVerifierArtifactInput): Promise<PullRequestResult> {
@@ -419,12 +420,6 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       roleName: input.role.name,
     });
     this.metrics.software_dev_driver_shell_fallbacks += implementation.shell_fallbacks;
-    this.host.enqueue({
-      rootSessionId: implementation.root_session_id,
-      childRunId: implementation.child_run_id,
-      sessionId: implementation.session_id ?? implementation.child_run_id,
-      capabilityReport: implementation.capability_report,
-    });
     return artifact;
   }
 
@@ -460,12 +455,6 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       roleName: input.role.name,
     });
     this.metrics.software_dev_driver_shell_fallbacks += release.shell_fallbacks;
-    this.host.enqueue({
-      rootSessionId: release.root_session_id,
-      childRunId: release.child_run_id,
-      sessionId: release.session_id ?? release.child_run_id,
-      capabilityReport: release.capability_report,
-    });
     const releasePayload = objectRecord(artifact.release, "release");
     const issueUpdate = objectRecord(artifact.issue_update, "issue_update");
     return {
@@ -531,12 +520,6 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       });
       validateVerifierArtifactIfBrowserRequired(input, artifact, this.metrics);
       this.metrics.software_dev_driver_shell_fallbacks += verification.shell_fallbacks;
-      this.host.enqueue({
-        rootSessionId: verification.root_session_id,
-        childRunId: verification.child_run_id,
-        sessionId: verification.session_id ?? verification.child_run_id,
-        capabilityReport: verification.capability_report,
-      });
       return artifact;
     } catch (error) {
       throw attachPullRequestToError(error, pullRequest);
@@ -833,6 +816,11 @@ function retryContextInstructions(input: {
   );
   if (lastError) lines.push(`- Previous failure: ${lastError}`);
 
+  const verifierFeedback = sanitizedListSummary(
+    exceptionCarryForwardField(input.context.runtimeContext, "feedback_for_implementation"),
+  );
+  if (verifierFeedback) lines.push(`- Verifier feedback: ${verifierFeedback}`);
+
   const retryCount = numericRuntimeValue(input.context.runtimeContext.retry_count)
     ?? numericRuntimeValue(exceptionField(input.context.runtimeContext, "attempt_count"));
   if (retryCount !== undefined) lines.push(`- Retry count: ${retryCount}`);
@@ -868,6 +856,13 @@ function firstSanitizedString(...values: unknown[]): string {
     if (sanitized.length > 0) return sanitized;
   }
   return "";
+}
+
+function sanitizedListSummary(value: unknown): string {
+  if (Array.isArray(value)) {
+    return value.map(sanitizedString).filter((item) => item.length > 0).join("; ");
+  }
+  return sanitizedString(value);
 }
 
 function numericRuntimeValue(value: unknown): number | undefined {

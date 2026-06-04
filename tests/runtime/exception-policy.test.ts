@@ -177,8 +177,9 @@ test("exception resolver returns verification retryable failures to implementati
     now: "2026-06-03T00:00:00.000Z",
   });
 
-  assert.equal(result.snapshot.lifecycle_state, "running");
+  assert.equal(result.snapshot.lifecycle_state, "ready");
   assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
+  assert.equal(result.snapshot.runtime_context_json.child_runs?.length ?? 0, 0);
   assert.deepEqual(result.snapshot.runtime_context_json.exception_carry_forward, {
     feedback_for_implementation: ["fix filter behavior"],
   });
@@ -363,8 +364,9 @@ test("exception resolver returns verifier artifact rejection to implementation w
     now: "2026-06-03T00:00:00.000Z",
   });
 
-  assert.equal(result.snapshot.lifecycle_state, "running");
+  assert.equal(result.snapshot.lifecycle_state, "ready");
   assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
+  assert.equal(result.snapshot.runtime_context_json.child_runs?.length ?? 0, 0);
   assert.deepEqual(result.snapshot.runtime_context_json.exception_carry_forward, {
     error: "agent result artifact_kind must be verification_result",
   });
@@ -538,7 +540,8 @@ test("exception resolver tolerates non-object carry-forward payload", () => {
     now: "2026-06-03T00:00:00.000Z",
   });
 
-  assert.equal(result.snapshot.lifecycle_state, "running");
+  assert.equal(result.snapshot.lifecycle_state, "ready");
   assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
+  assert.equal(result.snapshot.runtime_context_json.child_runs?.length ?? 0, 0);
   assert.deepEqual(result.snapshot.runtime_context_json.exception_carry_forward, {});
 });
