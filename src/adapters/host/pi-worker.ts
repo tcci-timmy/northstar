@@ -137,6 +137,7 @@ function adaptPiSession(raw: unknown): PiSessionAdapter {
   if (
     !session
     || typeof session.sessionId !== "string"
+    || session.sessionId.length === 0
     || typeof session.subscribe !== "function"
     || typeof session.prompt !== "function"
   ) {

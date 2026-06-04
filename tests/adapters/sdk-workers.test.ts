@@ -85,6 +85,16 @@ test("codex sdk worker reports stream session before sending the prompt", async 
           calls.push("startThread");
           return {
             id: "codex-stream-root",
+            async runStreamed() {
+              calls.push("runStreamed");
+              return {
+                events: (async function* () {
+                  yield { type: "thread.started", thread_id: "codex-stream-root" };
+                  yield { type: "item.completed", item: { type: "agent_message", id: "msg", text: "done" } };
+                  yield { type: "turn.completed", usage: null };
+                })(),
+              };
+            },
             async run() {
               calls.push("run");
               return { finalResponse: "done" };
@@ -110,9 +120,63 @@ test("codex sdk worker reports stream session before sending the prompt", async 
 
   assert.deepEqual(calls, [
     "startThread",
+    "runStreamed",
     "stream:codex-stream-root:codex",
-    "run",
   ]);
+});
+
+test("codex sdk worker waits for streamed thread id before reporting stream session", async () => {
+  const calls: string[] = [];
+  let rootId: string | null = null;
+  const worker = new CodexSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => ({
+      Codex: class {
+        startThread() {
+          calls.push("startThread");
+          return {
+            get id() {
+              return rootId;
+            },
+            async runStreamed() {
+              calls.push(`runStreamed:${rootId}`);
+              return {
+                events: (async function* () {
+                  rootId = "codex-delayed-root";
+                  yield { type: "thread.started", thread_id: "codex-delayed-root" };
+                  yield { type: "item.completed", item: { type: "agent_message", id: "msg", text: "done delayed" } };
+                  yield { type: "turn.completed", usage: null };
+                })(),
+              };
+            },
+          };
+        }
+      },
+    }),
+  });
+
+  const result = await worker.runImplementation({
+    issue_number: 1,
+    issue_url: "https://github.test/issues/1",
+    repo: "owner/repo",
+    branch: "northstar/1",
+    fixture_path: "fixture.json",
+    fixture_content: "{}",
+    prompt: "implement",
+    on_stream_session_started: async (session) => {
+      calls.push(`stream:${session.stream_session_id}:${session.stream_child_run_id}`);
+    },
+  });
+
+  assert.deepEqual(calls, [
+    "startThread",
+    "runStreamed:null",
+    "stream:codex-delayed-root:codex-delayed-root:implement",
+  ]);
+  assert.equal(result.root_session_id, "codex-delayed-root");
+  assert.equal(result.child_run_id, "codex-delayed-root:implement");
+  assert.equal(result.session_id, "codex-delayed-root");
+  assert.equal(result.final_response, "done delayed");
 });
 
 test("codex sdk worker keeps repo root as implementation working directory for agent-owned workspaces", async () => {
@@ -718,6 +782,44 @@ test("pi sdk worker rejects missing final assistant text", async () => {
     },
     timeout_ms: 5_000,
   }), /PI_EMPTY_FINAL_RESPONSE/);
+});
+
+test("pi sdk worker rejects empty session id before reporting stream session", async () => {
+  let streamReported = false;
+  const worker = new PiSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => ({
+      SessionManager: {
+        create() {
+          return {};
+        },
+      },
+      async createAgentSession() {
+        return {
+          session: {
+            sessionId: "",
+            subscribe() {
+              return () => {};
+            },
+            async prompt() {},
+            dispose() {},
+          },
+        };
+      },
+    }),
+  });
+
+  await assert.rejects(() => worker.runVerification({
+    pr_number: 1,
+    pr_url: "https://github.test/pull/1",
+    expected_fixture_path: "fixture.json",
+    prompt: "verify",
+    timeout_ms: 1,
+    on_stream_session_started: async () => {
+      streamReported = true;
+    },
+  }), /HOST_SDK_CONFIG_INVALID/);
+  assert.equal(streamReported, false);
 });
 
 test("pi sdk worker ignores retrying agent_end events before final assistant text", async () => {
