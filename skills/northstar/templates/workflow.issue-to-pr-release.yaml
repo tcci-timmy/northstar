@@ -124,6 +124,15 @@ workflow:
         on_exhausted:
           type: quarantine
 
+      - name: worker_artifact_rejected_retries_implementation
+        match:
+          category: runtime_invariant
+          summary: worker_artifact_rejected_retryable
+        action:
+          type: retry_same_stage
+        on_exhausted:
+          type: quarantine
+
       - name: verifier_artifact_rejected_returns_to_implementation
         match:
           category: runtime_invariant

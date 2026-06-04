@@ -936,6 +936,58 @@ test("reconcile treats verifier artifact ingestion failure as retryable without 
   }
 });
 
+test("reconcile treats implementation agent contract failures as retryable without hard exit", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-worker-contract-fail-retryable-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { type: "projection_result", projection_target: "github_project", status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(runningIssueSnapshot(63));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new ImplementationAgentContractFailureDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+      projectId: "PVT_project_1",
+    });
+
+    const result = await orchestrator.reconcileIssue({ issueId: "github:63" });
+    const snapshot = store.getIssue("github:63");
+    const history = store.listHistory("github:63");
+
+    assert.equal(result.next_action, "worker_artifact_rejected");
+    assert.equal(result.issue.lifecycle_state, "exception");
+    assert.equal(snapshot.lifecycle_state, "exception");
+    assert.equal(snapshot.current_session_id, undefined);
+    assert.equal(snapshot.runtime_context_json.owner_lease, undefined);
+    assert.equal(snapshot.runtime_context_json.runtime_recovery?.reason_code, "worker_artifact_rejected_retryable");
+    assert.equal(snapshot.runtime_context_json.last_error, "agent result issue_number must be 63");
+    assert.equal(snapshot.runtime_context_json.exception?.summary, "worker_artifact_rejected_retryable");
+    assert.deepEqual(snapshot.runtime_context_json.exception_carry_forward, {
+      error: "agent result issue_number must be 63",
+    });
+    assert.equal(history.some((entry) => entry.event_type === "worker_artifact_rejected"), true);
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "exception");
+    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Blocked");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("reconcile treats typed artifact validation failures as retryable issue recovery", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-artifact-validation-retryable-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
@@ -1882,11 +1934,11 @@ test("run cycle releases expired active owner lease before worker reconciliation
     const retried = store.getIssue("github:50");
     const firstHistory = store.listHistory("github:50");
 
-    assert.equal(retried.lifecycle_state, "running");
+    assert.equal(retried.lifecycle_state, "ready");
     assert.equal(retried.current_session_id, undefined);
     assert.equal(retried.runtime_context_json.owner_lease, undefined);
     assert.equal(retried.runtime_context_json.stage_cursor, "implementation");
-    assert.equal(retried.runtime_context_json.child_runs?.[0]?.status, "lost");
+    assert.deepEqual(retried.runtime_context_json.child_runs, []);
     assert.equal(retried.runtime_context_json.exception?.resolved_action, "retry_same_stage");
     assert.equal(firstCycle.effectsStarted, 0);
     assert.equal(firstHistory.some((entry) =>
@@ -1897,19 +1949,8 @@ test("run cycle releases expired active owner lease before worker reconciliation
       entry.payload.violations.includes("active_issue_expired_owner_lease")
     ), true);
 
-    const secondCycle = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
-    const quarantined = store.getIssue("github:50");
-    const history = store.listHistory("github:50");
-
-    assert.equal(quarantined.lifecycle_state, "quarantined");
-    assert.equal(secondCycle.effectsStarted, 0);
-    assert.equal(history.some((entry) =>
-      entry.event_type === "exception_resolved" &&
-      entry.payload.rule === "runtime_invariant_missing_child_run_retries_stage" &&
-      entry.payload.exhausted === true
-    ), true);
-    assert.equal(projectSyncs.at(-1)?.lifecycleState, "quarantined");
-    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Blocked");
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "ready");
+    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Todo");
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
@@ -1949,9 +1990,10 @@ test("run cycle releases running issue missing expected child run", async () => 
     const retried = store.getIssue("github:60");
     const firstHistory = store.listHistory("github:60");
 
-    assert.equal(retried.lifecycle_state, "running");
+    assert.equal(retried.lifecycle_state, "ready");
     assert.equal(retried.runtime_context_json.owner_lease, undefined);
     assert.equal(retried.current_session_id, undefined);
+    assert.deepEqual(retried.runtime_context_json.child_runs, []);
     assert.equal(retried.runtime_context_json.exception?.resolved_action, "retry_same_stage");
     assert.equal(firstCycle.effectsStarted, 0);
     assert.equal(firstHistory.some((entry) =>
@@ -1960,19 +2002,7 @@ test("run cycle releases running issue missing expected child run", async () => 
       entry.payload.reason_code === "active_issue_missing_child_run"
     ), true);
 
-    const secondCycle = await orchestrator.runCycle({ autoRelease: true, maxStarts: 1 });
-    const quarantined = store.getIssue("github:60");
-    const history = store.listHistory("github:60");
-
-    assert.equal(quarantined.lifecycle_state, "quarantined");
-    assert.equal(secondCycle.effectsStarted, 0);
-    assert.equal(history.filter((entry) => entry.event_type === "exception_resolved").length >= 2, true);
-    assert.equal(history.some((entry) =>
-      entry.event_type === "exception_resolved" &&
-      entry.payload.rule === "runtime_invariant_missing_child_run_retries_stage" &&
-      entry.payload.exhausted === true
-    ), true);
-    assert.equal(projectSyncs.at(-1)?.lifecycleState, "quarantined");
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "ready");
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
@@ -2086,11 +2116,13 @@ test("run cycle releases running issue when host root session is missing", async
   const dir = await mkdtemp(join(tmpdir(), "northstar-watch-missing-host-root-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
   const progressEvents: string[] = [];
+  const projectSyncs: Array<{ issueNumber: number; lifecycleState: string; fields?: Record<string, unknown> }> = [];
   const observability: ProductionObservability = {
     async trySyncIssueProgress() {
       return { status: "success", mutates_lifecycle: false };
     },
     async syncProjectFields(input) {
+      projectSyncs.push(input);
       return { status: "success", mutates_lifecycle: false };
     },
   };
@@ -2115,10 +2147,10 @@ test("run cycle releases running issue when host root session is missing", async
     const retried = store.getIssue("github:80");
     const firstHistory = store.listHistory("github:80");
 
-    assert.equal(retried.lifecycle_state, "running");
+    assert.equal(retried.lifecycle_state, "ready");
     assert.equal(retried.runtime_context_json.owner_lease, undefined);
     assert.equal(retried.current_session_id, undefined);
-    assert.equal(retried.runtime_context_json.child_runs?.[0]?.status, "lost");
+    assert.deepEqual(retried.runtime_context_json.child_runs, []);
     assert.equal(retried.runtime_context_json.exception?.resolved_action, "retry_same_stage");
     assert.equal(firstCycle.effectsStarted, 0);
     assert.equal(firstHistory.some((entry) =>
@@ -2129,17 +2161,7 @@ test("run cycle releases running issue when host root session is missing", async
     ), true);
     assert.equal(progressEvents.includes("runtime_invariant_repair"), true);
 
-    const secondCycle = await orchestrator.runCycle({ autoRelease: false, maxStarts: 1 });
-    const quarantined = store.getIssue("github:80");
-    const history = store.listHistory("github:80");
-
-    assert.equal(quarantined.lifecycle_state, "quarantined");
-    assert.equal(secondCycle.effectsStarted, 0);
-    assert.equal(history.some((entry) =>
-      entry.event_type === "exception_resolved" &&
-      entry.payload.rule === "runtime_invariant_missing_child_run_retries_stage" &&
-      entry.payload.exhausted === true
-    ), true);
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "ready");
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
@@ -2149,11 +2171,13 @@ test("run cycle releases running issue when host root session is missing", async
 test("run cycle releases running issue when expected child process is missing", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-watch-missing-host-child-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ issueNumber: number; lifecycleState: string; fields?: Record<string, unknown> }> = [];
   const observability: ProductionObservability = {
     async trySyncIssueProgress() {
       return { status: "success", mutates_lifecycle: false };
     },
     async syncProjectFields(input) {
+      projectSyncs.push(input);
       return { status: "success", mutates_lifecycle: false };
     },
   };
@@ -2175,10 +2199,10 @@ test("run cycle releases running issue when expected child process is missing", 
     const retried = store.getIssue("github:81");
     const firstHistory = store.listHistory("github:81");
 
-    assert.equal(retried.lifecycle_state, "running");
+    assert.equal(retried.lifecycle_state, "ready");
     assert.equal(retried.runtime_context_json.owner_lease, undefined);
     assert.equal(retried.current_session_id, undefined);
-    assert.equal(retried.runtime_context_json.child_runs?.[0]?.status, "lost");
+    assert.deepEqual(retried.runtime_context_json.child_runs, []);
     assert.equal(retried.runtime_context_json.exception?.resolved_action, "retry_same_stage");
     assert.equal(firstCycle.effectsStarted, 0);
     assert.equal(firstHistory.some((entry) =>
@@ -2188,17 +2212,7 @@ test("run cycle releases running issue when expected child process is missing", 
       entry.payload.host_component === "child"
     ), true);
 
-    const secondCycle = await orchestrator.runCycle({ autoRelease: false, maxStarts: 1 });
-    const quarantined = store.getIssue("github:81");
-    const history = store.listHistory("github:81");
-
-    assert.equal(quarantined.lifecycle_state, "quarantined");
-    assert.equal(secondCycle.effectsStarted, 0);
-    assert.equal(history.some((entry) =>
-      entry.event_type === "exception_resolved" &&
-      entry.payload.rule === "runtime_invariant_missing_child_run_retries_stage" &&
-      entry.payload.exhausted === true
-    ), true);
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "ready");
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
@@ -2680,6 +2694,12 @@ class VerifierArtifactFailureDomainDriver extends FakeDomainDriver {
 
   async reconcileExternalCompletion() {
     return undefined;
+  }
+}
+
+class ImplementationAgentContractFailureDomainDriver extends FakeDomainDriver {
+  override async finalizeWorkerArtifact(): Promise<never> {
+    throw new Error("agent result issue_number must be 63");
   }
 }
 

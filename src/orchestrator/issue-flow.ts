@@ -174,6 +174,8 @@ export function claimAndStartRelease(input: {
   roleName: string;
   leaseId: string;
   rootSessionId: string;
+  childRunId: string;
+  sessionId: string;
   now: string;
   ttlSeconds: number;
 }): StateMachineResult {
@@ -189,6 +191,13 @@ export function claimAndStartRelease(input: {
       }),
     },
     { type: "start_release", at: input.now },
+    {
+      type: "start_stage",
+      child_run_id: input.childRunId,
+      session_id: input.sessionId,
+      child_status: "queued",
+      at: input.now,
+    },
   ]);
 }
 

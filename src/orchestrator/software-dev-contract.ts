@@ -21,6 +21,11 @@ export interface SoftwareDevAgentTask {
     url: string;
     base_branch: string;
   };
+  workspace: {
+    workspace_uri: string;
+    branch: string;
+    worktree_path_hint: string;
+  };
   issue: {
     number: number;
     title: string;
@@ -29,10 +34,14 @@ export interface SoftwareDevAgentTask {
   };
   policy: {
     git_is_agent_owned: true;
-    northstar_will_not_create_worktree: true;
+    implementation_worker_must_create_worktree: true;
+    implementation_worker_must_create_branch: true;
+    implementation_worker_owns_commit_push_pr: true;
+    release_worker_owns_merge: true;
+    northstar_will_not_run_git: true;
     northstar_will_not_commit_or_push: true;
     northstar_will_not_create_or_merge_pr: true;
-    northstar_will_not_validate_git_state: true;
+    northstar_will_validate_reported_artifacts: true;
   };
   expected_output: {
     artifact_kind: SoftwareDevArtifactKind;
@@ -53,6 +62,7 @@ export function buildSoftwareDevAgentTask(input: {
   stage: string;
   attempt: number;
   repo: SoftwareDevAgentTask["repo"];
+  workspace: SoftwareDevAgentTask["workspace"];
   issue: SoftwareDevAgentTask["issue"];
   expectedArtifactKind: SoftwareDevArtifactKind;
 }): SoftwareDevAgentTask {
@@ -66,13 +76,18 @@ export function buildSoftwareDevAgentTask(input: {
       attempt: input.attempt,
     },
     repo: input.repo,
+    workspace: input.workspace,
     issue: input.issue,
     policy: {
       git_is_agent_owned: true,
-      northstar_will_not_create_worktree: true,
+      implementation_worker_must_create_worktree: true,
+      implementation_worker_must_create_branch: true,
+      implementation_worker_owns_commit_push_pr: true,
+      release_worker_owns_merge: true,
+      northstar_will_not_run_git: true,
       northstar_will_not_commit_or_push: true,
       northstar_will_not_create_or_merge_pr: true,
-      northstar_will_not_validate_git_state: true,
+      northstar_will_validate_reported_artifacts: true,
     },
     expected_output: {
       artifact_kind: input.expectedArtifactKind,
@@ -84,12 +99,33 @@ export function buildSoftwareDevAgentTask(input: {
 export function buildSoftwareDevAgentPrompt(task: SoftwareDevAgentTask): string {
   return [
     "You are executing a Northstar software-development workflow stage.",
-    "You own all git/repo/workspace operations. Northstar will not create worktrees, branches, commits, PRs, merges, or validate git state.",
+    ...gitOwnershipInstructions(task),
     "Return exactly one JSON object matching the expected schema. No Markdown fences and no prose outside JSON.",
     "Do not include raw transcripts, raw browser traces, terminal logs, full logs, or secrets.",
     "Task JSON:",
     JSON.stringify(task, null, 2),
   ].join("\n");
+}
+
+function gitOwnershipInstructions(task: SoftwareDevAgentTask): string[] {
+  if (task.task_kind === "implementation") {
+    return [
+      "The implementation worker subagent owns git workspace setup. Create or reuse the issue worktree at task.workspace.worktree_path_hint and branch task.workspace.branch before editing files.",
+      "If the issue worktree already exists for a retry, inspect it and continue from it when it is on the expected branch. Only recreate the same hinted worktree when it is missing, corrupt, or on an unrecoverably wrong branch.",
+      "Do not edit the repository root for implementation work. Work inside the issue worktree you create or reuse.",
+      "The implementation worker subagent owns commit, push, and pull-request creation or reuse. Northstar will not run git.",
+    ];
+  }
+  if (task.task_kind === "release") {
+    return [
+      "The release worker subagent owns release git operations, including verifying PR state, merging the pull request, and reporting the merge commit.",
+      "Northstar will not run git, push, merge, or clean up branches on behalf of the release worker.",
+    ];
+  }
+  return [
+    "The verifier worker subagent must not mutate git state. Verify the pull request and reported workspace evidence only.",
+    "Northstar will not run git during verification; report any git/workspace mismatch as verification feedback.",
+  ];
 }
 
 export function parseSoftwareDevAgentResult(

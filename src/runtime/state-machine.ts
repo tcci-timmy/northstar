@@ -489,7 +489,8 @@ function applyChildArtifact(
     appendHistory(result, "child_artifact_received", {
       ...(event.payload ?? {}),
       child_run_id: event.child_run_id,
-      status: event.status,
+      status: artifactStatusFromChildEvent(event),
+      child_status: event.status,
       artifact_history_id: event.artifact_history_id,
       ...(event.artifact_kind === undefined ? {} : { artifact_kind: event.artifact_kind }),
       ...(event.schema_version === undefined ? {} : { schema_version: event.schema_version }),
@@ -518,7 +519,8 @@ function applyChildArtifact(
   appendHistory(result, "child_artifact_received", {
     ...(event.payload ?? {}),
     child_run_id: event.child_run_id,
-    status: event.status,
+    status: artifactStatusFromChildEvent(event),
+    child_status: event.status,
     artifact_history_id: event.artifact_history_id,
     ...(event.artifact_kind === undefined ? {} : { artifact_kind: event.artifact_kind }),
     ...(event.schema_version === undefined ? {} : { schema_version: event.schema_version }),
@@ -1006,6 +1008,13 @@ function startRelease(
     return;
   }
 
+  const stageName = releaseStageName(workflow);
+  if (!stageName) {
+    addMessage(result, "release_stage_missing", "Workflow does not define a release stage.");
+    return;
+  }
+
+  result.snapshot.runtime_context_json.stage_cursor = stageName;
   result.snapshot.lifecycle_state = "release_pending";
   appendHistory(result, "release_started", { lease_id: lease.lease_id, root_session_id: lease.root_session_id });
 }
@@ -1022,6 +1031,11 @@ function firstStageName(workflow: WorkflowDefinition): string {
 function verificationStageName(workflow: WorkflowDefinition): string | undefined {
   return Object.entries(workflow.stages)
     .find(([, stage]) => stage.lifecycle_state === "verifying")?.[0];
+}
+
+function releaseStageName(workflow: WorkflowDefinition): string | undefined {
+  return Object.entries(workflow.stages)
+    .find(([, stage]) => stage.lifecycle_state === "release_pending")?.[0];
 }
 
 function isReleaseRole(workflow: WorkflowDefinition, role: string): boolean {

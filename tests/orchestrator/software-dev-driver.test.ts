@@ -167,10 +167,42 @@ test("software-dev verifier recovery prompt includes prior rejection reason and 
 
   assert.match(worker.verificationPrompt, /Retry\/recovery context:/);
   assert.match(worker.verificationPrompt, /Existing PR: #41 https:\/\/github\.test\/pull\/41/);
+  assert.match(worker.verificationPrompt, /Canonical verification_result JSON example:/);
   assert.match(worker.verificationPrompt, /Return a schema-valid verification_result artifact/);
 });
 
-test("software-dev driver uses strict agent-owned artifacts and avoids legacy git delivery calls", async () => {
+test("software-dev implementation retry prompt includes prior artifact rejection", async () => {
+  const worker = new RecordingWorker();
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-implementation-retry",
+    github: new ThrowingDeliveryGitHub(),
+    worker,
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  await driver.prepareStage(domainContext({}));
+  await driver.finalizeWorkerArtifact({
+    ...domainContext({
+      runtimeContext: {
+        last_error: "agent result issue_number must be 7",
+        exception: { attempt_count: 2 },
+      },
+    }),
+    branch: "northstar/7",
+    changedFiles: ["src/example.ts"],
+  });
+
+  assert.match(worker.implementationPrompt, /Retry\/recovery context:/);
+  assert.match(worker.implementationPrompt, /Previous failure: agent result issue_number must be 7/);
+  assert.match(worker.implementationPrompt, /Retry count: 2/);
+  assert.match(worker.implementationPrompt, /self-check that artifact_kind, issue_number, and role exactly match/);
+  assert.match(worker.implementationPrompt, /Canonical implementation_result JSON example:/);
+});
+
+test("software-dev driver delegates git operations to implementation and release worker subagents", async () => {
   const github = new ThrowingDeliveryGitHub();
   const worker = new RecordingWorker();
   const driver = new SoftwareDevDomainDriver({
@@ -184,12 +216,21 @@ test("software-dev driver uses strict agent-owned artifacts and avoids legacy gi
   });
 
   const prepared = await driver.prepareStage(domainContext({}));
-  assert.equal(prepared.branch, "");
-  assert.match(prepared.worktreePath, /^agent-owned:\/\/codex\/northstar-test\/issue-7$/);
+  assert.equal(prepared.branch, "northstar/7");
+  assert.match(prepared.worktreePath, /^agent-owned:\/\/codex\/northstar-test\/issue-7-template-issue$/);
 
   const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prepared.branch, changedFiles: ["src/example.ts"] });
+  assert.match(worker.implementationPrompt, /implementation worker subagent owns git workspace setup/i);
+  assert.match(worker.implementationPrompt, /"branch": "northstar\/7"/);
+  assert.match(worker.implementationPrompt, /"worktree_path_hint": ".northstar\/runtime\/worktrees\/issue-7-template-issue"/);
+  assert.match(worker.implementationPrompt, /"implementation_worker_must_create_worktree": true/);
+  assert.match(worker.implementationPrompt, /"northstar_will_not_run_git": true/);
+  assert.match(worker.implementationPrompt, /If the issue worktree already exists for a retry, inspect it and continue from it/);
+  assert.match(worker.implementationPrompt, /self-check that artifact_kind, issue_number, and role exactly match/);
+  assert.match(worker.implementationPrompt, /Canonical implementation_result JSON example:/);
   assert.equal(pr.workerArtifact?.artifact_kind, "implementation_result");
   assert.equal(pr.verifierArtifact?.artifact_kind, "verification_result");
+  assert.match(worker.verificationPrompt, /Canonical verification_result JSON example:/);
   assert.equal(worker.verificationRoleName, "verifier_agent");
   assert.equal(pr.prNumber, 17);
   assert.equal(pr.prUrl, "https://github.test/pull/17");
@@ -200,6 +241,9 @@ test("software-dev driver uses strict agent-owned artifacts and avoids legacy gi
     ...domainContext({ roleName: "release_agent", stageName: "release" }),
     releaseMetadata: { prNumber: pr.prNumber },
   });
+  assert.match(worker.releasePrompt, /release worker subagent owns release git operations/i);
+  assert.match(worker.releasePrompt, /self-check that artifact_kind, issue_number, and role exactly match/);
+  assert.match(worker.releasePrompt, /Canonical release_result JSON example:/);
   assert.equal(release.confirmed, true);
   assert.equal(release.mergeSha, "merge-sha-17");
   assert.equal(release.releaseArtifact?.artifact_kind, "release_result");
@@ -335,7 +379,7 @@ test("software-dev driver passes role context and role timeout to workers", asyn
     roleName: "implementation_agent",
     roleAgent: "build",
     timeoutMs: 11_000,
-    worktree: "agent-owned://codex/northstar-role-context/issue-7",
+    worktree: "agent-owned://codex/northstar-role-context/issue-7-template-issue",
   }]);
 });
 
@@ -426,6 +470,7 @@ function emptyMetrics(overrides: Record<string, unknown> = {}) {
 class RecordingWorker {
   implementationPrompt = "";
   verificationPrompt = "";
+  releasePrompt = "";
   verificationRoleName = "";
   private readonly implementationArtifact: Record<string, unknown>;
   private readonly verification: Record<string, unknown> | ((role: string) => Record<string, unknown>);
@@ -474,7 +519,8 @@ class RecordingWorker {
     };
   }
 
-  async runRelease() {
+  async runRelease(input: { prompt: string }) {
+    this.releasePrompt = input.prompt;
     return {
       root_session_id: "root-release-1",
       child_run_id: "child-release-1",

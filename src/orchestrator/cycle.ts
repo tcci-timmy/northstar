@@ -330,7 +330,7 @@ export function createProductionOrchestrator(options: {
           changedFiles: ["northstar-orchestrator-smoke.txt"],
         }));
       } catch (error) {
-        if (!isVerifierArtifactRejection(error)) throw error;
+        if (!isAgentArtifactRejection(error)) throw error;
         const externallyCompletedAfterFailure = options.externalCompletionEnabled === false
           ? undefined
           : await reconcileExternalCompletionIfAvailable({
@@ -365,11 +365,13 @@ export function createProductionOrchestrator(options: {
               now: options.now(),
             })
           : undefined;
-        const rejected = verifierArtifactRejectedResultOrThrow({
+        const eventType = artifactRejectionEventType(error);
+        const rejected = agentArtifactRejectedResultOrThrow({
           snapshot: prRecorded?.snapshot ?? snapshot,
           workflow,
           error,
           now: options.now(),
+          eventType,
         });
         options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, [...(prRecorded?.history ?? []), ...rejected.history], rejected.snapshot);
         await syncIssueProgress(options.observability, rejected.snapshot, options.now(), errorMessage(error));
@@ -379,7 +381,7 @@ export function createProductionOrchestrator(options: {
           now: options.now(),
           progress: options.progress,
         });
-        return { next_action: "verifier_artifact_rejected", issue: rejected.snapshot };
+        return { next_action: eventType, issue: rejected.snapshot };
       }
       let result = submitPullRequestRecorded({
         snapshot,
@@ -510,12 +512,15 @@ export function createProductionOrchestrator(options: {
 
       let result;
       if (snapshot.lifecycle_state !== "release_pending") {
+        const releaseSessionSegment = runtimeSessionIdSegment(input.issueId, releaseRole, options.now());
         result = claimAndStartRelease({
           snapshot,
           workflow,
           roleName: releaseRole,
           leaseId: `lease-release-${input.issueId}`,
-          rootSessionId: `root-release-${input.issueId}`,
+          rootSessionId: `planned-root:${releaseSessionSegment}`,
+          childRunId: `planned-child:${releaseSessionSegment}`,
+          sessionId: `planned-root:${releaseSessionSegment}`,
           now: options.now(),
           ttlSeconds: options.leaseTimeoutSeconds,
         });
@@ -550,11 +555,12 @@ export function createProductionOrchestrator(options: {
           releaseMetadata: currentPr,
         }));
       } catch (error) {
-        const rejected = verifierArtifactRejectedResultOrThrow({
+        const rejected = agentArtifactRejectedResultOrThrow({
           snapshot,
           workflow,
           error,
           now: options.now(),
+          eventType: "verifier_artifact_rejected",
         });
         options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, rejected.history, rejected.snapshot);
         await syncIssueProgress(options.observability, rejected.snapshot, options.now(), errorMessage(error));
@@ -613,7 +619,7 @@ export function createProductionOrchestrator(options: {
         ? submitChildArtifactPayload({
             snapshot,
             workflow,
-            childRunId: snapshot.runtime_context_json.child_runs?.at(-1)?.child_run_id ?? `release-${input.issueId}`,
+            childRunId: latestChildRunIdForRole(snapshot, releaseRole) ?? `release-${input.issueId}`,
             artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
             artifact: release.releaseArtifact,
             now: options.now(),
@@ -809,14 +815,27 @@ export function createProductionOrchestrator(options: {
       if (repairedRuntimeInvariants) {
         allIssues = options.store.listAllIssuesForTests();
       }
-      const exceptionResolved = reconcileWorkflowExceptions({
+      const exceptionResolvedIssueIds = reconcileWorkflowExceptions({
         snapshots: allIssues,
         store: options.store,
         workflow,
         maxRecoveryAttempts: options.maxRecoveryAttempts ?? 2,
         now: options.now(),
       });
+      const exceptionResolved = exceptionResolvedIssueIds.length > 0;
       if (exceptionResolved) {
+        allIssues = options.store.listAllIssuesForTests();
+        for (const issueId of exceptionResolvedIssueIds) {
+          const snapshot = allIssues.find((issue) => issue.issue_id === issueId);
+          if (!snapshot) continue;
+          await syncIssueProgress(options.observability, snapshot, options.now(), "Runtime exception recovered");
+          await syncProjectProjection(options.observability, manual, options.store, snapshot, workflow, options.projectId, {
+            persistSyncedMarker: true,
+            persistRetryMarker: true,
+            now: options.now(),
+            progress: options.progress,
+          });
+        }
         allIssues = options.store.listAllIssuesForTests();
       }
       const active = allIssues.filter((snapshot) =>
@@ -1294,8 +1313,8 @@ function reconcileWorkflowExceptions(input: {
   workflow: WorkflowDefinition;
   maxRecoveryAttempts: number;
   now: string;
-}): boolean {
-  let changed = false;
+}): string[] {
+  const changedIssueIds: string[] = [];
   for (const snapshot of input.snapshots) {
     if (snapshot.lifecycle_state !== "exception") continue;
     const resolved = resolveExceptionPolicy(snapshot, input.workflow, {
@@ -1304,9 +1323,9 @@ function reconcileWorkflowExceptions(input: {
     });
     if (resolved.history.length === 0) continue;
     input.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, resolved.history, resolved.snapshot);
-    changed = true;
+    changedIssueIds.push(snapshot.issue_id);
   }
-  return changed;
+  return changedIssueIds;
 }
 
 async function reconcileExternalCompletionsBeforeRuntimeRepair(input: {
@@ -2330,16 +2349,19 @@ function recordRecoverableDispatchRecoveryFailure(input: {
   };
 }
 
-function verifierArtifactRejectedResult(input: {
+function agentArtifactRejectedResult(input: {
   snapshot: IssueSnapshot;
   workflow: WorkflowDefinition;
   error: unknown;
   now: string;
+  eventType: "worker_artifact_rejected" | "verifier_artifact_rejected";
 }) {
   const message = errorMessage(input.error);
   const result = releaseActiveRuntimeOwnership(input.snapshot, input.workflow, {
     now: input.now,
-    reasonCode: "artifact_rejected_retryable",
+    reasonCode: input.eventType === "worker_artifact_rejected"
+      ? "worker_artifact_rejected_retryable"
+      : "artifact_rejected_retryable",
     details: {
       error: message,
     },
@@ -2349,6 +2371,9 @@ function verifierArtifactRejectedResult(input: {
     last_error: message,
     recoverable: true,
   };
+  result.snapshot.runtime_context_json.exception_carry_forward = {
+    error: message,
+  };
   const blockedBy = removeBlockedBy(result.snapshot.runtime_context_json.blocked_by, "verifier_artifact");
   if (blockedBy.length > 0) {
     result.snapshot.runtime_context_json.blocked_by = blockedBy;
@@ -2356,7 +2381,7 @@ function verifierArtifactRejectedResult(input: {
     delete result.snapshot.runtime_context_json.blocked_by;
   }
   result.history.push({
-    event_type: "verifier_artifact_rejected",
+    event_type: input.eventType,
     payload: {
       reason: message,
       retryable: true,
@@ -2366,16 +2391,17 @@ function verifierArtifactRejectedResult(input: {
   return result;
 }
 
-function verifierArtifactRejectedResultOrThrow(input: {
+function agentArtifactRejectedResultOrThrow(input: {
   snapshot: IssueSnapshot;
   workflow: WorkflowDefinition;
   error: unknown;
   now: string;
+  eventType: "worker_artifact_rejected" | "verifier_artifact_rejected";
 }) {
-  if (!isVerifierArtifactRejection(input.error)) {
+  if (!isAgentArtifactRejection(input.error)) {
     throw input.error;
   }
-  return verifierArtifactRejectedResult(input);
+  return agentArtifactRejectedResult(input);
 }
 
 function pullRequestFromError(error: unknown): {
@@ -2434,14 +2460,20 @@ function releaseIssueUpdateFromSnapshot(snapshot: IssueSnapshot): {
   };
 }
 
-function isVerifierArtifactRejection(error: unknown): boolean {
+function isAgentArtifactRejection(error: unknown): boolean {
   if (error instanceof ArtifactValidationError) return true;
   if (typeof error === "object" && error !== null && typeof (error as { code?: unknown }).code === "string") {
     const code = (error as { code: string }).code;
     if (code.startsWith("ARTIFACT_")) return true;
   }
-  return /browser acceptance requires a structured verifier evidence artifact|ARTIFACT_BROWSER_EVIDENCE_REQUIRED|ArtifactValidationError/i
+  return /agent result .* must be|browser acceptance requires a structured verifier evidence artifact|ARTIFACT_BROWSER_EVIDENCE_REQUIRED|ArtifactValidationError/i
     .test(errorMessage(error));
+}
+
+function artifactRejectionEventType(error: unknown): "worker_artifact_rejected" | "verifier_artifact_rejected" {
+  return /agent result .* must be/i.test(errorMessage(error))
+    ? "worker_artifact_rejected"
+    : "verifier_artifact_rejected";
 }
 
 function isRecoverableDispatchBlocker(error: unknown): boolean {
@@ -2881,6 +2913,27 @@ function releaseRoleName(workflow: WorkflowDefinition): string {
   const entry = Object.entries(workflow.stages).find(([, stage]) => stage.lifecycle_state === "release_pending");
   if (!entry) throw new Error(`Workflow ${workflow.id} has no release_pending stage`);
   return entry[1].role;
+}
+
+function latestChildRunIdForRole(snapshot: IssueSnapshot, roleName: string): string | undefined {
+  return snapshot.runtime_context_json.child_runs
+    ?.filter((run) => run.role === roleName)
+    .at(-1)
+    ?.child_run_id;
+}
+
+function runtimeSessionIdSegment(issueId: string, roleName: string, now: string): string {
+  return [
+    "northstar-runtime",
+    normalizeRuntimeIdPart(issueId),
+    normalizeRuntimeIdPart(roleName),
+    normalizeRuntimeIdPart(now),
+  ].join(":");
+}
+
+function normalizeRuntimeIdPart(value: string): string {
+  const normalized = value.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
+  return normalized.length > 0 ? normalized : "id";
 }
 
 function domainContext(input: {

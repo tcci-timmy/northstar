@@ -8,6 +8,7 @@ import {
   submitVerifierArtifact,
   claimAndStartRelease,
   submitConfirmedRelease,
+  submitChildArtifactPayload,
 } from "../../src/orchestrator/issue-flow.ts";
 
 const workflow = loadWorkflow("tests/fixtures/workflows/issue-to-pr-release.yaml");
@@ -96,14 +97,76 @@ test("shared issue flow advances issue to completed", () => {
     roleName: "release_agent",
     leaseId: "lease-release",
     rootSessionId: "root-release",
+    childRunId: "child-release",
+    sessionId: "session-release",
     now,
     ttlSeconds: 600,
   });
   snapshot = result.snapshot;
   assert.equal(snapshot.lifecycle_state, "release_pending");
+  assert.equal(snapshot.runtime_context_json.stage_cursor, "release");
+  assert.equal(snapshot.runtime_context_json.child_runs?.at(-1)?.child_run_id, "child-release");
 
   result = submitConfirmedRelease({ snapshot, workflow, mergeSha: "merge-sha", now });
   assert.equal(result.snapshot.lifecycle_state, "completed");
+});
+
+test("release result artifact completes release stage from release child run", () => {
+  let snapshot = newIssueSnapshot("github:release-artifact", {
+    lifecycle_state: "verified",
+    stage_cursor: "verification",
+    runtime_context_json: {
+      issue_packet: {
+        issue_number: "44",
+        title: "Release artifact",
+        raw_text: "Acceptance: release_result completes",
+        source_url: "https://github.test/owner/repo/issues/44",
+      },
+    },
+  });
+
+  let result = claimAndStartRelease({
+    snapshot,
+    workflow,
+    roleName: "release_agent",
+    leaseId: "lease-release",
+    rootSessionId: "root-release",
+    childRunId: "child-release",
+    sessionId: "session-release",
+    now,
+    ttlSeconds: 600,
+  });
+  snapshot = result.snapshot;
+
+  result = submitChildArtifactPayload({
+    snapshot,
+    workflow,
+    childRunId: "child-release",
+    artifactHistoryId: 44,
+    now,
+    artifact: {
+      schema_version: "1.0",
+      artifact_kind: "release_result",
+      issue_number: 44,
+      role: "release_agent",
+      status: "completed",
+      observed_at: now,
+      summary: "release completed",
+      retryable: false,
+      release: {
+        confirmed: true,
+        merge_commit: "merge-artifact",
+      },
+      issue_update: {
+        comment_summary: "Released via PR #44.",
+      },
+      evidence: [{ type: "merge_commit", value: "merge-artifact" }],
+    },
+  });
+
+  assert.equal(result.snapshot.lifecycle_state, "completed");
+  assert.equal(result.snapshot.runtime_context_json.child_runs?.at(-1)?.status, "succeeded");
+  assert.equal(result.history.some((entry) => entry.event_type === "child_artifact_received"), true);
 });
 
 test("submit confirmed release maps sync worktree result into runtime event audit payload", () => {

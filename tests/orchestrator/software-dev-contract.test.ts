@@ -18,6 +18,11 @@ test("builds implementation task envelope with agent-owned git boundary", () => 
       url: "https://github.com/owner/repo",
       base_branch: "main",
     },
+    workspace: {
+      workspace_uri: "agent-owned://codex/northstar-production/issue-123-add-todo-filter",
+      branch: "northstar/123",
+      worktree_path_hint: ".northstar/runtime/worktrees/issue-123-add-todo-filter",
+    },
     issue: {
       number: 123,
       title: "Add todo filter",
@@ -28,7 +33,12 @@ test("builds implementation task envelope with agent-owned git boundary", () => 
   });
 
   assert.equal(task.policy.git_is_agent_owned, true);
-  assert.equal(task.policy.northstar_will_not_create_worktree, true);
+  assert.equal(task.policy.implementation_worker_must_create_worktree, true);
+  assert.equal(task.policy.implementation_worker_must_create_branch, true);
+  assert.equal(task.policy.implementation_worker_owns_commit_push_pr, true);
+  assert.equal(task.policy.release_worker_owns_merge, true);
+  assert.equal(task.policy.northstar_will_not_run_git, true);
+  assert.equal(task.workspace.branch, "northstar/123");
   assert.equal(task.expected_output.artifact_kind, "implementation_result");
 });
 

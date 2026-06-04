@@ -111,6 +111,17 @@ const workflow: WorkflowDefinition = {
         on_exhausted: { type: "quarantine" },
       },
       {
+        name: "worker_artifact_rejected_retries_implementation",
+        match: {
+          category: "runtime_invariant",
+          summary: "worker_artifact_rejected_retryable",
+        },
+        action: {
+          type: "retry_same_stage",
+        },
+        on_exhausted: { type: "quarantine" },
+      },
+      {
         name: "verifier_artifact_rejected_returns_to_implementation",
         match: {
           category: "runtime_invariant",
@@ -203,7 +214,7 @@ test("exception resolver exhausts retry budget to quarantined", () => {
   assert.equal(result.history.at(-1)?.payload.exhausted, true);
 });
 
-test("exception resolver retries missing child-run invariant in same stage before exhaustion", () => {
+test("exception resolver returns missing child-run invariant to ready for redispatch before exhaustion", () => {
   const snapshot = newIssueSnapshot("github:8b", {
     lifecycle_state: "exception",
     runtime_context_json: {
@@ -226,14 +237,15 @@ test("exception resolver retries missing child-run invariant in same stage befor
     now: "2026-06-03T00:00:00.000Z",
   });
 
-  assert.equal(result.snapshot.lifecycle_state, "running");
+  assert.equal(result.snapshot.lifecycle_state, "ready");
   assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
+  assert.equal(result.snapshot.runtime_context_json.child_runs?.length ?? 0, 0);
   assert.equal(result.history.at(-1)?.payload.rule, "runtime_invariant_missing_child_run_retries_stage");
   assert.equal(result.history.at(-1)?.payload.action, "retry_same_stage");
   assert.equal(result.history.at(-1)?.payload.exhausted, false);
 });
 
-test("exception resolver retries invalid owner lease invariant in same stage", () => {
+test("exception resolver returns invalid owner lease invariant to ready for redispatch", () => {
   const snapshot = newIssueSnapshot("github:8d", {
     lifecycle_state: "exception",
     runtime_context_json: {
@@ -256,12 +268,13 @@ test("exception resolver retries invalid owner lease invariant in same stage", (
     now: "2026-06-03T00:00:00.000Z",
   });
 
-  assert.equal(result.snapshot.lifecycle_state, "running");
+  assert.equal(result.snapshot.lifecycle_state, "ready");
   assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
+  assert.equal(result.snapshot.runtime_context_json.child_runs?.length ?? 0, 0);
   assert.equal(result.history.at(-1)?.payload.rule, "runtime_invariant_invalid_owner_lease_retries_stage");
 });
 
-test("exception resolver retries host liveness loss invariant in same stage", () => {
+test("exception resolver returns host liveness loss invariant to ready for redispatch", () => {
   const snapshot = newIssueSnapshot("github:8e", {
     lifecycle_state: "exception",
     runtime_context_json: {
@@ -284,9 +297,44 @@ test("exception resolver retries host liveness loss invariant in same stage", ()
     now: "2026-06-03T00:00:00.000Z",
   });
 
-  assert.equal(result.snapshot.lifecycle_state, "running");
+  assert.equal(result.snapshot.lifecycle_state, "ready");
   assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
+  assert.equal(result.snapshot.runtime_context_json.child_runs?.length ?? 0, 0);
   assert.equal(result.history.at(-1)?.payload.rule, "runtime_invariant_host_liveness_loss_retries_stage");
+});
+
+test("exception resolver retries worker artifact rejection from implementation as a fresh dispatch", () => {
+  const snapshot = newIssueSnapshot("github:8w", {
+    lifecycle_state: "exception",
+    runtime_context_json: {
+      last_error: "agent result issue_number must be 8",
+      exception: {
+        id: "exc-worker-reject-1",
+        source_stage: "implementation",
+        source_lifecycle: "running",
+        source_role: "implementation_agent",
+        category: "runtime_invariant",
+        severity: "retryable",
+        retryable: true,
+        summary: "worker_artifact_rejected_retryable",
+        attempt_count: 1,
+        payload: {
+          error: "agent result issue_number must be 8",
+        },
+      },
+    },
+  });
+
+  const result = resolveExceptionPolicy(snapshot, workflow, {
+    maxRecoveryAttempts: 2,
+    now: "2026-06-03T00:00:00.000Z",
+  });
+
+  assert.equal(result.snapshot.lifecycle_state, "ready");
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
+  assert.equal(result.snapshot.runtime_context_json.child_runs?.length ?? 0, 0);
+  assert.equal(result.snapshot.runtime_context_json.last_error, "agent result issue_number must be 8");
+  assert.equal(result.history.at(-1)?.payload.rule, "worker_artifact_rejected_retries_implementation");
 });
 
 test("exception resolver returns verifier artifact rejection to implementation with carry-forward", () => {

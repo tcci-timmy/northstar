@@ -55,6 +55,26 @@ test("rejects cleanup planning for unmanaged completed worktree paths", () => {
   assert.equal(plan.history.event_type, "completed_worktree_cleanup_failed_retryable");
 });
 
+test("skips cleanup planning for agent-owned worktree URIs", () => {
+  const metrics = emptyCompletedWorktreeCleanupMetrics();
+  const plan = planCompletedWorktreeCleanup({
+    now,
+    projectRoot: "/repo",
+    worktreesDir: ".northstar/runtime/worktrees",
+    snapshot: newIssueSnapshot("issue-44", {
+      lifecycle_state: "completed",
+      worktree_path: "agent-owned://codex/northstar-production/issue-44",
+    }),
+    policy: { completedWorktrees: "archive", keepLast: 0, failedOrQuarantined: "keep" },
+    metrics,
+  });
+
+  assert.equal(plan.action, "skip");
+  assert.equal(plan.reason, "agent_owned_worktree");
+  assert.equal(metrics.cleanup_failures_retryable, 0);
+  assert.equal(plan.history.event_type, "completed_worktree_cleanup_skipped");
+});
+
 test("managed worktree path validation accepts Windows child paths", () => {
   assert.equal(
     isManagedWorktreePath(

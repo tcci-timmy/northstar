@@ -75,7 +75,7 @@ test("codex sdk worker starts a thread and returns implementation output", async
   assert.equal(result.shell_fallbacks, 0);
 });
 
-test("codex sdk worker uses issue worktree as implementation working directory", async () => {
+test("codex sdk worker keeps repo root as implementation working directory for agent-owned workspaces", async () => {
   let workingDirectory = "";
   const worker = new CodexSdkSoftwareDevWorker({
     workingDirectory: "/consumer-root",
@@ -99,16 +99,16 @@ test("codex sdk worker uses issue worktree as implementation working directory",
     issue_url: "https://github.test/issues/1",
     repo: "owner/repo",
     branch: "northstar/1",
-    worktree_path: "/consumer-root/.northstar/runtime/worktrees/issue-1",
+    worktree_path: "agent-owned://codex/northstar-production/issue-1",
     fixture_path: "fixture.json",
     fixture_content: "{}",
     prompt: "implement",
   });
 
-  assert.equal(workingDirectory, "/consumer-root/.northstar/runtime/worktrees/issue-1");
+  assert.equal(workingDirectory, "/consumer-root");
 });
 
-test("codex sdk worker uses issue worktree as verification working directory", async () => {
+test("codex sdk worker keeps repo root as verification working directory for agent-owned workspaces", async () => {
   let workingDirectory = "";
   const worker = new CodexSdkSoftwareDevWorker({
     workingDirectory: "/consumer-root",
@@ -131,11 +131,11 @@ test("codex sdk worker uses issue worktree as verification working directory", a
     pr_number: 1,
     pr_url: "https://github.test/pull/1",
     expected_fixture_path: "fixture.json",
-    worktree_path: "/consumer-root/.northstar/runtime/worktrees/issue-1",
+    worktree_path: "agent-owned://codex/northstar-production/issue-1",
     prompt: "verify",
   });
 
-  assert.equal(workingDirectory, "/consumer-root/.northstar/runtime/worktrees/issue-1");
+  assert.equal(workingDirectory, "/consumer-root");
 });
 
 test("codex sdk worker rejects invalid sdk exports", async () => {
@@ -260,6 +260,44 @@ test("opencode sdk worker uses issue worktree as verification working directory"
 
   assert.equal(createDirectory, "/consumer-root/.northstar/runtime/worktrees/issue-1");
   assert.equal(promptDirectory, "/consumer-root/.northstar/runtime/worktrees/issue-1");
+});
+
+test("opencode sdk worker keeps repo root as implementation working directory for agent-owned workspaces", async () => {
+  let createDirectory = "";
+  let promptDirectory = "";
+  const worker = new OpenCodeSdkSoftwareDevWorker({
+    workingDirectory: "/consumer-root",
+    loader: async () => ({
+      createOpencode: async () => ({
+        client: {
+          session: {
+            create: async (options: { query?: { directory?: string } }) => {
+              createDirectory = options.query?.directory ?? "";
+              return { data: { id: "opencode-root" } };
+            },
+            prompt: async (options: { query?: { directory?: string } }) => {
+              promptDirectory = options.query?.directory ?? "";
+              return { data: { info: { id: "opencode-message" }, parts: [{ text: "done" }] } };
+            },
+          },
+        },
+      }),
+    }),
+  });
+
+  await worker.runImplementation({
+    issue_number: 1,
+    issue_url: "https://github.test/issues/1",
+    repo: "owner/repo",
+    branch: "northstar/1",
+    worktree_path: "agent-owned://opencode/northstar-production/issue-1",
+    fixture_path: "fixture.json",
+    fixture_content: "{}",
+    prompt: "implement",
+  });
+
+  assert.equal(createDirectory, "/consumer-root");
+  assert.equal(promptDirectory, "/consumer-root");
 });
 
 test("opencode sdk worker supports legacy SDK client shape and applies role agent", async () => {
@@ -580,6 +618,39 @@ test("pi sdk worker uses issue worktree as verification working directory", asyn
 
   assert.deepEqual(sessionManagers, [{ cwd: "/repo/.northstar/runtime/worktrees/issue-1" }]);
   assert.equal(createOptions[0].cwd, "/repo/.northstar/runtime/worktrees/issue-1");
+});
+
+test("pi sdk worker keeps repo root as verification working directory for agent-owned workspaces", async () => {
+  const sessionManagers: Array<{ cwd: string }> = [];
+  const createOptions: Record<string, unknown>[] = [];
+  const worker = new PiSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => fakePiSdk({
+      sessionManagers,
+      createOptions,
+      finalText: "verified",
+    }),
+  });
+
+  await worker.runVerification({
+    pr_number: 1,
+    pr_url: "https://github.test/pull/1",
+    expected_fixture_path: "fixture.json",
+    worktree_path: "agent-owned://pi/northstar-production/issue-1",
+    prompt: "verify",
+    role_name: "pr_verifier",
+    role: {
+      run_mode: "background_child",
+      agent: "review",
+      model: "gpt-5",
+      load_skills: [],
+      timeout_seconds: 5,
+    },
+    timeout_ms: 5_000,
+  });
+
+  assert.deepEqual(sessionManagers, [{ cwd: "/repo" }]);
+  assert.equal(createOptions[0].cwd, "/repo");
 });
 
 test("pi sdk worker rejects missing final assistant text", async () => {

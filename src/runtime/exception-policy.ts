@@ -98,7 +98,12 @@ function applyAction(
   }
 
   snapshot.runtime_context_json.stage_cursor = targetStage;
-  snapshot.lifecycle_state = stage.lifecycle_state as LifecycleState;
+  if (isRuntimeInvariantRetry(action, exception)) {
+    snapshot.lifecycle_state = "ready";
+    snapshot.runtime_context_json.child_runs = [];
+  } else {
+    snapshot.lifecycle_state = stage.lifecycle_state as LifecycleState;
+  }
 
   if (action.type === "return_to_stage" && action.carry_forward) {
     const payload = objectValue(exception.payload);
@@ -110,6 +115,13 @@ function applyAction(
     }
     snapshot.runtime_context_json.exception_carry_forward = carry;
   }
+}
+
+function isRuntimeInvariantRetry(
+  action: ExceptionPolicyActionDefinition,
+  exception: Record<string, unknown>,
+): boolean {
+  return action.type === "retry_same_stage" && exception.category === "runtime_invariant";
 }
 
 function exhaustedAction(type: "quarantine" | "fail"): ExceptionPolicyActionDefinition {

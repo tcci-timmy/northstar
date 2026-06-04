@@ -480,6 +480,65 @@ test("child artifact validation keeps runtime envelope fields canonical over wor
   assert.equal(result.history.some((entry) => entry.event_type === "child_artifact_received"), true);
 });
 
+test("child artifact history preserves artifact status separately from child status", () => {
+  const result = applyRuntimeEvents(
+    newIssueSnapshot("artifact-status-1", {
+      lifecycle_state: "running",
+      stage_cursor: "implementation",
+      runtime_context_json: {
+        issue_packet: {
+          issue_number: "41",
+          title: "Artifact status",
+          raw_text: "Acceptance: preserve artifact status",
+          source_url: "https://github.test/owner/repo/issues/41",
+        },
+      },
+      child_runs: [{
+        child_run_id: "child-1",
+        lease_id: "lease-1",
+        root_session_id: "root-1",
+        role: "implementation_agent",
+        status: "running",
+        session_id: "session-1",
+        started_at: now,
+        last_seen_at: now,
+      }],
+    }),
+    workflow,
+    [{
+      type: "child_artifact",
+      child_run_id: "child-1",
+      role: "implementation_agent",
+      artifact_kind: "implementation_result",
+      status: "succeeded",
+      artifact_history_id: 1001,
+      at: now,
+      observed_at: now,
+      summary: "implementation finished",
+      retryable: false,
+      payload: {
+        schema_version: "1.0",
+        artifact_kind: "implementation_result",
+        issue_number: 41,
+        role: "implementation_agent",
+        status: "ready_for_verification",
+        observed_at: now,
+        summary: "implementation finished",
+        retryable: false,
+        pr: { url: "https://github.test/owner/repo/pull/41", number: 41 },
+        changed_files: ["src/main.ts"],
+        commands_run: [{ command: "npm test", status: "passed" }],
+        self_check_summary: "contract checked",
+        evidence: [{ type: "test", value: "npm test" }],
+      },
+    }],
+  );
+
+  const received = result.history.find((entry) => entry.event_type === "child_artifact_received");
+  assert.equal(received?.payload.status, "ready_for_verification");
+  assert.equal(received?.payload.child_status, "succeeded");
+});
+
 test("child artifact validation rejects explicit payload issue mismatch", () => {
   const result = applyRuntimeEvents(
     newIssueSnapshot("github:42", {

@@ -75,6 +75,10 @@ export function planCompletedWorktreeCleanup(input: {
     return skipPlan(input.now, "missing_worktree_path");
   }
 
+  if (worktreePath.startsWith("agent-owned://")) {
+    return skipPlan(input.now, "agent_owned_worktree");
+  }
+
   if (!isManagedWorktreePath(resolve(input.projectRoot, input.worktreesDir), worktreePath)) {
     input.metrics && (input.metrics.cleanup_failures_retryable += 1);
     return failedRetryablePlan(input.now, worktreePath, "unmanaged_worktree_path");

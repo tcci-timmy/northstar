@@ -315,9 +315,10 @@ export class SoftwareDevDomainDriver implements DomainDriver {
   async prepareStage(input: DomainDriverContext): Promise<StagePreparation> {
     this.fixturePath = "";
     this.fixtureContent = "";
-    this.branch = "";
-    this.worktreePath = `agent-owned://${this.kind}/${this.runId}/issue-${input.issue.number}`;
-    return { worktreePath: this.worktreePath, branch: "" };
+    const slug = issueSlug(input.issue.number, input.issue.title);
+    this.branch = `northstar/${input.issue.number}`;
+    this.worktreePath = `agent-owned://${this.kind}/${this.runId}/${slug}`;
+    return { worktreePath: this.worktreePath, branch: this.branch };
   }
 
   async finalizeWorkerArtifact(input: FinalizeWorkerArtifactInput): Promise<PullRequestResult> {
@@ -351,11 +352,14 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       stage: "verification",
       attempt: numericRuntimeAttempt(input.runtimeContext),
       repo: repoTaskMetadata(this.repo, this.baseBranch),
+      workspace: workspaceTaskMetadata(this.worktreePath, this.branch),
       issue: issueTaskMetadata(input),
       expectedArtifactKind: "verification_result",
     });
-    const recoveryContext = retryContextInstructions({
+    const promptBase = buildSoftwareDevAgentStagePrompt(task, {
       context: input,
+      branch: this.branch,
+      expectedArtifactFields: ["browser_evidence"],
       artifactMetadata: {
         prNumber: input.pullRequest.prNumber,
         prUrl: input.pullRequest.prUrl,
@@ -364,10 +368,8 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       },
     });
     const prompt = [
-      buildSoftwareDevAgentPrompt(task),
+      promptBase,
       "",
-      ...recoveryContext,
-      ...(recoveryContext.length > 0 ? [""] : []),
       "Recovery requirements:",
       "- Re-validate the existing pull request and workspace evidence.",
       "- Do not create a new pull request.",
@@ -389,10 +391,15 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       stage: input.stage.name,
       attempt: numericRuntimeAttempt(input.runtimeContext),
       repo: repoTaskMetadata(this.repo, this.baseBranch),
+      workspace: workspaceTaskMetadata(this.worktreePath, this.branch),
       issue: issueTaskMetadata(input),
       expectedArtifactKind: "implementation_result",
     });
-    const prompt = buildSoftwareDevAgentPrompt(task);
+    const prompt = buildSoftwareDevAgentStagePrompt(task, {
+      context: input,
+      branch: this.branch,
+      expectedArtifactFields: ["changed_files"],
+    });
     const implementation = await this.worker.runImplementation({
       ...softwareDevWorkerRoleContext(input.role),
       issue_number: input.issue.number,
@@ -430,10 +437,16 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       stage: input.stage.name,
       attempt: numericRuntimeAttempt(input.runtimeContext),
       repo: repoTaskMetadata(this.repo, this.baseBranch),
+      workspace: workspaceTaskMetadata(this.worktreePath, this.branch),
       issue: issueTaskMetadata(input),
       expectedArtifactKind: "release_result",
     });
-    const prompt = buildSoftwareDevAgentPrompt(task);
+    const prompt = buildSoftwareDevAgentStagePrompt(task, {
+      context: input,
+      branch: this.branch,
+      expectedArtifactFields: ["release", "issue_update"],
+      artifactMetadata: releaseArtifactMetadata(input),
+    });
     const release = await this.worker.runRelease({
       ...softwareDevWorkerRoleContext(input.role),
       prompt,
@@ -486,10 +499,21 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       stage: "verification",
       attempt: numericRuntimeAttempt(input.runtimeContext),
       repo: repoTaskMetadata(this.repo, this.baseBranch),
+      workspace: workspaceTaskMetadata(this.worktreePath, this.branch),
       issue: issueTaskMetadata(input),
       expectedArtifactKind: "verification_result",
     });
-    const prompt = promptOverride ?? buildSoftwareDevAgentPrompt(task);
+    const prompt = promptOverride ?? buildSoftwareDevAgentStagePrompt(task, {
+      context: input,
+      branch: this.branch,
+      expectedArtifactFields: ["browser_evidence"],
+      artifactMetadata: {
+        prNumber: pullRequest.prNumber,
+        prUrl: pullRequest.prUrl,
+        branch: pullRequest.branch,
+        commitSha: pullRequest.commitSha,
+      },
+    });
     const verification = await this.worker.runVerification({
       ...softwareDevWorkerRoleContext(verificationRole),
       pr_url: pullRequest.prUrl,
@@ -627,6 +651,49 @@ function numericRuntimeAttempt(runtimeContext: Record<string, unknown>): number 
   return 1;
 }
 
+function buildSoftwareDevAgentStagePrompt(task: SoftwareDevAgentTaskInput["task_json"], input: {
+  context: DomainDriverContext;
+  branch: string;
+  expectedArtifactFields: string[];
+  artifactMetadata?: {
+    prNumber?: number;
+    prUrl?: string;
+    branch?: string;
+    commitSha?: string;
+    baseBranch?: string;
+    mergeSha?: string;
+    recoveryReason?: string;
+    recoveryAttempt?: number;
+    maxRecoveryAttempts?: number;
+  };
+}): string {
+  const retryContext = retryContextInstructions(input);
+  return [
+    buildSoftwareDevAgentPrompt(task),
+    "",
+    ...retryContext,
+    ...(retryContext.length > 0 ? [""] : []),
+    ...artifactContractInstructions(input.expectedArtifactFields, input),
+  ].join("\n");
+}
+
+function releaseArtifactMetadata(input: ReleaseVerifiedItemInput): {
+  prNumber?: number;
+  prUrl?: string;
+  branch?: string;
+  commitSha?: string;
+  mergeSha?: string;
+} {
+  const releaseMetadata = input.releaseMetadata ?? {};
+  return {
+    prNumber: numberField(releaseMetadata.prNumber),
+    prUrl: stringField(releaseMetadata.prUrl),
+    branch: stringField(releaseMetadata.branch),
+    commitSha: stringField(releaseMetadata.commitSha),
+    mergeSha: stringField(releaseMetadata.mergeSha),
+  };
+}
+
 function repoTaskMetadata(repo: string, baseBranch: string) {
   return {
     provider: "github" as const,
@@ -634,6 +701,25 @@ function repoTaskMetadata(repo: string, baseBranch: string) {
     url: `https://github.com/${repo}`,
     base_branch: baseBranch,
   };
+}
+
+function workspaceTaskMetadata(workspaceUri: string, branch: string) {
+  const slug = workspaceUri.split("/").at(-1) ?? "issue";
+  return {
+    workspace_uri: workspaceUri,
+    branch,
+    worktree_path_hint: `.northstar/runtime/worktrees/${slug}`,
+  };
+}
+
+function issueSlug(issueNumber: number, title: string): string {
+  const titleSlug = title
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return titleSlug ? `issue-${issueNumber}-${titleSlug}` : `issue-${issueNumber}`;
 }
 
 function issueTaskMetadata(input: DomainDriverContext) {
@@ -741,10 +827,14 @@ function retryContextInstructions(input: {
   const recoveryReason = sanitizedString(input.artifactMetadata?.recoveryReason);
   if (recoveryReason) lines.push(`- Recovery reason: ${recoveryReason}`);
 
-  const lastError = sanitizedString(input.context.runtimeContext.last_error);
+  const lastError = firstSanitizedString(
+    input.context.runtimeContext.last_error,
+    exceptionCarryForwardField(input.context.runtimeContext, "error"),
+  );
   if (lastError) lines.push(`- Previous failure: ${lastError}`);
 
-  const retryCount = numericRuntimeValue(input.context.runtimeContext.retry_count);
+  const retryCount = numericRuntimeValue(input.context.runtimeContext.retry_count)
+    ?? numericRuntimeValue(exceptionField(input.context.runtimeContext, "attempt_count"));
   if (retryCount !== undefined) lines.push(`- Retry count: ${retryCount}`);
 
   if (
@@ -772,8 +862,28 @@ function sanitizedString(value: unknown): string {
   return redactSecrets(value).trim();
 }
 
+function firstSanitizedString(...values: unknown[]): string {
+  for (const value of values) {
+    const sanitized = sanitizedString(value);
+    if (sanitized.length > 0) return sanitized;
+  }
+  return "";
+}
+
 function numericRuntimeValue(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function exceptionCarryForwardField(runtimeContext: DomainDriverContext["runtimeContext"], field: string): unknown {
+  const carryForward = runtimeContext.exception_carry_forward;
+  if (typeof carryForward !== "object" || carryForward === null || Array.isArray(carryForward)) return undefined;
+  return (carryForward as Record<string, unknown>)[field];
+}
+
+function exceptionField(runtimeContext: DomainDriverContext["runtimeContext"], field: string): unknown {
+  const exception = runtimeContext.exception;
+  if (typeof exception !== "object" || exception === null || Array.isArray(exception)) return undefined;
+  return (exception as Record<string, unknown>)[field];
 }
 
 function blockedBySummary(value: unknown): string {
@@ -836,6 +946,9 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
       "Final response contract:",
       "- Return exactly one JSON object as the final response.",
       "- Do not wrap the JSON in Markdown fences, prose, links, or file paths.",
+      "- Before returning, self-check that the JSON parses as one object and that schema_version, artifact_kind, issue_number, role, status, observed_at, summary, and retryable are present.",
+      "- Before returning, self-check that artifact_kind, issue_number, and role exactly match the Task JSON expected_output and issue/role identity.",
+      "- Before returning, self-check that no raw logs, transcripts, browser traces, terminal logs, full logs, or secrets are included.",
       "- Set artifact_kind to verification_result.",
       "- Allowed status values: pass, blocked, failed_retryable, failed_terminal.",
       "- For status blocked or failed_retryable, set retryable=true. For pass or failed_terminal, set retryable=false.",
@@ -863,6 +976,9 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
       "Final response contract:",
       "- Return exactly one JSON object as the final response.",
       "- Do not wrap the JSON in Markdown fences, prose, links, or file paths.",
+      "- Before returning, self-check that the JSON parses as one object and that schema_version, artifact_kind, issue_number, role, status, observed_at, summary, and retryable are present.",
+      "- Before returning, self-check that artifact_kind, issue_number, and role exactly match the Task JSON expected_output and issue/role identity.",
+      "- Before returning, self-check that no raw logs, transcripts, browser traces, terminal logs, full logs, or secrets are included.",
       "- Set artifact_kind to implementation_result.",
       "- Allowed status values: ready_for_verification, blocked, failed_retryable, failed_terminal.",
       "- For status blocked or failed_retryable, set retryable=true. For ready_for_verification or failed_terminal, set retryable=false.",
@@ -900,6 +1016,9 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
       "Final response contract:",
       "- Return exactly one JSON object as the final response.",
       "- Do not wrap the JSON in Markdown fences, prose, links, or file paths.",
+      "- Before returning, self-check that the JSON parses as one object and that schema_version, artifact_kind, issue_number, role, status, observed_at, summary, and retryable are present.",
+      "- Before returning, self-check that artifact_kind, issue_number, and role exactly match the Task JSON expected_output and issue/role identity.",
+      "- Before returning, self-check that no raw logs, transcripts, browser traces, terminal logs, full logs, or secrets are included.",
       "- Set artifact_kind to release_result.",
       "- Allowed status values: completed, blocked, failed_retryable, failed_terminal.",
       "- For status blocked or failed_retryable, set retryable=true. For completed or failed_terminal, set retryable=false.",
@@ -933,6 +1052,9 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
     "Final response contract:",
     "- Return exactly one JSON object as the final response.",
     "- Do not wrap the JSON in Markdown fences, prose, links, or file paths.",
+    "- Before returning, self-check that the JSON parses as one object and that schema_version, artifact_kind, issue_number, role, status, observed_at, summary, and retryable are present.",
+    "- Before returning, self-check that artifact_kind, issue_number, and role exactly match the Task JSON expected_output and issue/role identity.",
+    "- Before returning, self-check that no raw logs, transcripts, browser traces, terminal logs, full logs, or secrets are included.",
     `- Required fields: ${expectedArtifactFields.join(", ")}.`,
   ];
 }
