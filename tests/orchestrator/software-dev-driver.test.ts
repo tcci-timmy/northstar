@@ -31,6 +31,8 @@ const IMPLEMENTATION_ARTIFACT = {
   evidence: [{ type: "test", value: "npm test" }],
   workspace_evidence: {
     path_checked: ".northstar/runtime/worktrees/issue-7-template-issue",
+    base_source: "origin/main",
+    base_commit: "base-sha-17",
     expected_branch: "northstar/issue-7-template-issue",
     observed_branch: "northstar/issue-7-template-issue",
     expected_head_sha: "head-sha-17",
@@ -92,6 +94,10 @@ const RELEASE_ARTIFACT = {
       local_head: "merge-sha-17",
       remote_head: "merge-sha-17",
       matches_remote: true,
+    },
+    repo_root_sync: {
+      status: "skipped",
+      reason: "repo_root_dirty",
     },
     worktree_cleanup: {
       path: ".northstar/runtime/worktrees/issue-7-template-issue",
@@ -370,6 +376,10 @@ test("software-dev driver delegates git operations to implementation and release
   assert.match(worker.implementationPrompt, /"worktree_path_hint": ".northstar\/runtime\/worktrees\/issue-7-template-issue"/);
   assert.match(worker.implementationPrompt, /"implementation_worker_must_create_worktree": true/);
   assert.match(worker.implementationPrompt, /"northstar_will_not_run_git": true/);
+  assert.match(worker.implementationPrompt, /fetch task\.repo\.base_branch from origin/);
+  assert.match(worker.implementationPrompt, /Do not create the issue branch from a stale project root main checkout/);
+  assert.match(worker.implementationPrompt, /workspace_evidence\.base_source/);
+  assert.match(worker.implementationPrompt, /workspace_evidence\.base_commit/);
   assert.match(worker.implementationPrompt, /If the issue worktree already exists for a retry, inspect it and continue from it/);
   assert.match(worker.implementationPrompt, /self-check that artifact_kind, issue_number, and role exactly match/);
   assert.match(worker.implementationPrompt, /Canonical implementation_result JSON example:/);
@@ -409,7 +419,9 @@ test("software-dev driver delegates git operations to implementation and release
   });
   assert.match(worker.releasePrompt, /release worker subagent owns release git operations/i);
   assert.match(worker.releasePrompt, /merge the PR/);
-  assert.match(worker.releasePrompt, /sync the local base branch to the remote base branch/i);
+  assert.match(worker.releasePrompt, /detached managed base workspace/i);
+  assert.match(worker.releasePrompt, /best-effort sync/i);
+  assert.match(worker.releasePrompt, /release\.repo_root_sync/);
   assert.match(worker.releasePrompt, /If the pull request is already merged during a retry/);
   assert.match(worker.releasePrompt, /sync_worktree_path_hint/);
   assert.match(worker.releasePrompt, /\/repo\/\.northstar\/runtime\/sync-worktrees\/main/);
@@ -417,6 +429,7 @@ test("software-dev driver delegates git operations to implementation and release
   assert.match(worker.releasePrompt, /"release_worker_owns_local_base_branch_sync": true/);
   assert.match(worker.releasePrompt, /"release_worker_owns_worktree_cleanup": true/);
   assert.match(worker.releasePrompt, /release\.local_sync\.synced must be true/);
+  assert.match(worker.releasePrompt, /release\.repo_root_sync\.status must be synced, skipped, or failed_retryable/);
   assert.match(worker.releasePrompt, /release\.worktree_cleanup\.removed must be true/);
   assert.match(worker.releasePrompt, /self-check that artifact_kind, issue_number, and role exactly match/);
   assert.match(worker.releasePrompt, /Canonical release_result JSON example:/);

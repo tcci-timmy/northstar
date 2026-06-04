@@ -202,6 +202,8 @@ test("implementation_result ready_for_verification requires PR and command evide
     evidence: [{ type: "pull_request", url: "https://github.com/owner/repo/pull/456" }],
     workspace_evidence: {
       path_checked: ".northstar/runtime/worktrees/issue-123-todo-filter",
+      base_source: "origin/main",
+      base_commit: "base123",
       expected_branch: "northstar/issue-123-todo-filter",
       observed_branch: "northstar/issue-123-todo-filter",
       expected_head_sha: "abc123",
@@ -258,6 +260,8 @@ test("implementation_result ready_for_verification requires matching workspace e
     evidence: [{ type: "pull_request", url: "https://github.com/owner/repo/pull/456" }],
     workspace_evidence: {
       path_checked: ".northstar/runtime/worktrees/issue-123-todo-filter",
+      base_source: "origin/main",
+      base_commit: "base123",
       expected_branch: "northstar/issue-123-todo-filter",
       observed_branch: "main",
       expected_head_sha: "abc123",
@@ -289,6 +293,10 @@ test("release_result completed requires confirmed release and issue update", () 
         local_head: "def456",
         remote_head: "def456",
         matches_remote: true,
+      },
+      repo_root_sync: {
+        status: "skipped",
+        reason: "repo_root_dirty",
       },
       worktree_cleanup: {
         path: ".northstar/runtime/worktrees/issue-123-add-todo-filter",
@@ -332,6 +340,10 @@ test("release_result completed requires local sync and worktree cleanup evidence
         remote_head: "def456",
         matches_remote: true,
       },
+      repo_root_sync: {
+        status: "skipped",
+        reason: "repo_root_dirty",
+      },
       worktree_cleanup: {
         path: ".northstar/runtime/worktrees/issue-123-add-todo-filter",
         removed: true,
@@ -354,6 +366,7 @@ test("release_result completed requires local sync and worktree cleanup evidence
         confirmed: true,
         merge_commit: "def456",
         worktree_cleanup: completedRelease.release.worktree_cleanup,
+        repo_root_sync: completedRelease.release.repo_root_sync,
       },
     }),
     /ARTIFACT_MISSING_FIELD at release.local_sync/,
@@ -380,6 +393,7 @@ test("release_result completed requires local sync and worktree cleanup evidence
         confirmed: true,
         merge_commit: "def456",
         local_sync: completedRelease.release.local_sync,
+        repo_root_sync: completedRelease.release.repo_root_sync,
       },
     }),
     /ARTIFACT_MISSING_FIELD at release.worktree_cleanup/,
@@ -471,6 +485,10 @@ test("artifact validators enforce verification recommendation, release confirmat
           local_head: "def456",
           remote_head: "def456",
           matches_remote: true,
+        },
+        repo_root_sync: {
+          status: "skipped",
+          reason: "repo_root_dirty",
         },
         worktree_cleanup: {
           path: ".northstar/runtime/worktrees/issue-123-add-todo-filter",

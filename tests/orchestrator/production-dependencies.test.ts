@@ -174,6 +174,8 @@ function agentOwnedFakeWorker(kind: "codex" | "opencode" | "pi"): SoftwareDevWor
     evidence: [{ type: "test", value: "npm test" }],
     workspace_evidence: {
       path_checked: ".northstar/runtime/worktrees/issue-1",
+      base_source: "origin/main",
+      base_commit: "base-sha-1",
       expected_branch: "northstar/1",
       observed_branch: "northstar/1",
       expected_head_sha: "head-sha-1",
@@ -221,6 +223,10 @@ function agentOwnedFakeWorker(kind: "codex" | "opencode" | "pi"): SoftwareDevWor
         local_head: "merge-sha-1",
         remote_head: "merge-sha-1",
         matches_remote: true,
+      },
+      repo_root_sync: {
+        status: "skipped",
+        reason: "repo_root_dirty",
       },
       worktree_cleanup: {
         path: ".northstar/runtime/worktrees/issue-1-production",

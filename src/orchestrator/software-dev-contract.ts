@@ -117,6 +117,9 @@ function gitOwnershipInstructions(task: SoftwareDevAgentTask): string[] {
   if (task.task_kind === "implementation") {
     return [
       "The implementation worker subagent owns git workspace setup. Create or reuse the issue worktree at task.workspace.worktree_path_hint and branch task.workspace.branch before editing files.",
+      "Before creating a new issue worktree, fetch task.repo.base_branch from origin and base the issue branch on origin/task.repo.base_branch or the detached task.workspace.sync_worktree_path_hint HEAD. Do not create the issue branch from a stale project root main checkout.",
+      "Record the base you used in workspace_evidence.base_source and workspace_evidence.base_commit before returning ready_for_verification.",
+      "Do not checkout the local base branch in the issue worktree or sync workspace; keep base sync workspaces detached from origin/task.repo.base_branch so project root main being checked out does not block the agent flow.",
       "If the issue worktree already exists for a retry, inspect it and continue from it when it is on the expected branch. Only recreate the same hinted worktree when it is missing, corrupt, or on an unrecoverably wrong branch.",
       "Do not edit the repository root for implementation work. Work inside the issue worktree you create or reuse.",
       "The implementation worker subagent owns commit, push, and pull-request creation or reuse. Northstar will not run git.",
@@ -126,10 +129,11 @@ function gitOwnershipInstructions(task: SoftwareDevAgentTask): string[] {
     return [
       "The release worker subagent owns release git operations, including verifying PR state, merging the pull request into task.repo.base_branch, syncing the local base branch to the remote base branch, removing the issue worktree, and reporting the merge commit.",
       "If the pull request is already merged during a retry, do not create another merge or new pull request. Reuse the merged PR state and continue with local base sync and issue worktree cleanup.",
-      "After merge, sync the local base branch to the remote base branch and confirm local code matches remote code at the merge commit.",
-      "Use task.workspace.project_root_path as the repo root when it is writable. If the repo root git metadata is read-only or unsafe to update, use task.workspace.sync_worktree_path_hint as the managed local base sync workspace and report that path in release.local_sync.",
-      "After local/remote sync is confirmed, remove the issue worktree at task.workspace.worktree_path_hint.",
-      "Before returning completed, self-check that the reported local sync head equals the remote merge commit and that the reported issue worktree path no longer exists.",
+      "After merge, sync task.workspace.sync_worktree_path_hint as a detached managed base workspace to origin/task.repo.base_branch and confirm release.local_sync.local_head equals release.local_sync.remote_head at the merge commit. This managed sync is required for completed.",
+      "Also attempt a best-effort sync of task.workspace.project_root_path when it is clean, writable, and safe. Repo root sync failure must not block completed when the managed sync workspace is current.",
+      "Report repo root sync separately as release.repo_root_sync with status synced, skipped, or failed_retryable. For skipped or failed_retryable, include a concise reason such as repo_root_dirty, git_metadata_readonly, branch_checked_out_elsewhere, or unsafe_to_update.",
+      "After managed local/remote sync is confirmed, remove the issue worktree at task.workspace.worktree_path_hint.",
+      "Before returning completed, self-check that release.local_sync head equals the remote merge commit, release.repo_root_sync is reported, and the reported issue worktree path no longer exists.",
       "Northstar will not run git, push, merge, sync local code, or remove worktrees on behalf of the release worker.",
     ];
   }

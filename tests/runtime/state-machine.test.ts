@@ -123,15 +123,15 @@ const transitionCases = [
   },
   {
     name: "release merge success completes issue",
-    snapshot: newIssueSnapshot("13", { lifecycle_state: "release_pending", owner_lease: { ...lease, role: "release_agent" }, stage_cursor: "release" }),
+    snapshot: newIssueSnapshot("13", { lifecycle_state: "releasing", owner_lease: { ...lease, role: "release_agent" }, stage_cursor: "release" }),
     events: [{ type: "release_result", status: "success", pr_merged: true, at: now }],
     expectedLifecycle: "completed",
   },
   {
     name: "release success without merge confirmation is rejected",
-    snapshot: newIssueSnapshot("14", { lifecycle_state: "release_pending", owner_lease: { ...lease, role: "release_agent" }, stage_cursor: "release" }),
+    snapshot: newIssueSnapshot("14", { lifecycle_state: "releasing", owner_lease: { ...lease, role: "release_agent" }, stage_cursor: "release" }),
     events: [{ type: "release_result", status: "success", pr_merged: false, at: now }],
-    expectedLifecycle: "release_pending",
+    expectedLifecycle: "releasing",
     expectedMessage: "release_merge_not_confirmed",
   },
   {
@@ -204,15 +204,26 @@ const transitionCases = [
     expectedMessage: "release_requires_owner_lease",
   },
   {
-    name: "verified issue enters release pending with release owner lease",
+    name: "verified issue enters releasing with release owner lease",
     snapshot: newIssueSnapshot("21c", {
       lifecycle_state: "verified",
       owner_lease: { ...lease, role: "release_agent" },
       stage_cursor: "release",
     }),
     events: [{ type: "start_release", at: now }],
-    expectedLifecycle: "release_pending",
+    expectedLifecycle: "releasing",
     expectedHistory: "release_started",
+  },
+  {
+    name: "verified issue can wait for manual release approval",
+    snapshot: newIssueSnapshot("21d", {
+      lifecycle_state: "verified",
+      stage_cursor: "verification",
+    }),
+    events: [{ type: "release_approval_required", at: now }],
+    expectedLifecycle: "release_pending",
+    expectedStage: "release",
+    expectedHistory: "release_approval_required",
   },
   {
     name: "verification pass completes no-release workflow",
@@ -682,6 +693,8 @@ test("child artifact history preserves artifact status separately from child sta
         evidence: [{ type: "test", value: "npm test" }],
         workspace_evidence: {
           path_checked: ".northstar/runtime/worktrees/issue-41-artifact-status",
+          base_source: "origin/main",
+          base_commit: "base-sha-41",
           expected_branch: "northstar/41",
           observed_branch: "northstar/41",
           expected_head_sha: "head-sha-41",
@@ -759,7 +772,7 @@ test("child artifact validation rejects explicit payload issue mismatch", () => 
 });
 
 test("active lifecycle states are stable", () => {
-  assert.deepEqual(activeLifecycleStates, ["claimed", "running", "verifying", "release_pending"]);
+  assert.deepEqual(activeLifecycleStates, ["claimed", "running", "verifying", "releasing"]);
 });
 
 test("external closed GitHub issue becomes cancelled terminal runtime", () => {
@@ -949,7 +962,7 @@ test("domain workflow records gate, heartbeat, projection, and effect facts thro
 
   assert.equal(result.snapshot.runtime_context_json.owner_lease, undefined);
   assert.equal(result.snapshot.runtime_context_json.stage_cursor, "publish");
-  assert.equal(result.snapshot.lifecycle_state, "release_pending");
+  assert.equal(result.snapshot.lifecycle_state, "releasing");
   assert.equal(result.history.some((entry) => entry.event_type === "owner_heartbeat"), true);
   assert.match(JSON.stringify(result.history), /content_calendar/);
   assert.match(JSON.stringify(result.history), /publish_content/);
@@ -1064,6 +1077,104 @@ test("terminal lifecycle clears active runtime ownership and resolves running ch
   assert.equal(quarantined.snapshot.runtime_context_json.owner_lease, undefined);
   assert.equal(quarantined.snapshot.runtime_context_json.stage_cursor, undefined);
   assert.equal(quarantined.snapshot.runtime_context_json.child_runs?.[0]?.status, "blocked");
+});
+
+test("completed release child artifact forces terminal completion even from stale stage cursor", () => {
+  const releaseLease = createOwnerLease({
+    lease_id: "lease-release-13",
+    root_session_id: "root-release-13",
+    role: "release_agent",
+    now,
+    ttl_seconds: 180,
+  });
+  const snapshot = newIssueSnapshot("github:13", {
+    lifecycle_state: "verifying",
+    current_session_id: "root-release-13",
+    runtime_context_json: {
+      issue_packet: { issue_number: "13" },
+    },
+    owner_lease: releaseLease,
+    stage_cursor: "verification",
+    child_runs: [{
+      child_run_id: "child-release-13",
+      lease_id: "lease-release-13",
+      root_session_id: "root-release-13",
+      role: "release_agent",
+      status: "running",
+      session_id: "root-release-13",
+      started_at: now,
+      last_seen_at: now,
+    }],
+  });
+
+  const result = applyRuntimeEvents(snapshot, workflow, [{
+    type: "child_artifact",
+    child_run_id: "child-release-13",
+    status: "succeeded",
+    artifact_history_id: 42,
+    artifact_kind: "release_result",
+    role: "release_agent",
+    at: now,
+    payload: {
+      schema_version: "1.0",
+      artifact_kind: "release_result",
+      issue_number: 13,
+      role: "release_agent",
+      status: "completed",
+      observed_at: now,
+      summary: "release completed",
+      retryable: false,
+      release: {
+        confirmed: true,
+        merge_commit: "merge-13",
+        local_sync: {
+          base_branch: "main",
+          synced: true,
+          local_head: "merge-13",
+          remote_head: "merge-13",
+          matches_remote: true,
+        },
+        repo_root_sync: {
+          status: "skipped",
+          reason: "repo_root_dirty",
+        },
+        worktree_cleanup: {
+          path: ".northstar/runtime/worktrees/issue-13",
+          removed: true,
+        },
+      },
+      issue_update: {
+        comment_summary: "Released via PR #14.",
+        close_issue: true,
+        labels_to_add: ["northstar:released"],
+        labels_to_remove: ["northstar:ready"],
+      },
+      evidence: [
+        { type: "merge_commit", value: "merge-13" },
+        { type: "local_remote_sync", value: "sync worktree at merge-13" },
+        { type: "worktree_cleanup", value: "removed .northstar/runtime/worktrees/issue-13" },
+      ],
+    },
+  }]);
+
+  assert.equal(result.snapshot.lifecycle_state, "completed");
+  assert.equal(result.snapshot.current_session_id, undefined);
+  assert.equal(result.snapshot.runtime_context_json.owner_lease, undefined);
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, undefined);
+  assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.status, "succeeded");
+  assert.equal(result.snapshot.runtime_context_json.release?.pr_merged, true);
+  assert.equal(result.snapshot.runtime_context_json.release?.merge_sha, "merge-13");
+  assert.deepEqual(result.snapshot.runtime_context_json.release?.local_sync, {
+    base_branch: "main",
+    synced: true,
+    local_head: "merge-13",
+    remote_head: "merge-13",
+    matches_remote: true,
+  });
+  assert.deepEqual(result.snapshot.runtime_context_json.release?.worktree_cleanup, {
+    path: ".northstar/runtime/worktrees/issue-13",
+    removed: true,
+  });
 });
 
 test("release result records successful sync worktree refresh audit after completion", () => {

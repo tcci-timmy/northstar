@@ -462,6 +462,59 @@ test("quarantined issue keeps resume recommendation despite retryable effects", 
   assert.equal(card?.nextRecommendedAction, "resume");
 });
 
+test("release pending issue exposes approval action for the issue drawer", () => {
+  const snapshot = newIssueSnapshot("github:release-pending", {
+    lifecycle_state: "release_pending",
+    stage_cursor: "release",
+  });
+
+  const board = buildNorthstarBoard({
+    project,
+    issues: [snapshot],
+    historiesByIssueId: new Map(),
+    now: "2026-06-02T06:04:00.000Z",
+  });
+  const detail = buildNorthstarIssueDetail({
+    project,
+    snapshot,
+    history: [],
+    now: "2026-06-02T06:04:00.000Z",
+  });
+
+  const card = board.groups.find((group) => group.lifecycle === "release_pending")?.cards[0];
+  assert.equal(card?.nextRecommendedAction, "approve-release");
+  assert.deepEqual(detail.availableActions, [{
+    action: "release",
+    label: "Approve Release",
+    requiresConfirmation: true,
+    style: "primary",
+  }]);
+});
+
+test("releasing issue recommends reconcile and has no manual approval action", () => {
+  const snapshot = newIssueSnapshot("github:releasing", {
+    lifecycle_state: "releasing",
+    stage_cursor: "release",
+  });
+
+  const board = buildNorthstarBoard({
+    project,
+    issues: [snapshot],
+    historiesByIssueId: new Map(),
+    now: "2026-06-02T06:04:00.000Z",
+  });
+  const detail = buildNorthstarIssueDetail({
+    project,
+    snapshot,
+    history: [],
+    now: "2026-06-02T06:04:00.000Z",
+  });
+
+  const card = board.groups.find((group) => group.lifecycle === "releasing")?.cards[0];
+  assert.equal(card?.nextRecommendedAction, "reconcile");
+  assert.deepEqual(detail.availableActions, []);
+});
+
 test("effect retry for one effect remains retry-sync after success for another effect", () => {
   const snapshot = newIssueSnapshot("github:effect-target", { lifecycle_state: "verified" });
   const history: HistoryEntry[] = [

@@ -208,13 +208,13 @@ test("issue snapshots persist runtime context and history rows persist compact p
 test("active issue listing only returns active lifecycle states", async () => {
   const { store, cleanup } = await createTempStore();
   try {
-    for (const state of ["ready", "claimed", "running", "verifying", "verified", "release_pending", "exception", "completed", "cancelled", "failed", "quarantined"]) {
+    for (const state of ["ready", "claimed", "running", "verifying", "verified", "release_pending", "releasing", "exception", "completed", "cancelled", "failed", "quarantined"]) {
       store.createIssue(newIssueSnapshot(`store-active-${state}`, { lifecycle_state: state }));
     }
 
     assert.deepEqual(
       store.listActiveIssues().map((issue) => issue.lifecycle_state),
-      ["claimed", "running", "verifying", "release_pending"],
+      ["claimed", "running", "verifying", "releasing"],
     );
   } finally {
     store.close();

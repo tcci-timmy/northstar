@@ -47,7 +47,7 @@ workflow:
       on_success: verified
 
     release:
-      lifecycle_state: release_pending
+      lifecycle_state: releasing
       role: release_agent
       on_success: completed
 

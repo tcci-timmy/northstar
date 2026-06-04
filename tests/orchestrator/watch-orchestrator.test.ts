@@ -198,7 +198,7 @@ test("production orchestrator syncs Project fields at each lifecycle transition"
       "running",
       "verifying",
       "verified",
-      "release_pending",
+      "releasing",
       "completed",
     ]);
     assert.deepEqual(projectionMarkers, [
@@ -206,14 +206,14 @@ test("production orchestrator syncs Project fields at each lifecycle transition"
       "running",
       "verifying",
       "verified",
-      "release_pending",
+      "releasing",
       "completed",
     ]);
     assert.equal(byLifecycle.get("ready")?.fields?.["Northstar Lifecycle"], "ready");
     assert.equal(byLifecycle.get("running")?.fields?.Status, "In Progress");
     assert.equal(byLifecycle.get("verifying")?.fields?.Status, "In Review");
     assert.equal(byLifecycle.get("verified")?.fields?.Status, "Ready to Release");
-    assert.equal(byLifecycle.get("release_pending")?.fields?.Status, "Releasing");
+    assert.equal(byLifecycle.get("releasing")?.fields?.Status, "Releasing");
     assert.equal(byLifecycle.get("completed")?.fields?.Status, "Done");
     assert.equal(byLifecycle.get("completed")?.fields?.["PR URL"], "https://github.test/github:42/pull/1");
     assert.equal(byLifecycle.get("completed")?.fields?.["Merge SHA"], "merge-1");
@@ -225,6 +225,70 @@ test("production orchestrator syncs Project fields at each lifecycle transition"
     assert.equal(orchestrator.metrics().manual.github_project_status_mismatches, 0);
     assert.equal(orchestrator.metrics().manual.github_projection_failures_retryable, 0);
     assert.equal(orchestrator.metrics().manual.github_projection_failures_do_not_mutate_lifecycle, 0);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("manual run cycle waits for release approval instead of starting release worker", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-manual-release-approval-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const projectSyncs: Array<{ issueNumber: number; lifecycleState: string; fields?: Record<string, unknown> }> = [];
+  const observability: ProductionObservability = {
+    async trySyncIssueProgress() {
+      return { status: "success", mutates_lifecycle: false };
+    },
+    async syncProjectFields(input) {
+      projectSyncs.push(input);
+      return { status: "success", mutates_lifecycle: false };
+    },
+  };
+
+  try {
+    store.createIssue(newIssueSnapshot("github:43", {
+      lifecycle_state: "verified",
+      stage_cursor: "verification",
+      runtime_context_json: {
+        issue_packet: {
+          issue_number: "43",
+          title: "Manual release approval",
+          raw_text: "Require a human approval before release.",
+          source_url: "https://github.test/owner/repo/issues/43",
+        },
+        branch: "northstar/issue-43",
+        pr: {
+          number: 43,
+          url: "https://github.test/owner/repo/pull/43",
+          head_branch: "northstar/issue-43",
+          head_sha: "head-43",
+          base_branch: "main",
+        },
+      },
+    }));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new ThrowingDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+      observability,
+    });
+
+    const cycle = await orchestrator.runCycle({ autoRelease: false, maxStarts: 1 });
+    const snapshot = store.getIssue("github:43");
+    const history = store.listHistory("github:43");
+
+    assert.equal(cycle.effectsStarted, 0);
+    assert.equal(snapshot.lifecycle_state, "release_pending");
+    assert.equal(snapshot.runtime_context_json.stage_cursor, "release");
+    assert.equal(snapshot.runtime_context_json.owner_lease, undefined);
+    assert.equal(snapshot.runtime_context_json.child_runs?.length ?? 0, 0);
+    assert.equal(history.some((entry) => entry.event_type === "release_approval_required"), true);
+    assert.equal(projectSyncs.at(-1)?.lifecycleState, "release_pending");
+    assert.equal(projectSyncs.at(-1)?.fields?.Status, "Pending Release Approval");
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });

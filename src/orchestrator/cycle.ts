@@ -131,6 +131,53 @@ export function createProductionOrchestrator(options: {
       const issueNumber = Number((snapshot.runtime_context_json.issue_packet as { issue_number?: string } | undefined)?.issue_number ?? "0");
       const stageName = currentStageName(snapshot, workflow);
       const roleName = roleNameForStage(workflow, stageName);
+      if (stageName === releaseStageName(workflow)) {
+        await emitProgress(options.progress, {
+          event: "issue_started",
+          issue_id: snapshot.issue_id,
+          issue_number: issueNumber,
+          lifecycle_state: snapshot.lifecycle_state,
+          stage: stageName,
+          role: roleName,
+        });
+        await emitProgress(options.progress, {
+          event: "worker_started",
+          issue_id: snapshot.issue_id,
+          issue_number: issueNumber,
+          lifecycle_state: snapshot.lifecycle_state,
+          stage: stageName,
+          role: roleName,
+        });
+        const dispatch = dispatchStageRoot({
+          host: options.host,
+          workflow,
+          issueId: input.issueId,
+          stageName,
+          leaseId: `lease-${stageName}-${input.issueId}`,
+          roleOverrides: options.roleOverrides,
+        });
+        const result = claimAndStartRelease({
+          snapshot,
+          workflow,
+          roleName,
+          leaseId: dispatch.childRun.lease_id,
+          rootSessionId: dispatch.rootSessionId,
+          childRunId: dispatch.childRun.child_run_id,
+          sessionId: dispatch.childRun.session_id,
+          now: options.now(),
+          ttlSeconds: options.leaseTimeoutSeconds,
+        });
+        options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
+        await syncIssueProgress(options.observability, result.snapshot, options.now(), "Release started");
+        await syncProjectProjection(options.observability, manual, options.store, result.snapshot, workflow, options.projectId, {
+          progress: options.progress,
+        });
+        manual.manual_cli_owner_leases_claimed += 1;
+        manual.manual_cli_root_sessions_started += 1;
+        manual.manual_cli_child_runs_started += 1;
+        manual.manual_cli_releases_started += 1;
+        return result.snapshot;
+      }
       await emitProgress(options.progress, {
         event: "issue_started",
         issue_id: snapshot.issue_id,
@@ -573,7 +620,7 @@ export function createProductionOrchestrator(options: {
       const releaseRole = releaseRoleName(workflow);
 
       let result;
-      if (snapshot.lifecycle_state !== "release_pending") {
+      if (snapshot.lifecycle_state !== "releasing") {
         const releaseSessionSegment = runtimeSessionIdSegment(input.issueId, releaseRole, options.now());
         result = claimAndStartRelease({
           snapshot,
@@ -910,7 +957,7 @@ export function createProductionOrchestrator(options: {
         allIssues = options.store.listAllIssuesForTests();
       }
       const active = allIssues.filter((snapshot) =>
-        ["ready", "running", "verifying", "verified", "release_pending"].includes(snapshot.lifecycle_state)
+        ["ready", "running", "verifying", "verified", "release_pending", "releasing"].includes(snapshot.lifecycle_state)
       );
       for (const snapshot of allIssues) {
         if (terminalProjectProjectionNeeded(options.store, snapshot, options.now())) {
@@ -986,14 +1033,44 @@ export function createProductionOrchestrator(options: {
         allIssues = options.store.listAllIssuesForTests();
       }
 
+      if (!input.autoRelease) {
+        const pendingApproval = allIssues
+          .filter((snapshot) => snapshot.lifecycle_state === "verified")
+          .filter((snapshot) => recoverableBlockedByForSnapshot(snapshot).length === 0);
+        for (const snapshot of pendingApproval) {
+          const approval = applyRuntimeEvents(snapshot, workflow, [{
+            type: "release_approval_required",
+            at: options.now(),
+          }]);
+          if (approval.history.length === 0) continue;
+          options.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, approval.history, approval.snapshot);
+          await syncIssueProgress(options.observability, approval.snapshot, options.now(), "Release approval required");
+          await syncProjectProjection(options.observability, manual, options.store, approval.snapshot, workflow, options.projectId, {
+            persistSyncedMarker: true,
+            persistRetryMarker: true,
+            now: options.now(),
+            progress: options.progress,
+          });
+          progressed = true;
+        }
+        if (pendingApproval.length > 0) {
+          allIssues = options.store.listAllIssuesForTests();
+        }
+      }
+
       const activeEffects = allIssues
-        .filter((snapshot) => ["ready", "running", "verifying", "verified", "release_pending"].includes(snapshot.lifecycle_state))
+        .filter((snapshot) => ["ready", "running", "verifying", "verified", "release_pending", "releasing"].includes(snapshot.lifecycle_state))
         .filter((snapshot) =>
           recoverableBlockedByForSnapshot(snapshot).length === 0 &&
           (
             ((snapshot.lifecycle_state === "running" || snapshot.lifecycle_state === "verifying") &&
               snapshot.runtime_context_json.child_runs?.some((run) =>
                 run.role === roleNameForStage(workflow, currentStageName(snapshot, workflow)) &&
+                (run.status === "running" || run.status === "queued")
+              )) ||
+            (snapshot.lifecycle_state === "releasing" &&
+              snapshot.runtime_context_json.child_runs?.some((run) =>
+                run.role === releaseRoleName(workflow) &&
                 (run.status === "running" || run.status === "queued")
               )) ||
             ((snapshot.lifecycle_state === "verified" || snapshot.lifecycle_state === "release_pending") && input.autoRelease)
@@ -1419,7 +1496,7 @@ async function reconcileExternalCompletionsBeforeRuntimeRepair(input: {
 
   let reconciled = false;
   for (const snapshot of input.snapshots) {
-    if (!["ready", "running", "verifying", "verified", "release_pending"].includes(snapshot.lifecycle_state)) {
+    if (!["ready", "running", "verifying", "verified", "release_pending", "releasing"].includes(snapshot.lifecycle_state)) {
       continue;
     }
     const externallyCompleted = await reconcileExternalCompletionIfAvailable({
@@ -1825,7 +1902,7 @@ function unexpectedExternalMergeDiagnostic(
 } | undefined {
   const expectedStage = releaseStageName(workflow);
   if (!expectedStage) return undefined;
-  if (snapshot.lifecycle_state === "release_pending" || detectedStage === expectedStage) {
+  if (snapshot.lifecycle_state === "release_pending" || snapshot.lifecycle_state === "releasing" || detectedStage === expectedStage) {
     return undefined;
   }
   return {
@@ -2973,7 +3050,9 @@ function roleNameForStage(workflow: WorkflowDefinition, stageName: string): stri
 }
 
 function releaseStageName(workflow: WorkflowDefinition): string | undefined {
-  return Object.entries(workflow.stages).find(([, stage]) => stage.lifecycle_state === "release_pending")?.[0];
+  return Object.entries(workflow.stages).find(([, stage]) =>
+    stage.lifecycle_state === "releasing" || stage.lifecycle_state === "release_pending"
+  )?.[0];
 }
 
 function verificationStageName(workflow: WorkflowDefinition): string | undefined {
@@ -2981,8 +3060,10 @@ function verificationStageName(workflow: WorkflowDefinition): string | undefined
 }
 
 function releaseRoleName(workflow: WorkflowDefinition): string {
-  const entry = Object.entries(workflow.stages).find(([, stage]) => stage.lifecycle_state === "release_pending");
-  if (!entry) throw new Error(`Workflow ${workflow.id} has no release_pending stage`);
+  const entry = Object.entries(workflow.stages).find(([, stage]) =>
+    stage.lifecycle_state === "releasing" || stage.lifecycle_state === "release_pending"
+  );
+  if (!entry) throw new Error(`Workflow ${workflow.id} has no release stage`);
   return entry[1].role;
 }
 

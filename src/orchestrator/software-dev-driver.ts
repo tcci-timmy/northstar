@@ -1041,6 +1041,7 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
       "- Allowed status values: ready_for_verification, blocked, failed_retryable, failed_terminal.",
       "- For status blocked or failed_retryable, set retryable=true. For ready_for_verification or failed_terminal, set retryable=false.",
       "- For status ready_for_verification, include workspace_evidence proving task.workspace.worktree_path_hint is on task.workspace.branch at the PR head commit with matches_expected=true.",
+      "- For status ready_for_verification, workspace_evidence.base_source must identify the fetched remote base or managed sync workspace used to create/reuse the issue branch, such as origin/main or task.workspace.sync_worktree_path_hint, and workspace_evidence.base_commit must include that base commit SHA.",
       "Canonical implementation_result JSON example:",
       JSON.stringify({
         schema_version: "1.0",
@@ -1063,6 +1064,8 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
         evidence: [{ type: "test", value: "npm test" }],
         workspace_evidence: {
           path_checked: issueWorktreePath,
+          base_source: `origin/${input.baseBranch}`,
+          base_commit: "0000000000000000000000000000000000000000",
           expected_branch: input.branch,
           observed_branch: input.branch,
           expected_head_sha: "0000000000000000000000000000000000000000",
@@ -1091,8 +1094,10 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
       "- For status blocked or failed_retryable, set retryable=true. For completed or failed_terminal, set retryable=false.",
       "- For status completed, release.confirmed must be true and issue_update.comment_summary must be present.",
       "- For status completed, release.local_sync.synced must be true, release.local_sync.matches_remote must be true, and release.local_sync must include base_branch, local_head, and remote_head.",
+      "- For status completed, release.local_sync is the required detached managed sync workspace state. A stale or unsynced project root must not make completed fail when release.local_sync is current.",
+      "- For status completed, release.repo_root_sync.status must be synced, skipped, or failed_retryable. If status is skipped or failed_retryable, release.repo_root_sync.reason must explain why the project root was not synced.",
       "- For status completed, release.worktree_cleanup.removed must be true and release.worktree_cleanup.path must identify the removed issue worktree.",
-      "- The release worker must merge the PR into the configured base branch, sync the local base branch to the remote base branch, confirm local and remote code match, remove the issue worktree, and self-check these release fields before returning.",
+      "- The release worker must merge the PR into the configured base branch, sync the detached managed local base workspace to the remote base branch, attempt best-effort project root sync, remove the issue worktree, and self-check these release fields before returning.",
       "Canonical release_result JSON example:",
       JSON.stringify({
         schema_version: "1.0",
@@ -1112,6 +1117,10 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
             local_head: mergeSha,
             remote_head: mergeSha,
             matches_remote: true,
+          },
+          repo_root_sync: {
+            status: "skipped",
+            reason: "repo_root_dirty",
           },
           worktree_cleanup: {
             path: issueWorktreePath,

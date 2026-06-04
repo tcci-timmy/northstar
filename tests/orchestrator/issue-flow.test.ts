@@ -103,7 +103,7 @@ test("shared issue flow advances issue to completed", () => {
     ttlSeconds: 600,
   });
   snapshot = result.snapshot;
-  assert.equal(snapshot.lifecycle_state, "release_pending");
+  assert.equal(snapshot.lifecycle_state, "releasing");
   assert.equal(snapshot.runtime_context_json.stage_cursor, "release");
   assert.equal(snapshot.runtime_context_json.child_runs?.at(-1)?.child_run_id, "child-release");
 
@@ -162,6 +162,10 @@ test("release result artifact completes release stage from release child run", (
           local_head: "merge-artifact",
           remote_head: "merge-artifact",
           matches_remote: true,
+        },
+        repo_root_sync: {
+          status: "skipped",
+          reason: "repo_root_dirty",
         },
         worktree_cleanup: {
           path: ".northstar/runtime/worktrees/issue-44-release",

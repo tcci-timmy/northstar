@@ -145,6 +145,22 @@ async function checkImport({ id, specifier, importModule, okMessage, missingMess
   }
 }
 
+async function checkImports({ id, specifiers, importModule, okMessage, missingMessage, redact }) {
+  const missing = [];
+  for (const specifier of specifiers) {
+    try {
+      await importModule(specifier);
+    } catch (error) {
+      const suffix = error instanceof Error && error.message ? `: ${error.message}` : "";
+      missing.push(`${specifier}${suffix}`);
+    }
+  }
+  if (missing.length === 0) {
+    return okCheck(id, okMessage, { specifiers }, redact);
+  }
+  return problemCheck(id, "missing", `${missingMessage}: ${missing.join(", ")}`, { specifiers }, redact);
+}
+
 async function checkCommand({ id, spec, runCommand, okMessage, missingMessage, redact }) {
   const result = await runCommand(commandSpec(
     spec.command,
@@ -236,12 +252,12 @@ export async function runDoctor(options = {}) {
     checks.push(problemCheck("northstar_cli", "missing", "northstar CLI check requires package.json", {}, redact));
   }
 
-  checks.push(await checkImport({
+  checks.push(await checkImports({
     id: "sdk",
-    specifier: "@openai/codex-sdk",
+    specifiers: ["@openai/codex-sdk", "@earendil-works/pi-coding-agent"],
     importModule,
-    okMessage: "@openai/codex-sdk is available",
-    missingMessage: "@openai/codex-sdk is unavailable",
+    okMessage: "required host SDK packages are available",
+    missingMessage: "required host SDK packages are unavailable",
     redact,
   }));
 
@@ -508,8 +524,8 @@ function validateNorthstarConfig(content) {
   }
 
   const hostAdapter = configValue(parsed, "runtime.host_adapter");
-  if (hostAdapter !== "codex" && hostAdapter !== "opencode") {
-    throw new Error("runtime.host_adapter must be codex or opencode");
+  if (hostAdapter !== "codex" && hostAdapter !== "opencode" && hostAdapter !== "pi") {
+    throw new Error("runtime.host_adapter must be codex, opencode, or pi");
   }
 
   const projectEnabled = configValue(parsed, "github.project.enabled");

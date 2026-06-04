@@ -131,7 +131,7 @@ function verifierReleaseOwnedFailureRule(
 ): ExceptionPolicyRuleDefinition | undefined {
   const payload = objectValue(exception.payload);
   const releaseStage = Object.entries(workflow.stages)
-    .find(([, stage]) => stage.lifecycle_state === "release_pending")?.[0];
+    .find(([, stage]) => stage.lifecycle_state === "releasing" || stage.lifecycle_state === "release_pending")?.[0];
   if (
     releaseStage &&
     exception.source_stage === "verification" &&
@@ -161,7 +161,8 @@ function isRuntimeInvariantRetry(
 }
 
 function routesThroughWorkerDispatch(workflow: WorkflowDefinition, targetStage: string): boolean {
-  return workflow.stages[targetStage]?.lifecycle_state === "release_pending";
+  const lifecycle = workflow.stages[targetStage]?.lifecycle_state;
+  return lifecycle === "releasing" || lifecycle === "release_pending";
 }
 
 function restartsFirstStage(

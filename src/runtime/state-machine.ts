@@ -12,7 +12,7 @@ import { lifecycleStates } from "../types/control-plane.ts";
 import type { WorkflowDefinition } from "../types/workflow.ts";
 import { ArtifactValidationError, artifactRejectionHistory, validateArtifactPayload } from "./artifacts.ts";
 
-export const activeLifecycleStates = ["claimed", "running", "verifying", "release_pending"];
+export const activeLifecycleStates = ["claimed", "running", "verifying", "releasing"];
 export const terminalLifecycleStates = ["completed", "cancelled", "failed", "quarantined"];
 
 type ReleaseSyncWorktreeEvent = {
@@ -134,6 +134,7 @@ export type RuntimeEvent =
       source: "quarantine_recovery";
     }
   | { type: "gate_result"; status: "pass" | "fail_retryable" | "fail_terminal"; at: string }
+  | { type: "release_approval_required"; at: string }
   | { type: "start_release"; at: string }
   | { type: "operator_quarantine"; reason: string };
 
@@ -330,6 +331,9 @@ function applyRuntimeEvent(
     case "gate_result":
       applyGateResult(result, workflow, event);
       return;
+    case "release_approval_required":
+      requireReleaseApproval(result, workflow, event);
+      return;
     case "start_release":
       startRelease(result, workflow, event);
       return;
@@ -353,7 +357,7 @@ function claimOwnerLease(result: StateMachineResult, workflow: WorkflowDefinitio
     return;
   }
 
-  if (snapshot.lifecycle_state === "verified" && isReleaseRole(workflow, lease.role)) {
+  if ((snapshot.lifecycle_state === "verified" || snapshot.lifecycle_state === "release_pending") && isReleaseRole(workflow, lease.role)) {
     snapshot.runtime_context_json.owner_lease = lease;
     snapshot.current_session_id = lease.root_session_id;
     appendHistory(result, "owner_lease_acquired", { lease_id: lease.lease_id, role: lease.role });
@@ -543,12 +547,33 @@ function applyChildArtifact(
   const artifactKind = event.artifact_kind ?? stringValueForException(event.payload?.artifact_kind);
   if (artifactKind === "release_result" && event.payload?.status === "completed") {
     const releasePayload = objectLike(event.payload.release);
+    const mergeCommit = stringValueForException(releasePayload.merge_commit);
+    const localSync = objectLike(releasePayload.local_sync);
+    const worktreeCleanup = objectLike(releasePayload.worktree_cleanup);
     result.snapshot.runtime_context_json.release = {
       ...(result.snapshot.runtime_context_json.release ?? {}),
       confirmed: true,
-      merge_commit: releasePayload.merge_commit,
+      pr_merged: true,
+      merge_commit: mergeCommit,
+      merge_sha: mergeCommit,
+      ...(Object.keys(localSync).length > 0 ? { local_sync: localSync } : {}),
+      ...(Object.keys(worktreeCleanup).length > 0 ? { worktree_cleanup: worktreeCleanup } : {}),
       issue_update: objectLike(event.payload.issue_update),
     };
+    result.snapshot.lifecycle_state = "completed";
+    normalizeTerminalRuntime(result.snapshot);
+    appendHistory(result, "child_artifact_received", {
+      ...(event.payload ?? {}),
+      child_run_id: event.child_run_id,
+      status: artifactStatusFromChildEvent(event),
+      child_status: event.status,
+      artifact_history_id: event.artifact_history_id,
+      ...(event.artifact_kind === undefined ? {} : { artifact_kind: event.artifact_kind }),
+      ...(event.schema_version === undefined ? {} : { schema_version: event.schema_version }),
+      ...(event.role === undefined ? {} : { role: event.role }),
+      ...(event.summary === undefined ? {} : { summary: event.summary }),
+    });
+    return;
   }
 
   const stage = currentStage(result.snapshot, workflow);
@@ -1053,7 +1078,7 @@ function operatorResumeTargetStage(
 
   if (
     exception.artifact_kind === "release_result" ||
-    workflow.stages[sourceStage]?.lifecycle_state === "release_pending"
+    workflow.stages[sourceStage]?.lifecycle_state === "releasing"
   ) {
     return sourceStage;
   }
@@ -1133,8 +1158,8 @@ function startRelease(
   _event: Extract<RuntimeEvent, { type: "start_release" }>,
 ): void {
   const lease = result.snapshot.runtime_context_json.owner_lease;
-  if (result.snapshot.lifecycle_state !== "verified") {
-    addMessage(result, "release_requires_verified", "Release can only start from verified.");
+  if (result.snapshot.lifecycle_state !== "verified" && result.snapshot.lifecycle_state !== "release_pending") {
+    addMessage(result, "release_requires_verified", "Release can only start from verified or release_pending.");
     return;
   }
   if (!lease || !isReleaseRole(workflow, lease.role)) {
@@ -1149,8 +1174,27 @@ function startRelease(
   }
 
   result.snapshot.runtime_context_json.stage_cursor = stageName;
-  result.snapshot.lifecycle_state = "release_pending";
+  result.snapshot.lifecycle_state = "releasing";
   appendHistory(result, "release_started", { lease_id: lease.lease_id, root_session_id: lease.root_session_id });
+}
+
+function requireReleaseApproval(
+  result: StateMachineResult,
+  workflow: WorkflowDefinition,
+  _event: Extract<RuntimeEvent, { type: "release_approval_required" }>,
+): void {
+  if (result.snapshot.lifecycle_state !== "verified") {
+    addMessage(result, "release_approval_requires_verified", "Release approval can only be required after verification.");
+    return;
+  }
+  const stageName = releaseStageName(workflow);
+  if (!stageName) {
+    addMessage(result, "release_stage_missing", "Workflow does not define a release stage.");
+    return;
+  }
+  result.snapshot.runtime_context_json.stage_cursor = stageName;
+  result.snapshot.lifecycle_state = "release_pending";
+  appendHistory(result, "release_approval_required", { target_stage: stageName });
 }
 
 function currentStage(snapshot: IssueSnapshot, workflow: WorkflowDefinition) {
@@ -1169,11 +1213,13 @@ function verificationStageName(workflow: WorkflowDefinition): string | undefined
 
 function releaseStageName(workflow: WorkflowDefinition): string | undefined {
   return Object.entries(workflow.stages)
-    .find(([, stage]) => stage.lifecycle_state === "release_pending")?.[0];
+    .find(([, stage]) => stage.lifecycle_state === "releasing")?.[0];
 }
 
 function isReleaseRole(workflow: WorkflowDefinition, role: string): boolean {
-  return Object.values(workflow.stages).some((stage) => stage.lifecycle_state === "release_pending" && stage.role === role);
+  return Object.values(workflow.stages).some((stage) =>
+    stage.lifecycle_state === "releasing" && stage.role === role
+  );
 }
 
 function childTarget(stage: ReturnType<typeof currentStage>, status: string): string | undefined {

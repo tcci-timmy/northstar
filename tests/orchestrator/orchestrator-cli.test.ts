@@ -538,7 +538,7 @@ test("resumeIssue restarts release-quarantined merged issue at release stage", a
     });
     const snapshot = store.getIssue("github:305");
 
-    assert.equal(snapshot.lifecycle_state, "release_pending");
+    assert.equal(snapshot.lifecycle_state, "releasing");
     assert.equal(snapshot.runtime_context_json.stage_cursor, "release");
     assert.equal(snapshot.runtime_context_json.owner_lease?.role, "release_agent");
     assert.equal(snapshot.runtime_context_json.child_runs?.at(-1)?.role, "release_agent");
@@ -551,7 +551,7 @@ test("resumeIssue restarts release-quarantined merged issue at release stage", a
         worktree_cleanup_path: ".northstar/runtime/worktrees/issue-305",
       },
     });
-    assert.equal(resumed.target_lifecycle, "release_pending");
+    assert.equal(resumed.target_lifecycle, "releasing");
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });

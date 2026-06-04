@@ -152,7 +152,7 @@ function repairAttemptCount(exception: unknown, reasonCode: string, previousStag
 }
 
 function lifecycleAfterOwnershipRelease(previousLifecycle: LifecycleState): LifecycleState {
-  if (["claimed", "running", "verifying", "release_pending"].includes(previousLifecycle)) {
+  if (["claimed", "running", "verifying", "releasing"].includes(previousLifecycle)) {
     return "exception";
   }
   return "ready";
@@ -235,7 +235,10 @@ function backfillChildRootSessionBindings(snapshot: IssueSnapshot, history: Hist
 
 function hasConfirmedMerge(snapshot: IssueSnapshot): boolean {
   const release = snapshot.runtime_context_json.release;
-  return typeof release === "object" && release !== null && (release as Record<string, unknown>).pr_merged === true;
+  if (typeof release !== "object" || release === null) return false;
+  const record = release as Record<string, unknown>;
+  return record.pr_merged === true ||
+    (record.confirmed === true && typeof record.merge_commit === "string" && record.merge_commit.length > 0);
 }
 
 function adminAction(action: string, extra: Record<string, unknown> = {}): HistoryEntry {

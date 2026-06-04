@@ -123,12 +123,12 @@ export class SqliteControlPlaneStore {
     return this.db.prepare(`
       SELECT snapshot_json
       FROM issues
-      WHERE lifecycle_state IN ('claimed', 'running', 'verifying', 'release_pending')
+      WHERE lifecycle_state IN ('claimed', 'running', 'verifying', 'releasing')
       ORDER BY CASE lifecycle_state
         WHEN 'claimed' THEN 1
         WHEN 'running' THEN 2
         WHEN 'verifying' THEN 3
-        WHEN 'release_pending' THEN 4
+        WHEN 'releasing' THEN 4
       END, id
     `).all().map((row) => JSON.parse(row.snapshot_json as string) as IssueSnapshot);
   }

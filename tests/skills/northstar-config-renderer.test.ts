@@ -42,6 +42,7 @@ test("northstar config renderer creates draft content and does not write by defa
     assert.match(draft.content, /allow_gh_token_fallback: true/);
     assert.match(draft.content, /codex:\n      mode: sdk_default/);
     assert.match(draft.content, /opencode:\n      mode: sdk_default/);
+    assert.match(draft.content, /pi:\n      mode: sdk_default/);
     assert.match(draft.content, /github_sync_blocks_lifecycle: false/);
     assert.match(draft.content, /quarantine_requires_operator: true/);
     assert.equal(draft.skill_bootstrap_config_draft_created, 1);

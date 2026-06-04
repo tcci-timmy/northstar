@@ -6,6 +6,12 @@ export const northstarWizardPhases = ["plan", "setup", "execute", "monitor", "re
 export type NorthstarWizardPhase = typeof northstarWizardPhases[number];
 
 export type OperatorActionName = "intake" | "start" | "reconcile" | "release" | "repair-runtime" | "retry-sync" | "resume" | "inspect";
+export interface NorthstarOperatorActionDescriptor {
+  action: OperatorActionName;
+  label: string;
+  requiresConfirmation: boolean;
+  style: "primary" | "secondary" | "danger";
+}
 export type WizardActionName =
   | "select_phase"
   | "generate_command_plan"
@@ -84,6 +90,7 @@ export interface NorthstarIssueDetail {
   timeline: NorthstarRunEvent[];
   sessionLinks: NorthstarSessionLink[];
   acceptedArtifacts: NorthstarArtifactSummary[];
+  availableActions: NorthstarOperatorActionDescriptor[];
 }
 
 export interface NorthstarRunEvent {

@@ -103,7 +103,7 @@ workflow:
       on_fail_retryable: collect_data
       on_fail_terminal: failed
     send_email:
-      lifecycle_state: release_pending
+      lifecycle_state: releasing
       role: mailer
       on_success: completed
       on_blocked_transient: verified

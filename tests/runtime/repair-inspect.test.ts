@@ -176,7 +176,7 @@ test("vocab1 issue 35 style repair does not oscillate over three cycles", () => 
 
 test("vocab1 issue 64 style release/local-sync failure preserves completed", () => {
   const repaired = repairSnapshot(newIssueSnapshot("repair-64", {
-    lifecycle_state: "release_pending",
+    lifecycle_state: "releasing",
     owner_lease: { ...lease, role: "release_worker" },
     runtime_context_json: {
       release: { pr_merged: true },
@@ -239,7 +239,7 @@ test("repair releases running issue with wrong stage child and marks stale child
 
 test("repair releases stale release owner into exception for policy-driven retry", () => {
   const repaired = repairSnapshot(newIssueSnapshot("repair-release-owner-1", {
-    lifecycle_state: "release_pending",
+    lifecycle_state: "releasing",
     current_session_id: "root-release",
     owner_lease: {
       ...lease,
@@ -268,9 +268,19 @@ test("repair releases stale release owner into exception for policy-driven retry
   assert.equal(repaired.snapshot.runtime_context_json.child_runs?.[0]?.status, "lost");
 });
 
+test("repair leaves manual release approval pending without runtime ownership", () => {
+  const repaired = repairSnapshot(newIssueSnapshot("repair-release-pending-manual-1", {
+    lifecycle_state: "release_pending",
+    stage_cursor: "release",
+  }), now, workflow);
+
+  assert.equal(repaired.snapshot.lifecycle_state, "release_pending");
+  assert.deepEqual(repaired.history, []);
+});
+
 test("repair starts a fresh runtime invariant attempt after unrelated resolved exception", () => {
   const repaired = repairSnapshot(newIssueSnapshot("repair-release-owner-after-verifier-1", {
-    lifecycle_state: "release_pending",
+    lifecycle_state: "releasing",
     current_session_id: "root-release",
     owner_lease: {
       ...lease,

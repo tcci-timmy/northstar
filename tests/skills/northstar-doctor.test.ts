@@ -115,7 +115,7 @@ test("northstar skill doctor reports platform, node sqlite, git, gh, northstar C
     arch: "x64",
     nodeVersion: "v24.0.0",
     importModule: async (specifier: string) => {
-      assert.ok(["node:sqlite", "@openai/codex-sdk"].includes(specifier));
+      assert.ok(["node:sqlite", "@openai/codex-sdk", "@earendil-works/pi-coding-agent"].includes(specifier));
       return {};
     },
     fileExists: async (path: string) => path === "/repo/package.json",

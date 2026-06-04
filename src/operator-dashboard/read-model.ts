@@ -8,6 +8,7 @@ import type {
   NorthstarBoard,
   NorthstarBoardCard,
   NorthstarIssueDetail,
+  NorthstarOperatorActionDescriptor,
   NorthstarProjectSummary,
   NorthstarRunEvent,
   NorthstarSessionLink,
@@ -48,6 +49,7 @@ export function buildNorthstarIssueDetail(input: NorthstarIssueDetailReadInput):
     timeline: input.history.map(runEventForHistory),
     sessionLinks: sessionLinksForSnapshot(input.snapshot),
     acceptedArtifacts: acceptedArtifactsForHistory(input.history),
+    availableActions: availableActionsForSnapshot(input.snapshot, input.history),
   };
 }
 
@@ -95,10 +97,24 @@ function nextRecommendedAction(lifecycle: LifecycleState, history: HistoryEntry[
   if (lifecycle === "quarantined") return "resume";
   if (latestRetryableProjectionStatus(projectionSync) || latestRetryableEffectStatus(history)) return "retry-sync";
   if (lifecycle === "ready") return "start";
-  if (lifecycle === "claimed" || lifecycle === "running" || lifecycle === "verifying") return "reconcile";
-  if (lifecycle === "verified" || lifecycle === "release_pending") return "release";
+  if (lifecycle === "claimed" || lifecycle === "running" || lifecycle === "verifying" || lifecycle === "releasing") return "reconcile";
+  if (lifecycle === "release_pending") return "approve-release";
+  if (lifecycle === "verified") return "release";
   if (lifecycle === "failed") return "inspect";
   return "inspect";
+}
+
+function availableActionsForSnapshot(snapshot: IssueSnapshot, history: HistoryEntry[]): NorthstarOperatorActionDescriptor[] {
+  const recommendation = nextRecommendedAction(snapshot.lifecycle_state, history, snapshot.runtime_context_json.projection_sync ?? []);
+  if (recommendation === "approve-release") {
+    return [{
+      action: "release",
+      label: "Approve Release",
+      requiresConfirmation: true,
+      style: "primary",
+    }];
+  }
+  return [];
 }
 
 function latestRetryableProjectionStatus(projectionSync: Array<Record<string, unknown>>): boolean {

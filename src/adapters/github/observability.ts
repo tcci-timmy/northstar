@@ -188,6 +188,7 @@ export const stateLabel: Record<string, string> = {
   verifying: "northstar:verifying",
   verified: "northstar:verified",
   release_pending: "northstar:release-pending",
+  releasing: "northstar:releasing",
   completed: "northstar:completed",
   quarantined: "northstar:quarantined",
   failed: "northstar:failed",

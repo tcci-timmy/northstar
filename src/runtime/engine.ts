@@ -102,7 +102,7 @@ export function runWorkflowToIdle(workflow: WorkflowDefinition): IssueSnapshot {
     }
 
     const stage = workflow.stages[stageName];
-    if (!stage || snapshot.lifecycle_state === "completed" || snapshot.lifecycle_state === "release_pending") {
+    if (!stage || snapshot.lifecycle_state === "completed" || snapshot.lifecycle_state === "release_pending" || snapshot.lifecycle_state === "releasing") {
       return snapshot;
     }
 

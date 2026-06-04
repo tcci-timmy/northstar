@@ -157,6 +157,9 @@ export function validateArtifactPayload(value: unknown, workflow?: WorkflowDefin
     requireString(record.self_check_summary, "self_check_summary");
     requireArray(record.evidence, "evidence");
     requireMatchingWorkspaceEvidence(record.workspace_evidence, "workspace_evidence");
+    const workspaceEvidence = objectValue(record.workspace_evidence, "workspace_evidence");
+    requireString(workspaceEvidence.base_source, "workspace_evidence.base_source");
+    requireString(workspaceEvidence.base_commit, "workspace_evidence.base_commit");
   }
 
   if (artifact_kind === "verification_result" && normalized.status === "pass") {
@@ -253,6 +256,28 @@ export function validateArtifactPayload(value: unknown, workflow?: WorkflowDefin
         "release.local_sync.matches_remote",
         "release completed requires release.local_sync.matches_remote=true",
       );
+    }
+    const repoRootSync = objectValue(release.repo_root_sync, "release.repo_root_sync");
+    const repoRootSyncStatus = stringValue(repoRootSync.status, "release.repo_root_sync.status");
+    if (!["synced", "skipped", "failed_retryable"].includes(repoRootSyncStatus)) {
+      throw new ArtifactValidationError(
+        "ARTIFACT_FIELD_TYPE",
+        "release.repo_root_sync.status",
+        "release.repo_root_sync.status must be synced, skipped, or failed_retryable",
+      );
+    }
+    if (repoRootSyncStatus === "synced") {
+      requireString(repoRootSync.local_head, "release.repo_root_sync.local_head");
+      requireString(repoRootSync.remote_head, "release.repo_root_sync.remote_head");
+      if (booleanValue(repoRootSync.matches_remote, "release.repo_root_sync.matches_remote") !== true) {
+        throw new ArtifactValidationError(
+          "ARTIFACT_MERGE_NOT_CONFIRMED",
+          "release.repo_root_sync.matches_remote",
+          "release completed requires release.repo_root_sync.matches_remote=true when status=synced",
+        );
+      }
+    } else {
+      requireString(repoRootSync.reason, "release.repo_root_sync.reason");
     }
     const worktreeCleanup = objectValue(release.worktree_cleanup, "release.worktree_cleanup");
     requireString(worktreeCleanup.path, "release.worktree_cleanup.path");

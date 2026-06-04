@@ -47,7 +47,7 @@ const allowedOperatorActions = new Set<OperatorActionName>([
   "inspect",
 ]);
 
-const activeLifecycleStates = new Set<LifecycleState>(["claimed", "running", "verifying", "release_pending"]);
+const activeLifecycleStates = new Set<LifecycleState>(["claimed", "running", "verifying", "releasing"]);
 
 export function createNorthstarLocalApi(input: { configPath: string; now?: () => string }): NorthstarLocalApi {
   const now = input.now ?? (() => new Date().toISOString());
