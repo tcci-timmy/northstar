@@ -38,6 +38,8 @@ export interface SoftwareDevAgentTask {
     implementation_worker_must_create_branch: true;
     implementation_worker_owns_commit_push_pr: true;
     release_worker_owns_merge: true;
+    release_worker_owns_local_base_branch_sync: true;
+    release_worker_owns_worktree_cleanup: true;
     northstar_will_not_run_git: true;
     northstar_will_not_commit_or_push: true;
     northstar_will_not_create_or_merge_pr: true;
@@ -84,6 +86,8 @@ export function buildSoftwareDevAgentTask(input: {
       implementation_worker_must_create_branch: true,
       implementation_worker_owns_commit_push_pr: true,
       release_worker_owns_merge: true,
+      release_worker_owns_local_base_branch_sync: true,
+      release_worker_owns_worktree_cleanup: true,
       northstar_will_not_run_git: true,
       northstar_will_not_commit_or_push: true,
       northstar_will_not_create_or_merge_pr: true,
@@ -118,8 +122,10 @@ function gitOwnershipInstructions(task: SoftwareDevAgentTask): string[] {
   }
   if (task.task_kind === "release") {
     return [
-      "The release worker subagent owns release git operations, including verifying PR state, merging the pull request, and reporting the merge commit.",
-      "Northstar will not run git, push, merge, or clean up branches on behalf of the release worker.",
+      "The release worker subagent owns release git operations, including verifying PR state, merging the pull request into task.repo.base_branch, syncing the local base branch to the remote base branch, removing the issue worktree, and reporting the merge commit.",
+      "After merge, sync the local base branch to the remote base branch and confirm local code matches remote code at the merge commit.",
+      "After local/remote sync is confirmed, remove the issue worktree at task.workspace.worktree_path_hint.",
+      "Northstar will not run git, push, merge, sync local code, or remove worktrees on behalf of the release worker.",
     ];
   }
   return [

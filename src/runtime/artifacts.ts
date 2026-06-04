@@ -213,6 +213,33 @@ export function validateArtifactPayload(value: unknown, workflow?: WorkflowDefin
       );
     }
     requireString(release.merge_commit, "release.merge_commit");
+    const localSync = objectValue(release.local_sync, "release.local_sync");
+    requireString(localSync.base_branch, "release.local_sync.base_branch");
+    if (booleanValue(localSync.synced, "release.local_sync.synced") !== true) {
+      throw new ArtifactValidationError(
+        "ARTIFACT_MERGE_NOT_CONFIRMED",
+        "release.local_sync.synced",
+        "release completed requires release.local_sync.synced=true",
+      );
+    }
+    requireString(localSync.local_head, "release.local_sync.local_head");
+    requireString(localSync.remote_head, "release.local_sync.remote_head");
+    if (booleanValue(localSync.matches_remote, "release.local_sync.matches_remote") !== true) {
+      throw new ArtifactValidationError(
+        "ARTIFACT_MERGE_NOT_CONFIRMED",
+        "release.local_sync.matches_remote",
+        "release completed requires release.local_sync.matches_remote=true",
+      );
+    }
+    const worktreeCleanup = objectValue(release.worktree_cleanup, "release.worktree_cleanup");
+    requireString(worktreeCleanup.path, "release.worktree_cleanup.path");
+    if (booleanValue(worktreeCleanup.removed, "release.worktree_cleanup.removed") !== true) {
+      throw new ArtifactValidationError(
+        "ARTIFACT_MERGE_NOT_CONFIRMED",
+        "release.worktree_cleanup.removed",
+        "release completed requires release.worktree_cleanup.removed=true",
+      );
+    }
     const issueUpdate = objectValue(record.issue_update, "issue_update");
     requireString(issueUpdate.comment_summary, "issue_update.comment_summary");
     requireArray(record.evidence, "evidence");

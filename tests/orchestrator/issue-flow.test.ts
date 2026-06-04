@@ -156,11 +156,26 @@ test("release result artifact completes release stage from release child run", (
       release: {
         confirmed: true,
         merge_commit: "merge-artifact",
+        local_sync: {
+          base_branch: "main",
+          synced: true,
+          local_head: "merge-artifact",
+          remote_head: "merge-artifact",
+          matches_remote: true,
+        },
+        worktree_cleanup: {
+          path: ".northstar/runtime/worktrees/issue-44-release",
+          removed: true,
+        },
       },
       issue_update: {
         comment_summary: "Released via PR #44.",
       },
-      evidence: [{ type: "merge_commit", value: "merge-artifact" }],
+      evidence: [
+        { type: "merge_commit", value: "merge-artifact" },
+        { type: "local_remote_sync", value: "main at merge-artifact" },
+        { type: "worktree_cleanup", value: "removed .northstar/runtime/worktrees/issue-44-release" },
+      ],
     },
   });
 

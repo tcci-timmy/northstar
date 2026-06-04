@@ -67,14 +67,32 @@ const RELEASE_ARTIFACT = {
   role: "release_agent",
   observed_at: "2026-06-03T00:00:00.000Z",
   summary: "release completed",
-  release: { confirmed: true, merge_commit: "merge-sha-17" },
+  release: {
+    confirmed: true,
+    merge_commit: "merge-sha-17",
+    local_sync: {
+      base_branch: "main",
+      synced: true,
+      local_head: "merge-sha-17",
+      remote_head: "merge-sha-17",
+      matches_remote: true,
+    },
+    worktree_cleanup: {
+      path: ".northstar/runtime/worktrees/issue-7-template-issue",
+      removed: true,
+    },
+  },
   issue_update: {
     comment_summary: "Released in PR #17",
     close_issue: true,
     labels_to_add: ["northstar:released"],
     labels_to_remove: ["northstar:ready"],
   },
-  evidence: [{ type: "merge_commit", value: "merge-sha-17" }],
+  evidence: [
+    { type: "merge_commit", value: "merge-sha-17" },
+    { type: "local_remote_sync", value: "main at merge-sha-17" },
+    { type: "worktree_cleanup", value: "removed .northstar/runtime/worktrees/issue-7-template-issue" },
+  ],
 };
 
 test("software-dev prompt uses workflow template and issue/worktree context", () => {
@@ -242,6 +260,13 @@ test("software-dev driver delegates git operations to implementation and release
     releaseMetadata: { prNumber: pr.prNumber },
   });
   assert.match(worker.releasePrompt, /release worker subagent owns release git operations/i);
+  assert.match(worker.releasePrompt, /merge the PR/);
+  assert.match(worker.releasePrompt, /sync the local base branch to the remote base branch/i);
+  assert.match(worker.releasePrompt, /remove the issue worktree/i);
+  assert.match(worker.releasePrompt, /"release_worker_owns_local_base_branch_sync": true/);
+  assert.match(worker.releasePrompt, /"release_worker_owns_worktree_cleanup": true/);
+  assert.match(worker.releasePrompt, /release\.local_sync\.synced must be true/);
+  assert.match(worker.releasePrompt, /release\.worktree_cleanup\.removed must be true/);
   assert.match(worker.releasePrompt, /self-check that artifact_kind, issue_number, and role exactly match/);
   assert.match(worker.releasePrompt, /Canonical release_result JSON example:/);
   assert.equal(release.confirmed, true);

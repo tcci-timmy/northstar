@@ -196,9 +196,27 @@ function agentOwnedFakeWorker(kind: "codex" | "opencode" | "pi"): SoftwareDevWor
     role: "release_agent",
     observed_at: "2026-06-03T00:00:00.000Z",
     summary: "release completed",
-    release: { confirmed: true, merge_commit: "merge-sha-1" },
+    release: {
+      confirmed: true,
+      merge_commit: "merge-sha-1",
+      local_sync: {
+        base_branch: "main",
+        synced: true,
+        local_head: "merge-sha-1",
+        remote_head: "merge-sha-1",
+        matches_remote: true,
+      },
+      worktree_cleanup: {
+        path: ".northstar/runtime/worktrees/issue-1-production",
+        removed: true,
+      },
+    },
     issue_update: { comment_summary: "Released", close_issue: true, labels_to_add: ["northstar:released"], labels_to_remove: ["northstar:ready"] },
-    evidence: [{ type: "merge_commit", value: "merge-sha-1" }],
+    evidence: [
+      { type: "merge_commit", value: "merge-sha-1" },
+      { type: "local_remote_sync", value: "main at merge-sha-1" },
+      { type: "worktree_cleanup", value: "removed .northstar/runtime/worktrees/issue-1-production" },
+    ],
   });
   return {
     kind,

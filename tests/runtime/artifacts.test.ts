@@ -223,8 +223,23 @@ test("release_result completed requires confirmed release and issue update", () 
       type: "github_pr_merge",
       merge_commit: "def456",
       released_at: "2026-06-03T13:00:00.000Z",
+      local_sync: {
+        base_branch: "main",
+        synced: true,
+        local_head: "def456",
+        remote_head: "def456",
+        matches_remote: true,
+      },
+      worktree_cleanup: {
+        path: ".northstar/runtime/worktrees/issue-123-add-todo-filter",
+        removed: true,
+      },
     },
-    evidence: [{ type: "merge_commit", value: "def456" }],
+    evidence: [
+      { type: "merge_commit", value: "def456" },
+      { type: "local_remote_sync", value: "main at def456" },
+      { type: "worktree_cleanup", value: "removed .northstar/runtime/worktrees/issue-123-add-todo-filter" },
+    ],
     issue_update: {
       comment_summary: "Released via PR #456.",
       close_issue: true,
@@ -235,6 +250,94 @@ test("release_result completed requires confirmed release and issue update", () 
 
   assert.equal(artifact.artifact_kind, "release_result");
   assert.equal(artifact.status, "completed");
+});
+
+test("release_result completed requires local sync and worktree cleanup evidence", () => {
+  const completedRelease = {
+    schema_version: "1.0",
+    artifact_kind: "release_result",
+    status: "completed",
+    retryable: false,
+    issue_number: 123,
+    role: "release_agent",
+    observed_at: "2026-06-03T13:00:00.000Z",
+    summary: "PR #456 was merged successfully.",
+    release: {
+      confirmed: true,
+      merge_commit: "def456",
+      local_sync: {
+        base_branch: "main",
+        synced: true,
+        local_head: "def456",
+        remote_head: "def456",
+        matches_remote: true,
+      },
+      worktree_cleanup: {
+        path: ".northstar/runtime/worktrees/issue-123-add-todo-filter",
+        removed: true,
+      },
+    },
+    evidence: [
+      { type: "merge_commit", value: "def456" },
+      { type: "local_remote_sync", value: "main at def456" },
+      { type: "worktree_cleanup", value: "removed .northstar/runtime/worktrees/issue-123-add-todo-filter" },
+    ],
+    issue_update: {
+      comment_summary: "Released via PR #456.",
+    },
+  };
+
+  assert.throws(
+    () => validateArtifactPayload({
+      ...completedRelease,
+      release: {
+        confirmed: true,
+        merge_commit: "def456",
+        worktree_cleanup: completedRelease.release.worktree_cleanup,
+      },
+    }),
+    /ARTIFACT_MISSING_FIELD at release.local_sync/,
+  );
+
+  assert.throws(
+    () => validateArtifactPayload({
+      ...completedRelease,
+      release: {
+        ...completedRelease.release,
+        local_sync: {
+          ...completedRelease.release.local_sync,
+          matches_remote: false,
+        },
+      },
+    }),
+    /ARTIFACT_MERGE_NOT_CONFIRMED at release.local_sync.matches_remote/,
+  );
+
+  assert.throws(
+    () => validateArtifactPayload({
+      ...completedRelease,
+      release: {
+        confirmed: true,
+        merge_commit: "def456",
+        local_sync: completedRelease.release.local_sync,
+      },
+    }),
+    /ARTIFACT_MISSING_FIELD at release.worktree_cleanup/,
+  );
+
+  assert.throws(
+    () => validateArtifactPayload({
+      ...completedRelease,
+      release: {
+        ...completedRelease.release,
+        worktree_cleanup: {
+          ...completedRelease.release.worktree_cleanup,
+          removed: false,
+        },
+      },
+    }),
+    /ARTIFACT_MERGE_NOT_CONFIRMED at release.worktree_cleanup.removed/,
+  );
 });
 
 test("artifact validators reject invalid payloads with stable codes", () => {
@@ -291,7 +394,21 @@ test("artifact validators enforce verification recommendation, release confirmat
       role: "release_agent",
       observed_at: "2026-06-03T13:00:00.000Z",
       summary: "Release attempted.",
-      release: { confirmed: false, merge_commit: "def456" },
+      release: {
+        confirmed: false,
+        merge_commit: "def456",
+        local_sync: {
+          base_branch: "main",
+          synced: true,
+          local_head: "def456",
+          remote_head: "def456",
+          matches_remote: true,
+        },
+        worktree_cleanup: {
+          path: ".northstar/runtime/worktrees/issue-123-add-todo-filter",
+          removed: true,
+        },
+      },
       evidence: [{ type: "merge_commit", value: "def456" }],
       issue_update: { comment_summary: "Release blocked" },
     }),

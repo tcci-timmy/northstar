@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  buildSoftwareDevAgentPrompt,
   buildSoftwareDevAgentTask,
   parseSoftwareDevAgentResult,
 } from "../../src/orchestrator/software-dev-contract.ts";
@@ -37,9 +38,48 @@ test("builds implementation task envelope with agent-owned git boundary", () => 
   assert.equal(task.policy.implementation_worker_must_create_branch, true);
   assert.equal(task.policy.implementation_worker_owns_commit_push_pr, true);
   assert.equal(task.policy.release_worker_owns_merge, true);
+  assert.equal(task.policy.release_worker_owns_local_base_branch_sync, true);
+  assert.equal(task.policy.release_worker_owns_worktree_cleanup, true);
   assert.equal(task.policy.northstar_will_not_run_git, true);
   assert.equal(task.workspace.branch, "northstar/123");
   assert.equal(task.expected_output.artifact_kind, "implementation_result");
+});
+
+test("release prompt requires release worker to sync local code and remove issue worktree", () => {
+  const task = buildSoftwareDevAgentTask({
+    taskKind: "release",
+    runId: "northstar-production",
+    issueId: "github:123",
+    stage: "release",
+    attempt: 1,
+    repo: {
+      provider: "github",
+      name: "owner/repo",
+      url: "https://github.com/owner/repo",
+      base_branch: "main",
+    },
+    workspace: {
+      workspace_uri: "agent-owned://codex/northstar-production/issue-123-add-todo-filter",
+      branch: "northstar/123",
+      worktree_path_hint: ".northstar/runtime/worktrees/issue-123-add-todo-filter",
+    },
+    issue: {
+      number: 123,
+      title: "Add todo filter",
+      body: "Acceptance criteria",
+      url: "https://github.com/owner/repo/issues/123",
+    },
+    expectedArtifactKind: "release_result",
+  });
+
+  const prompt = buildSoftwareDevAgentPrompt(task);
+
+  assert.match(prompt, /release worker subagent owns release git operations/i);
+  assert.match(prompt, /merging the pull request into task\.repo\.base_branch/i);
+  assert.match(prompt, /syncing the local base branch to the remote base branch/i);
+  assert.match(prompt, /removing the issue worktree/i);
+  assert.match(prompt, /"release_worker_owns_local_base_branch_sync": true/);
+  assert.match(prompt, /"release_worker_owns_worktree_cleanup": true/);
 });
 
 test("parses exact JSON agent result and rejects markdown", () => {

@@ -940,6 +940,8 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
   const issueNumber = input.context.issue.number;
   const prNumber = input.artifactMetadata?.prNumber ?? prNumberFromRuntimeContext(input.context.runtimeContext) ?? 1;
   const mergeSha = input.artifactMetadata?.mergeSha ?? "0000000000000000000000000000000000000000";
+  const baseBranch = input.artifactMetadata?.baseBranch ?? "main";
+  const issueWorktreePath = `.northstar/runtime/worktrees/${issueSlug(issueNumber, input.context.issue.title)}`;
 
   if (expectedArtifactFields.includes("browser_evidence")) {
     return [
@@ -1023,6 +1025,9 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
       "- Allowed status values: completed, blocked, failed_retryable, failed_terminal.",
       "- For status blocked or failed_retryable, set retryable=true. For completed or failed_terminal, set retryable=false.",
       "- For status completed, release.confirmed must be true and issue_update.comment_summary must be present.",
+      "- For status completed, release.local_sync.synced must be true, release.local_sync.matches_remote must be true, and release.local_sync must include base_branch, local_head, and remote_head.",
+      "- For status completed, release.worktree_cleanup.removed must be true and release.worktree_cleanup.path must identify the removed issue worktree.",
+      "- The release worker must merge the PR into the configured base branch, sync the local base branch to the remote base branch, confirm local and remote code match, remove the issue worktree, and self-check these release fields before returning.",
       "Canonical release_result JSON example:",
       JSON.stringify({
         schema_version: "1.0",
@@ -1036,6 +1041,17 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
         release: {
           confirmed: true,
           merge_commit: mergeSha,
+          local_sync: {
+            base_branch: baseBranch,
+            synced: true,
+            local_head: mergeSha,
+            remote_head: mergeSha,
+            matches_remote: true,
+          },
+          worktree_cleanup: {
+            path: issueWorktreePath,
+            removed: true,
+          },
         },
         issue_update: {
           comment_summary: `Released via PR #${prNumber}.`,
@@ -1043,7 +1059,11 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
           labels_to_add: ["northstar:released"],
           labels_to_remove: ["northstar:ready"],
         },
-        evidence: [{ type: "merge_commit", value: mergeSha }],
+        evidence: [
+          { type: "merge_commit", value: mergeSha },
+          { type: "local_remote_sync", value: `${baseBranch} at ${mergeSha}` },
+          { type: "worktree_cleanup", value: `removed ${issueWorktreePath}` },
+        ],
       }, null, 2),
     ];
   }
