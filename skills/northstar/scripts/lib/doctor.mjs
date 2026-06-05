@@ -1,10 +1,11 @@
 import { access, readFile as defaultReadFile } from "node:fs/promises";
 import path from "node:path";
 import { commandSpec, runCommand as defaultRunCommand } from "./platform.mjs";
+import { northstarProjectViews } from "./project-viewer.mjs";
 
 const TOKEN_PATTERN = /\b(?:gh[opsu]_[A-Za-z0-9_-]+|github_pat_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]+)/g;
 const SENSITIVE_ENV_KEY_PATTERN = /(?:TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY|PRIVATE_KEY)/i;
-const PROJECT_VIEWER_QUERY = "query($projectId: ID!) { node(id: $projectId) { ... on ProjectV2 { id title } } }";
+const PROJECT_VIEWER_QUERY = "query($projectId: ID!) { node(id: $projectId) { ... on ProjectV2 { id title views(first: 20) { nodes { name layout } } } } }";
 const REQUIRED_CONFIG_FIELDS = Object.freeze([
   "schema_version",
   "project.name",
@@ -457,10 +458,29 @@ async function checkGitHubProject({ config, credentialOk, runCommand, redact }) 
       `projectId=${config.projectId}`,
     ],
   ));
-  if (result.exitCode === 0 && projectGraphqlResponseContainsProject(result.stdout, config.projectId)) {
+  const projectCheck = projectGraphqlResponseProjectCheck(result.stdout, config.projectId);
+  if (result.exitCode === 0 && projectCheck.ok) {
     return okCheck("github_project", "GitHub Project viewer is accessible", {
       githubRepo: config.githubRepo,
       projectId: config.projectId,
+    }, redact);
+  }
+
+  if (result.exitCode === 0 && projectCheck.exists && projectCheck.missingViews.length > 0 && config.projectViewsRequired) {
+    return problemCheck("github_project", "missing", `GitHub Project viewer is missing required views: ${projectCheck.missingViews.join(", ")}`, {
+      code: "NORTHSTAR_GITHUB_PROJECT_VIEWS_MISSING",
+      githubRepo: config.githubRepo,
+      projectId: config.projectId,
+      missingViews: projectCheck.missingViews,
+    }, redact);
+  }
+
+  if (result.exitCode === 0 && projectCheck.exists && projectCheck.missingViews.length > 0) {
+    return okCheck("github_project", `GitHub Project viewer is accessible; optional views are missing: ${projectCheck.missingViews.join(", ")}`, {
+      githubRepo: config.githubRepo,
+      projectId: config.projectId,
+      optionalMissingViews: projectCheck.missingViews,
+      projectViewsRequired: false,
     }, redact);
   }
 
@@ -533,6 +553,11 @@ function validateNorthstarConfig(content) {
     throw new Error("github.project.enabled must be a boolean");
   }
 
+  const projectViewsRequired = configValue(parsed, "policy.github_project_views_required");
+  if (projectViewsRequired !== undefined && typeof projectViewsRequired !== "boolean") {
+    throw new Error("policy.github_project_views_required must be a boolean");
+  }
+
   const projectId = optionalStringConfigValue(parsed, "github.project.project_id")
     ?? optionalStringConfigValue(parsed, "github.project.id");
 
@@ -541,6 +566,7 @@ function validateNorthstarConfig(content) {
     readyLabel: stringConfigValue(parsed, "github.intake.label"),
     projectEnabled: projectEnabled === true,
     projectId,
+    projectViewsRequired: projectViewsRequired === true,
   };
 }
 
@@ -712,14 +738,28 @@ function managedLabels(config) {
   return [...new Set([config.readyLabel, ...DEFAULT_MANAGED_LABELS])];
 }
 
-function projectGraphqlResponseContainsProject(stdout, projectId) {
+function projectGraphqlResponseProjectCheck(stdout, projectId) {
   try {
     const parsed = JSON.parse(String(stdout ?? "{}"));
     if (Array.isArray(parsed.errors) && parsed.errors.length > 0) {
-      return false;
+      return { exists: false, ok: false, missingViews: [] };
     }
-    return parsed?.data?.node?.id === projectId;
+    const project = parsed?.data?.node;
+    if (project?.id !== projectId) {
+      return { exists: false, ok: false, missingViews: [] };
+    }
+
+    const viewNames = new Set(
+      (Array.isArray(project.views?.nodes) ? project.views.nodes : [])
+        .map((view) => view?.name)
+        .filter((name) => typeof name === "string"),
+    );
+    const missingViews = northstarProjectViews
+      .map((view) => view.name)
+      .filter((name) => !viewNames.has(name));
+
+    return { exists: true, ok: missingViews.length === 0, missingViews };
   } catch {
-    return false;
+    return { exists: false, ok: false, missingViews: [] };
   }
 }
