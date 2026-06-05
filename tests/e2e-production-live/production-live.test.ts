@@ -219,6 +219,10 @@ class ProductionLivePiWorker implements SoftwareDevWorker {
   async runVerification(input: Parameters<SoftwareDevWorker["runVerification"]>[0]): Promise<SoftwareDevWorkerResult> {
     return await this.worker.runVerification(input);
   }
+
+  async runRelease(input: Parameters<SoftwareDevWorker["runRelease"]>[0]): Promise<SoftwareDevWorkerResult> {
+    return await this.worker.runRelease({ ...input, worktree_path: this.workingDirectory });
+  }
 }
 
 class ProductionLiveGitHubGateway implements SoftwareDevGitHubGateway {

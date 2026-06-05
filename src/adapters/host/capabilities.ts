@@ -10,6 +10,7 @@ export const hostCapabilityNames = [
   "tools",
   "reasoning_effort",
   "mcp_servers",
+  "child_session_id",
 ] as const;
 export type HostCapabilityName = typeof hostCapabilityNames[number];
 

@@ -47,19 +47,40 @@ export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
     const timeoutMs = input.timeout_ms ?? fallbackTimeoutMs;
     const sdk = adaptPiSdk(await this.loader());
     const modelResolution = resolvePiModel(sdk, input.role?.model);
-    const sessionManager = sdk.SessionManager.create(workingDirectory);
+    const rootManager = adaptPiSessionManager(sdk.SessionManager.create(workingDirectory));
+    if (!rootManager.newSession) {
+      throw new Error("HOST_SDK_CONFIG_INVALID: Pi SDK root session manager missing newSession");
+    }
+    rootManager.newSession();
+    const rootSessionId = rootManager.getSessionId?.();
+    const rootSessionFile = rootManager.getSessionFile?.();
+    if (!rootSessionId) {
+      throw new Error("HOST_SDK_CONFIG_INVALID: Pi SDK root session manager missing session id");
+    }
+    if (!rootSessionFile) {
+      throw new Error("HOST_SDK_CONFIG_INVALID: Pi SDK root session manager missing session file");
+    }
+
+    const childManager = adaptPiSessionManager(sdk.SessionManager.create(
+      workingDirectory,
+      rootManager.getSessionDir?.(),
+    ));
+    if (!childManager.newSession) {
+      throw new Error("HOST_SDK_CONFIG_INVALID: Pi SDK child session manager missing newSession");
+    }
+    childManager.newSession({ parentSession: rootSessionFile });
     const result = await sdk.createAgentSession({
       cwd: workingDirectory,
       agentDir: sdk.getAgentDir?.(),
-      sessionManager,
+      sessionManager: childManager.raw,
       ...(modelResolution.model ? { model: modelResolution.model } : {}),
     });
     const session = adaptPiSession(result);
     await input.on_stream_session_started?.({
       stream_adapter: "pi",
       stream_session_id: session.sessionId,
-      stream_root_session_id: session.sessionId,
-      stream_child_run_id: `${session.sessionId}:${role}`,
+      stream_root_session_id: rootSessionId,
+      stream_child_run_id: session.sessionId,
     });
     const promptRun = startPromptForFinalAssistantText(session, input.prompt);
     let finalResponse: string;
@@ -78,14 +99,14 @@ export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
     }
 
     return {
-      root_session_id: session.sessionId,
-      child_run_id: `${session.sessionId}:${role}`,
+      root_session_id: rootSessionId,
+      child_run_id: session.sessionId,
       session_id: session.sessionId,
       final_response: finalResponse,
       shell_fallbacks: 0,
       capability_report: buildCapabilityReport({
         host: "pi",
-        applied: modelResolution.applied,
+        applied: [...modelResolution.applied, "child_session_id"],
         defaulted: [
           ...modelResolution.defaulted,
           ...(input.role?.agent ? ["agent" as const] : []),
@@ -106,7 +127,7 @@ function workspaceDirectory(worktreePath: string | undefined, fallback: string):
 
 interface PiSdkAdapter {
   SessionManager: {
-    create(cwd: string): unknown;
+    create(cwd: string, sessionDir?: string): unknown;
   };
   ModelRegistry?: {
     create(): {
@@ -115,6 +136,14 @@ interface PiSdkAdapter {
   };
   getAgentDir?: () => string;
   createAgentSession(options: Record<string, unknown>): Promise<unknown>;
+}
+
+interface PiSessionManagerAdapter {
+  raw: unknown;
+  newSession?: (options?: { parentSession?: string }) => unknown;
+  getSessionId?: () => string | undefined;
+  getSessionFile?: () => string | undefined;
+  getSessionDir?: () => string | undefined;
 }
 
 interface PiSessionAdapter {
@@ -130,6 +159,17 @@ function adaptPiSdk(raw: unknown): PiSdkAdapter {
     throw new Error("HOST_SDK_CONFIG_INVALID: Pi SDK missing SessionManager.create or createAgentSession");
   }
   return sdk as PiSdkAdapter;
+}
+
+function adaptPiSessionManager(raw: unknown): PiSessionManagerAdapter {
+  const manager = raw as Partial<PiSessionManagerAdapter>;
+  return {
+    raw,
+    newSession: typeof manager.newSession === "function" ? manager.newSession.bind(raw) : undefined,
+    getSessionId: typeof manager.getSessionId === "function" ? manager.getSessionId.bind(raw) : undefined,
+    getSessionFile: typeof manager.getSessionFile === "function" ? manager.getSessionFile.bind(raw) : undefined,
+    getSessionDir: typeof manager.getSessionDir === "function" ? manager.getSessionDir.bind(raw) : undefined,
+  };
 }
 
 function adaptPiSession(raw: unknown): PiSessionAdapter {

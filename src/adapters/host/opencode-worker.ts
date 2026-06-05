@@ -53,12 +53,13 @@ export class OpenCodeSdkSoftwareDevWorker implements SoftwareDevWorker {
     const agent = input.role?.agent ?? "build";
     const client = await this.client();
     const root = await withTimeout(client.startRoot(input.prompt, workingDirectory, agent), timeoutMs, `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} root session timed out or could not authenticate`);
+    const child = await withTimeout(client.startChild(root.id, input.prompt, workingDirectory), timeoutMs, `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} child run timed out or could not authenticate`);
     await input.on_stream_session_started?.({
       stream_adapter: "opencode",
-      stream_session_id: root.id,
+      stream_session_id: child.sessionId,
       stream_root_session_id: root.id,
+      stream_child_run_id: child.id,
     });
-    const child = await withTimeout(client.startChild(root.id, input.prompt, workingDirectory), timeoutMs, `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} child run timed out or could not authenticate`);
     return {
       root_session_id: root.id,
       child_run_id: child.id,
@@ -67,7 +68,10 @@ export class OpenCodeSdkSoftwareDevWorker implements SoftwareDevWorker {
       shell_fallbacks: 0,
       capability_report: buildCapabilityReport({
         host: "opencode",
-        applied: input.role?.agent ? ["agent"] : [],
+        applied: [
+          ...(input.role?.agent ? ["agent" as const] : []),
+          "child_session_id",
+        ],
         unsupported: [
           ...(input.role?.model ? ["model" as const] : []),
           ...((input.role?.load_skills.length ?? 0) > 0 ? ["load_skills" as const] : []),
@@ -85,7 +89,7 @@ export class OpenCodeSdkSoftwareDevWorker implements SoftwareDevWorker {
     };
     if (value.createOpencode) {
       const result = await value.createOpencode({
-        port: 0,
+        port: chooseOpenCodeServerPort(),
         timeout: 15_000,
         config: { logLevel: "ERROR" },
       });
@@ -116,6 +120,7 @@ interface LegacyOpenCodeClient {
 interface CurrentOpenCodeClient {
   session?: {
     create?: (options: Record<string, unknown>) => Promise<unknown>;
+    fork?: (options: Record<string, unknown>) => Promise<unknown>;
     prompt?: (options: Record<string, unknown>) => Promise<unknown>;
   };
 }
@@ -144,7 +149,7 @@ function adaptLegacyOpenCodeClient(raw: LegacyOpenCodeClient): OpenCodeClientAda
 
 function adaptCurrentOpenCodeClient(rawClient: unknown): OpenCodeClientAdapter {
   const raw = rawClient as CurrentOpenCodeClient;
-  if (!raw.session?.create || !raw.session?.prompt) {
+  if (!raw.session?.create || !raw.session?.fork || !raw.session?.prompt) {
     throw new Error("HOST_SDK_CONFIG_INVALID: OpenCode SDK missing session APIs");
   }
   return {
@@ -158,20 +163,36 @@ function adaptCurrentOpenCodeClient(rawClient: unknown): OpenCodeClientAdapter {
       return { id: data.id };
     },
     async startChild(rootSessionId: string, prompt: string, workingDirectory: string) {
+      const childSessionId = await forkOpenCodeChild(raw, rootSessionId, workingDirectory);
       const result = await raw.session?.prompt?.({
-        path: { id: rootSessionId },
+        path: { id: childSessionId },
         query: { directory: workingDirectory },
         body: { parts: [{ type: "text", text: prompt }] },
       });
       const data = unwrapOpenCodeResponse<{ info?: { id?: string }; parts?: Array<Record<string, unknown>> }>(result, "OpenCode SDK child prompt failed");
-      const id = data.info?.id ?? `${rootSessionId}:message`;
+      const messageId = data.info?.id ?? `${rootSessionId}:message`;
       return {
-        id,
-        sessionId: rootSessionId,
-        finalResponse: extractOpenCodeText(data.parts) || JSON.stringify({ status: "ok", message_id: id }),
+        id: childSessionId,
+        sessionId: childSessionId,
+        finalResponse: extractOpenCodeText(data.parts) || JSON.stringify({ status: "ok", message_id: messageId }),
       };
     },
   };
+}
+
+function chooseOpenCodeServerPort(): number {
+  return 41_000 + Math.floor(Math.random() * 10_000);
+}
+
+async function forkOpenCodeChild(raw: CurrentOpenCodeClient, rootSessionId: string, workingDirectory: string): Promise<string> {
+  const result = await raw.session?.fork?.({
+    path: { id: rootSessionId },
+    query: { directory: workingDirectory },
+    body: {},
+  });
+  const data = unwrapOpenCodeResponse<{ id?: string }>(result, "OpenCode SDK child session fork failed");
+  if (!data.id) throw new Error("HOST_SDK_CONFIG_INVALID: OpenCode SDK child session response missing id");
+  return data.id;
 }
 
 function unwrapOpenCodeResponse<T>(result: unknown, message: string): T {

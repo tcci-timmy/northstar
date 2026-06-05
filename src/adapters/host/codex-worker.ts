@@ -65,19 +65,20 @@ export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
       modelReasoningEffort: "low",
     });
     const turn = await withTimeout(
-      runCodexTurn(root, input.prompt, role, input.on_stream_session_started),
+      runCodexTurn(root, input.prompt, input.on_stream_session_started),
       timeoutMs,
       `CODEX_CREDENTIAL_MISSING: Codex ${role} worker timed out or could not authenticate`,
     );
     return {
       root_session_id: turn.threadId,
-      child_run_id: `${turn.threadId}:${role}`,
+      child_run_id: turn.threadId,
       session_id: turn.threadId,
       final_response: turn.finalResponse,
       shell_fallbacks: 0,
       capability_report: buildCapabilityReport({
         host: "codex",
         unsupported: [
+          "child_session_id",
           ...(input.role?.agent ? ["agent" as const] : []),
           ...(input.role?.model ? ["model" as const] : []),
           ...((input.role?.load_skills.length ?? 0) > 0 ? ["load_skills" as const] : []),
@@ -109,7 +110,6 @@ interface CodexThreadEvent {
 async function runCodexTurn(
   root: CodexThread,
   prompt: string,
-  role: "implement" | "verify" | "release",
   onStreamSessionStarted: SoftwareDevWorkerInput["on_stream_session_started"],
 ): Promise<{ threadId: string; finalResponse: string }> {
   if (root.runStreamed) {
@@ -122,7 +122,7 @@ async function runCodexTurn(
         threadId = requireNonEmptyString(event.thread_id, "HOST_SDK_CONFIG_INVALID: Codex SDK thread.started event missing thread_id");
       }
       if (!streamReported && threadId) {
-        await reportCodexStreamSession(threadId, role, onStreamSessionStarted);
+        await reportCodexStreamSession(threadId, onStreamSessionStarted);
         streamReported = true;
       }
       if (event.type === "item.completed" && event.item?.type === "agent_message" && typeof event.item.text === "string") {
@@ -137,7 +137,7 @@ async function runCodexTurn(
       throw new Error("HOST_SDK_CONFIG_INVALID: Codex SDK did not provide thread id");
     }
     if (!streamReported) {
-      await reportCodexStreamSession(threadId, role, onStreamSessionStarted);
+      await reportCodexStreamSession(threadId, onStreamSessionStarted);
     }
     return { threadId, finalResponse };
   }
@@ -146,21 +146,19 @@ async function runCodexTurn(
     throw new Error("HOST_SDK_CONFIG_INVALID: Codex SDK thread missing run APIs");
   }
   const threadId = requireNonEmptyString(root.id, "HOST_SDK_CONFIG_INVALID: Codex SDK thread missing id");
-  await reportCodexStreamSession(threadId, role, onStreamSessionStarted);
+  await reportCodexStreamSession(threadId, onStreamSessionStarted);
   const turn = await root.run(prompt);
   return { threadId, finalResponse: turn.finalResponse ?? "" };
 }
 
 async function reportCodexStreamSession(
   threadId: string,
-  role: "implement" | "verify" | "release",
   onStreamSessionStarted: SoftwareDevWorkerInput["on_stream_session_started"],
 ): Promise<void> {
   await onStreamSessionStarted?.({
     stream_adapter: "codex",
     stream_session_id: threadId,
     stream_root_session_id: threadId,
-    stream_child_run_id: `${threadId}:${role}`,
   });
 }
 

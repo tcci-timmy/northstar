@@ -70,7 +70,7 @@ test("codex sdk worker starts a thread and returns implementation output", async
   assert.equal(threadOptions.networkAccessEnabled, true);
   assert.equal(threadOptions.approvalPolicy, "never");
   assert.equal(result.root_session_id, "codex-root");
-  assert.equal(result.child_run_id, "codex-root:implement");
+  assert.equal(result.child_run_id, "codex-root");
   assert.equal(result.final_response, "done:implement");
   assert.equal(result.shell_fallbacks, 0);
 });
@@ -164,17 +164,17 @@ test("codex sdk worker waits for streamed thread id before reporting stream sess
     fixture_content: "{}",
     prompt: "implement",
     on_stream_session_started: async (session) => {
-      calls.push(`stream:${session.stream_session_id}:${session.stream_child_run_id}`);
+      calls.push(`stream:${session.stream_session_id}:${session.stream_root_session_id}:${String(session.stream_child_run_id)}`);
     },
   });
 
   assert.deepEqual(calls, [
     "startThread",
     "runStreamed:null",
-    "stream:codex-delayed-root:codex-delayed-root:implement",
+    "stream:codex-delayed-root:codex-delayed-root:undefined",
   ]);
   assert.equal(result.root_session_id, "codex-delayed-root");
-  assert.equal(result.child_run_id, "codex-delayed-root:implement");
+  assert.equal(result.child_run_id, "codex-delayed-root");
   assert.equal(result.session_id, "codex-delayed-root");
   assert.equal(result.final_response, "done delayed");
 });
@@ -258,23 +258,29 @@ test("codex sdk worker rejects invalid sdk exports", async () => {
 
 test("opencode sdk worker supports current SDK createOpencode shape", async () => {
   let closed = false;
+  let serverPort = 0;
+  const streamSessions: unknown[] = [];
   const worker = new OpenCodeSdkSoftwareDevWorker({
     workingDirectory: "/repo",
     loader: async () => ({
-      createOpencode: async () => ({
-        server: { close: () => { closed = true; } },
-        client: {
-          session: {
-            create: async () => ({ data: { id: "opencode-root" } }),
-            prompt: async () => ({
-              data: {
-                info: { id: "opencode-message" },
-                parts: [{ text: "verification passed" }],
-              },
-            }),
+      createOpencode: async (options: { port?: number }) => {
+        serverPort = options.port ?? 0;
+        return {
+          server: { close: () => { closed = true; } },
+          client: {
+            session: {
+              create: async () => ({ data: { id: "opencode-root" } }),
+              fork: async () => ({ data: { id: "opencode-child" } }),
+              prompt: async () => ({
+                data: {
+                  info: { id: "opencode-message" },
+                  parts: [{ text: "verification passed" }],
+                },
+              }),
+            },
           },
-        },
-      }),
+        };
+      },
     }),
   });
 
@@ -283,13 +289,24 @@ test("opencode sdk worker supports current SDK createOpencode shape", async () =
     pr_url: "https://github.test/pull/7",
     expected_fixture_path: "fixture.json",
     prompt: "verify",
+    on_stream_session_started: async (session) => {
+      streamSessions.push(session);
+    },
   });
   await worker.dispose();
 
   assert.equal(result.root_session_id, "opencode-root");
-  assert.equal(result.child_run_id, "opencode-message");
-  assert.equal(result.session_id, "opencode-root");
+  assert.equal(result.child_run_id, "opencode-child");
+  assert.equal(result.session_id, "opencode-child");
   assert.equal(result.final_response, "verification passed");
+  assert.equal(Number.isInteger(serverPort), true);
+  assert.equal(serverPort > 0 && serverPort <= 65_535, true);
+  assert.deepEqual(streamSessions, [{
+    stream_adapter: "opencode",
+    stream_session_id: "opencode-child",
+    stream_root_session_id: "opencode-root",
+    stream_child_run_id: "opencode-child",
+  }]);
   assert.equal(closed, true);
 });
 
@@ -306,7 +323,12 @@ test("opencode sdk worker uses issue worktree as implementation working director
               createDirectory = options.query?.directory ?? "";
               return { data: { id: "opencode-root" } };
             },
-            prompt: async (options: { query?: { directory?: string } }) => {
+            fork: async (options: { query?: { directory?: string } }) => {
+              assert.equal(options.query?.directory, "/consumer-root/.northstar/runtime/worktrees/issue-1");
+              return { data: { id: "opencode-child" } };
+            },
+            prompt: async (options: { path?: { id?: string }; query?: { directory?: string } }) => {
+              assert.equal(options.path?.id, "opencode-child");
               promptDirectory = options.query?.directory ?? "";
               return { data: { info: { id: "opencode-message" }, parts: [{ text: "done" }] } };
             },
@@ -344,7 +366,12 @@ test("opencode sdk worker uses issue worktree as verification working directory"
               createDirectory = options.query?.directory ?? "";
               return { data: { id: "opencode-root" } };
             },
-            prompt: async (options: { query?: { directory?: string } }) => {
+            fork: async (options: { query?: { directory?: string } }) => {
+              assert.equal(options.query?.directory, "/consumer-root/.northstar/runtime/worktrees/issue-1");
+              return { data: { id: "opencode-child" } };
+            },
+            prompt: async (options: { path?: { id?: string }; query?: { directory?: string } }) => {
+              assert.equal(options.path?.id, "opencode-child");
               promptDirectory = options.query?.directory ?? "";
               return { data: { info: { id: "opencode-message" }, parts: [{ text: "verified" }] } };
             },
@@ -379,7 +406,12 @@ test("opencode sdk worker keeps repo root as implementation working directory fo
               createDirectory = options.query?.directory ?? "";
               return { data: { id: "opencode-root" } };
             },
-            prompt: async (options: { query?: { directory?: string } }) => {
+            fork: async (options: { query?: { directory?: string } }) => {
+              assert.equal(options.query?.directory, "/consumer-root");
+              return { data: { id: "opencode-child" } };
+            },
+            prompt: async (options: { path?: { id?: string }; query?: { directory?: string } }) => {
+              assert.equal(options.path?.id, "opencode-child");
               promptDirectory = options.query?.directory ?? "";
               return { data: { info: { id: "opencode-message" }, parts: [{ text: "done" }] } };
             },
@@ -445,7 +477,7 @@ test("opencode sdk worker supports legacy SDK client shape and applies role agen
   assert.equal(result.final_response, "");
   assert.deepEqual(result.capability_report, {
     host: "opencode",
-    applied: ["agent"],
+    applied: ["agent", "child_session_id"],
     defaulted: [],
     unsupported: ["model", "load_skills"],
   });
@@ -550,7 +582,7 @@ test("codex sdk worker reports capability status for role metadata", async () =>
     host: "codex",
     applied: [],
     defaulted: [],
-    unsupported: ["agent", "model", "load_skills"],
+    unsupported: ["child_session_id", "agent", "model", "load_skills"],
   });
 });
 
@@ -566,6 +598,7 @@ test("opencode sdk worker passes role agent and reports unsupported skills", asy
               createBody = options.body ?? {};
               return { data: { id: "opencode-root" } };
             },
+            fork: async () => ({ data: { id: "opencode-child" } }),
             prompt: async () => ({
               data: {
                 info: { id: "opencode-message" },
@@ -600,7 +633,7 @@ test("opencode sdk worker passes role agent and reports unsupported skills", asy
   assert.equal(createBody.agent, "review");
   assert.deepEqual(result.capability_report, {
     host: "opencode",
-    applied: ["agent"],
+    applied: ["agent", "child_session_id"],
     defaulted: [],
     unsupported: ["model", "load_skills"],
   });
@@ -639,16 +672,20 @@ test("pi sdk worker starts session, prompts, extracts final assistant text, and 
     timeout_ms: 5_000,
   });
 
-  assert.deepEqual(sessionManagers, [{ cwd: "/repo/.northstar/runtime/worktrees/issue-1" }]);
+  assert.deepEqual(sessionManagers, [
+    { cwd: "/repo/.northstar/runtime/worktrees/issue-1" },
+    { cwd: "/repo/.northstar/runtime/worktrees/issue-1" },
+  ]);
   assert.equal(createOptions[0].cwd, "/repo/.northstar/runtime/worktrees/issue-1");
   assert.equal((createOptions[0].model as { id: string }).id, "gpt-5");
   assert.equal(result.root_session_id, "pi-session-1");
-  assert.equal(result.child_run_id, "pi-session-1:implement");
-  assert.equal(result.session_id, "pi-session-1");
+  assert.equal(result.child_run_id, "pi-session-2");
+  assert.equal(result.session_id, "pi-session-2");
+  assert.equal((createOptions[0].sessionManager as { parentSession?: string }).parentSession, "/tmp/pi-session-1.jsonl");
   assert.equal(result.final_response, "pi completed");
   assert.deepEqual(result.capability_report, {
     host: "pi",
-    applied: ["model"],
+    applied: ["model", "child_session_id"],
     defaulted: ["agent"],
     unsupported: ["load_skills"],
   });
@@ -685,7 +722,7 @@ test("pi sdk worker defaults unqualified model without passing model option", as
   assert.equal(result.final_response, "verified");
   assert.deepEqual(result.capability_report, {
     host: "pi",
-    applied: [],
+    applied: ["child_session_id"],
     defaulted: ["model", "agent"],
     unsupported: [],
   });
@@ -720,7 +757,10 @@ test("pi sdk worker uses issue worktree as verification working directory", asyn
     timeout_ms: 5_000,
   });
 
-  assert.deepEqual(sessionManagers, [{ cwd: "/repo/.northstar/runtime/worktrees/issue-1" }]);
+  assert.deepEqual(sessionManagers, [
+    { cwd: "/repo/.northstar/runtime/worktrees/issue-1" },
+    { cwd: "/repo/.northstar/runtime/worktrees/issue-1" },
+  ]);
   assert.equal(createOptions[0].cwd, "/repo/.northstar/runtime/worktrees/issue-1");
 });
 
@@ -753,7 +793,7 @@ test("pi sdk worker keeps repo root as verification working directory for agent-
     timeout_ms: 5_000,
   });
 
-  assert.deepEqual(sessionManagers, [{ cwd: "/repo" }]);
+  assert.deepEqual(sessionManagers, [{ cwd: "/repo" }, { cwd: "/repo" }]);
   assert.equal(createOptions[0].cwd, "/repo");
 });
 
@@ -790,9 +830,7 @@ test("pi sdk worker rejects empty session id before reporting stream session", a
     workingDirectory: "/repo",
     loader: async () => ({
       SessionManager: {
-        create() {
-          return {};
-        },
+        ...fakePiSessionManagerFactory(),
       },
       async createAgentSession() {
         return {
@@ -827,9 +865,7 @@ test("pi sdk worker ignores retrying agent_end events before final assistant tex
     workingDirectory: "/repo",
     loader: async () => ({
       SessionManager: {
-        create() {
-          return {};
-        },
+        ...fakePiSessionManagerFactory(),
       },
       async createAgentSession() {
         return {
@@ -890,9 +926,7 @@ test("pi sdk worker cleans up subscription and session on timeout", async () => 
     workingDirectory: "/repo",
     loader: async () => ({
       SessionManager: {
-        create() {
-          return {};
-        },
+        ...fakePiSessionManagerFactory(),
       },
       async createAgentSession() {
         return {
@@ -937,9 +971,7 @@ test("pi sdk worker preserves timeout error when timeout cleanup throws", async 
     workingDirectory: "/repo",
     loader: async () => ({
       SessionManager: {
-        create() {
-          return {};
-        },
+        ...fakePiSessionManagerFactory(),
       },
       async createAgentSession() {
         return {
@@ -981,9 +1013,7 @@ test("pi sdk worker does not prompt when subscribe throws", async () => {
     workingDirectory: "/repo",
     loader: async () => ({
       SessionManager: {
-        create() {
-          return {};
-        },
+        ...fakePiSessionManagerFactory(),
       },
       async createAgentSession() {
         return {
@@ -1107,9 +1137,41 @@ test("codex sdk worker supports release execution", async () => {
   });
 
   assert.equal(result.root_session_id, "codex-root");
-  assert.equal(result.child_run_id, "codex-root:release");
+  assert.equal(result.child_run_id, "codex-root");
   assert.equal(result.final_response, "released");
 });
+
+function fakePiSessionManagerFactory() {
+  let nextSession = 0;
+  return {
+    create(cwd: string, sessionDir?: string) {
+      nextSession += 1;
+      const manager = {
+        cwd,
+        sessionDir: sessionDir ?? "/tmp",
+        sessionId: "",
+        sessionFile: "",
+        parentSession: undefined as string | undefined,
+        newSession(options?: { parentSession?: string }) {
+          this.sessionId = `pi-manager-${nextSession}`;
+          this.sessionFile = `/tmp/${this.sessionId}.jsonl`;
+          this.parentSession = options?.parentSession;
+          return this.sessionFile;
+        },
+        getSessionId() {
+          return this.sessionId;
+        },
+        getSessionFile() {
+          return this.sessionFile;
+        },
+        getSessionDir() {
+          return this.sessionDir;
+        },
+      };
+      return manager;
+    },
+  };
+}
 
 function fakePiSdk(input: {
   sessionManagers: Array<{ cwd: string }>;
@@ -1117,11 +1179,35 @@ function fakePiSdk(input: {
   finalText: string;
   model?: { id: string; provider: string };
 }) {
+  let nextSession = 0;
   return {
     SessionManager: {
-      create(cwd: string) {
+      create(cwd: string, sessionDir?: string) {
         input.sessionManagers.push({ cwd });
-        return { cwd };
+        nextSession += 1;
+        const manager = {
+          cwd,
+          sessionDir: sessionDir ?? "/tmp",
+          sessionId: "",
+          sessionFile: "",
+          parentSession: undefined as string | undefined,
+          newSession(options?: { parentSession?: string }) {
+            this.sessionId = `pi-session-${nextSession}`;
+            this.sessionFile = `/tmp/${this.sessionId}.jsonl`;
+            this.parentSession = options?.parentSession;
+            return this.sessionFile;
+          },
+          getSessionId() {
+            return this.sessionId;
+          },
+          getSessionFile() {
+            return this.sessionFile;
+          },
+          getSessionDir() {
+            return this.sessionDir;
+          },
+        };
+        return manager;
       },
     },
     ModelRegistry: {
@@ -1140,9 +1226,10 @@ function fakePiSdk(input: {
     async createAgentSession(options: Record<string, unknown>) {
       input.createOptions.push(options);
       let listener: ((event: unknown) => void) | undefined;
+      const manager = options.sessionManager as { getSessionId?: () => string } | undefined;
       return {
         session: {
-          sessionId: "pi-session-1",
+          sessionId: manager?.getSessionId?.() ?? "pi-session-missing",
           sessionFile: "/home/test/.pi/agent/sessions/repo/session.jsonl",
           subscribe(next: (event: unknown) => void) {
             listener = next;
