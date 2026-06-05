@@ -2,6 +2,7 @@ import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { pathToFileURL } from "node:url";
+import { copyDirectoryOverwrite } from "./lib/platform.mjs";
 import { syncGlobalSkill } from "./sync-global.mjs";
 
 const repoRoot = resolve(import.meta.dirname, "../../..");
@@ -111,15 +112,20 @@ async function installPiAgentPrompt({ home, northstarRoot }) {
   await mkdir(extensionTarget, { recursive: true });
   await writeRenderedFile(join(northstarRoot, "integrations/pi-agent/northstar-extension.ts"), join(extensionTarget, "index.ts"), { northstarRoot });
 
-  const skillTarget = join(home, ".pi/agent/skills/northstar");
-  await mkdir(skillTarget, { recursive: true });
-  await writeRenderedFile(join(northstarRoot, "skills/northstar/SKILL.md"), join(skillTarget, "SKILL.md"), { northstarRoot });
+  const sourceSkillDir = join(northstarRoot, "skills/northstar");
+  const piSkillTarget = join(home, ".pi/agent/skills/northstar");
+  const legacySkillTarget = join(home, ".pi-agent/skills/northstar");
+  await copyDirectoryOverwrite(sourceSkillDir, piSkillTarget);
+  await copyDirectoryOverwrite(sourceSkillDir, legacySkillTarget);
 
   return {
     promptPath: join(legacyTarget, "northstar-slash-command-prompt.md"),
     routerPath: join(legacyTarget, "northstar-slash-router.mjs"),
     extensionPath: join(extensionTarget, "index.ts"),
-    skillPath: join(skillTarget, "SKILL.md"),
+    skillPath: join(piSkillTarget, "SKILL.md"),
+    skillDir: piSkillTarget,
+    legacySkillPath: join(legacySkillTarget, "SKILL.md"),
+    legacySkillDir: legacySkillTarget,
   };
 }
 

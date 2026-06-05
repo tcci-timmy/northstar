@@ -85,6 +85,18 @@ test("northstar agent command installer enables codex claude opencode and pi-age
       await readFile(join(home, ".pi/agent/skills/northstar/SKILL.md"), "utf8"),
       /Northstar Global Skill/,
     );
+    assert.match(
+      await readFile(join(home, ".pi/agent/skills/northstar/templates/workflow.issue-to-pr-release.yaml"), "utf8"),
+      /issue_to_pr_release/,
+    );
+    assert.match(
+      await readFile(join(home, ".pi-agent/skills/northstar/SKILL.md"), "utf8"),
+      /Northstar Global Skill/,
+    );
+    assert.match(
+      await readFile(join(home, ".pi-agent/skills/northstar/templates/workflow.issue-to-pr-release.yaml"), "utf8"),
+      /issue_to_pr_release/,
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
