@@ -63,12 +63,15 @@ export function formatNorthstarWatchHelp(): string {
     "Northstar watch",
     "",
     "Usage:",
-    "  northstar watch [--config .northstar.yaml] [--max-cycles NUMBER] [--interval-ms NUMBER] [--log-json]",
+    "  northstar watch [--config .northstar.yaml] [--max-cycles NUMBER] [--interval-ms NUMBER] [--log pretty|json]",
     "",
     "Options:",
-    "  --max-cycles NUMBER  Stop after this many watch cycles.",
-    "  --interval-ms NUMBER Sleep interval between cycles.",
-    "  --log-json             Emit compact JSON cycle logs.",
+    "  --max-cycles NUMBER       Stop after this many watch cycles.",
+    "  --interval-ms NUMBER      Sleep interval between cycles.",
+    "  --log pretty|json         Emit operator-friendly logs or compact JSON logs.",
+    "  --log-json                Compatibility alias for --log json.",
+    "  --summary-interval NUMBER Print a per-issue management summary every N seconds; 0 prints every cycle.",
+    "  --color auto|always|never Control ANSI color in pretty logs.",
   ].join("\n");
 }
 

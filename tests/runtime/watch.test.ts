@@ -4,7 +4,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireFileWatchWriter } from "../../src/runtime/watch-lock.ts";
-import { compactWatchLogLine, containsSecretLeak } from "../../src/runtime/watch-logger.ts";
+import {
+  compactWatchLogLine,
+  containsSecretLeak,
+  createWatchLogFormatter,
+  formatWatchSummaryTable,
+} from "../../src/runtime/watch-logger.ts";
 import { createWatchLoop } from "../../src/runtime/watch.ts";
 
 test("watch loop reconstructs work from store on each cycle", async () => {
@@ -260,4 +265,95 @@ test("compact watch logs include cycle metrics and reject secret-shaped values",
   assert.match(line, /"cycle":1/);
   assert.equal(containsSecretLeak(line), false);
   assert.equal(containsSecretLeak("Authorization: Bearer abcdefghijklmnop"), true);
+});
+
+test("pretty watch logs summarize lifecycle events without heartbeat noise", () => {
+  const formatter = createWatchLogFormatter({
+    format: "pretty",
+    color: "never",
+    summaryIntervalSeconds: 30,
+    now: () => "2026-06-05T06:00:00.000Z",
+  });
+
+  assert.deepEqual(formatter.format({
+    event: "owner_heartbeat",
+    issue_number: 35,
+    lifecycle_state: "running",
+  }), []);
+  assert.deepEqual(formatter.format({
+    event: "project_synced",
+    issue_number: 35,
+    lifecycle_state: "verifying",
+    projection_target: "github_project",
+    status: "success",
+  }), [
+    "06:00:00  #35 verifying  project synced github_project success",
+  ]);
+});
+
+test("pretty watch logs print an issue summary table on interval cycles", () => {
+  let tick = 0;
+  const times = [
+    "2026-06-05T06:00:00.000Z",
+    "2026-06-05T06:00:00.000Z",
+    "2026-06-05T06:00:31.000Z",
+  ];
+  const formatter = createWatchLogFormatter({
+    format: "pretty",
+    color: "never",
+    summaryIntervalSeconds: 30,
+    now: () => times[Math.min(tick++, times.length - 1)],
+  });
+
+  formatter.format({ event: "project_synced", issue_number: 35, lifecycle_state: "running", status: "success" });
+  const firstCycle = formatter.format({ event: "watch_cycle", active_issues: 1, effects_started: 1, history_rows: 5 });
+  const secondCycle = formatter.format({ event: "watch_cycle", active_issues: 1, effects_started: 0, history_rows: 1 });
+
+  assert.equal(firstCycle.some((line) => /Issue\s+Status\s+Stage\s+Started\s+Age\s+Stage Age\s+Err\s+PR\s+Last Event\s+Next/.test(line)), true);
+  assert.equal(firstCycle.some((line) => /#35\s+running/.test(line)), true);
+  assert.equal(firstCycle.some((line) => /wait artifact/.test(line)), true);
+  assert.equal(secondCycle.some((line) => /Northstar Watch/.test(line)), true);
+});
+
+test("summary table aligns management fields and highlights next actions", () => {
+  const table = formatWatchSummaryTable({
+    now: "2026-06-05T06:30:00.000Z",
+    repo: "todo-web",
+    cycle: { activeIssues: 2, effectsStarted: 0, historyRows: 8 },
+    issues: [
+      {
+        issueNumber: 35,
+        status: "verifying",
+        lifecycleState: "verifying",
+        stage: "verification",
+        startedAt: "2026-06-05T06:00:00.000Z",
+        age: "30m",
+        stageAge: "6m",
+        hasException: false,
+        worker: "verifier_agent",
+        pr: 37,
+        lastEvent: "tests pass",
+        next: "wait verifier",
+      },
+      {
+        issueNumber: 36,
+        status: "exception",
+        lifecycleState: "exception",
+        stage: "verification",
+        startedAt: "2026-06-05T06:10:00.000Z",
+        age: "20m",
+        stageAge: "2m",
+        hasException: true,
+        worker: "verifier_agent",
+        pr: 38,
+        lastEvent: "browser failed",
+        next: "reconcile",
+      },
+    ],
+    color: false,
+  });
+
+  assert.match(table.join("\n"), /Northstar Watch\s+06:30:00\s+repo=todo-web\s+active=2\s+started=0\s+history=8\s+ready=0\s+running=0\s+verifying=1\s+releasing=0\s+exception=1/);
+  assert.match(table.join("\n"), /#35\s+verifying\s+verification\s+06:00:00\s+30m\s+6m\s+-\s+#37\s+tests pass\s+wait verifier/);
+  assert.match(table.join("\n"), /#36\s+exception\s+verification\s+06:10:00\s+20m\s+2m\s+yes\s+#38\s+browser failed\s+reconcile/);
 });

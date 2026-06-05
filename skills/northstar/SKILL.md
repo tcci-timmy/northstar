@@ -60,7 +60,7 @@ Replace issue numbers and repo paths. These commands are argv examples, not shel
 ```bash
 npm run skill:doctor -- --config /path/to/consumer/.northstar.yaml --require-ready
 node --run northstar -- inspect --config /path/to/consumer/.northstar.yaml --issue 15 --json
-node --run northstar -- watch --config /path/to/consumer/.northstar.yaml --max-cycles 40 --interval-ms 5000 --log-json
+node --run northstar -- watch --config /path/to/consumer/.northstar.yaml --max-cycles 40 --interval-ms 5000 --log pretty --summary-interval 30 --color auto
 node --run northstar -- release --config /path/to/consumer/.northstar.yaml --issue 15 --confirmed
 node --run northstar -- reconcile --config /path/to/consumer/.northstar.yaml --issue 15
 node --run northstar -- repair-runtime --config /path/to/consumer/.northstar.yaml --issue 15 --dry-run

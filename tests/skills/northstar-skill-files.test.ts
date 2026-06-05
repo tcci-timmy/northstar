@@ -15,6 +15,9 @@ test("northstar skill source files and package scripts exist", async () => {
   const configTemplate = await readFile(join(repoRoot, "skills/northstar/templates/northstar.yaml"), "utf8");
   const workflowTemplate = await readFile(join(repoRoot, "skills/northstar/templates/workflow.issue-to-pr-release.yaml"), "utf8");
   const pkg = JSON.parse(await readFile(join(repoRoot, "package.json"), "utf8"));
+  const watchHere = await readFile(join(repoRoot, "scripts/northstar-watch-here.mjs"), "utf8");
+  const watchHereSh = await readFile(join(repoRoot, "scripts/northstar-watch-here.sh"), "utf8");
+  const watchHerePs1 = await readFile(join(repoRoot, "scripts/northstar-watch-here.ps1"), "utf8");
 
   assert.match(skill, /Northstar Global Skill/);
   assert.match(skill, /setup this repo/i);
@@ -49,6 +52,11 @@ test("northstar skill source files and package scripts exist", async () => {
   assert.equal(pkg.scripts["skill:install-agents"], "node skills/northstar/scripts/install-agent-commands.mjs");
   assert.equal(pkg.scripts["skill:doctor"], "node skills/northstar/scripts/doctor.mjs");
   assert.equal(pkg.scripts["skill:render-config"], "node skills/northstar/scripts/render-config.mjs");
+  assert.equal(pkg.scripts["watch:here"], "node scripts/northstar-watch-here.mjs");
+  assert.equal(pkg.bin["northstar-watch-here"], "scripts/northstar-watch-here.mjs");
+  assert.match(watchHere, /runWatchHere/);
+  assert.match(watchHereSh, /northstar-watch-here\.mjs/);
+  assert.match(watchHerePs1, /northstar-watch-here\.mjs/);
 });
 
 test("northstar skill documents phase commands and aliases", async () => {
@@ -186,4 +194,6 @@ test("northstar skill documents CLI location and help lookup", async () => {
   assert.match(cli, /node --run northstar -- --help/);
   assert.match(cli, /node --run northstar -- watch --help/);
   assert.match(cli, /tsx listen EPERM/);
+  assert.match(cli, /northstar-watch-here\.sh/);
+  assert.match(cli, /northstar-watch-here\.ps1/);
 });

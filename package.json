@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "bin": {
-    "northstar": "src/cli/entrypoint.ts"
+    "northstar": "src/cli/entrypoint.ts",
+    "northstar-watch-here": "scripts/northstar-watch-here.mjs"
   },
   "engines": {
     "node": ">=22.22.2"
@@ -32,6 +33,7 @@
     "test:coverage:requirements": "tsx tests/coverage/requirement-coverage.test.ts",
     "test:coverage": "tsx tests/coverage/run-coverage-gates.ts",
     "northstar": "tsx src/cli/entrypoint.ts",
+    "watch:here": "node scripts/northstar-watch-here.mjs",
     "skill:sync": "node skills/northstar/scripts/sync-global.mjs",
     "skill:install-agents": "node skills/northstar/scripts/install-agent-commands.mjs",
     "skill:doctor": "node skills/northstar/scripts/doctor.mjs",

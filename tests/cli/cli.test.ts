@@ -184,6 +184,9 @@ test("watch help documents daemon e2e safe bounded flags", () => {
   assert.match(help, /--max-cycles/);
   assert.match(help, /--interval-ms/);
   assert.match(help, /--log-json/);
+  assert.match(help, /--log pretty\|json/);
+  assert.match(help, /--summary-interval/);
+  assert.match(help, /--color auto\|always\|never/);
 });
 
 test("manual command help prints without loading project config", async () => {
@@ -214,7 +217,17 @@ test("parseWatchOptions returns bounded daemon options", () => {
     configPath: "tmp/.northstar.yaml",
     maxCycles: 5,
     intervalMs: 50,
-    logJson: true,
+    logFormat: "json",
+    color: "auto",
+    summaryIntervalSeconds: 30,
+  });
+  assert.deepEqual(parseWatchOptions(["--log", "pretty", "--summary-interval", "0", "--color", "never"]), {
+    configPath: ".northstar.yaml",
+    maxCycles: undefined,
+    intervalMs: 1000,
+    logFormat: "pretty",
+    color: "never",
+    summaryIntervalSeconds: 0,
   });
 });
 
@@ -223,10 +236,15 @@ test("parseWatchOptions returns defaults and rejects invalid numeric bounds", ()
     configPath: ".northstar.yaml",
     maxCycles: undefined,
     intervalMs: 1000,
-    logJson: false,
+    logFormat: "pretty",
+    color: "auto",
+    summaryIntervalSeconds: 30,
   });
   assert.throws(() => parseWatchOptions(["--max-cycles", "-1"]), /--max-cycles/);
   assert.throws(() => parseWatchOptions(["--interval-ms", "1.5"]), /--interval-ms/);
+  assert.throws(() => parseWatchOptions(["--summary-interval", "1.5"]), /--summary-interval/);
+  assert.throws(() => parseWatchOptions(["--log", "xml"]), /--log must be pretty or json/);
+  assert.throws(() => parseWatchOptions(["--color", "sometimes"]), /--color must be auto, always, or never/);
   assert.throws(() => parseWatchOptions(["--bounded"]), /Unknown watch option: --bounded/);
   assert.throws(() => parseWatchOptions(["--config"]), /--config requires a value/);
 });
