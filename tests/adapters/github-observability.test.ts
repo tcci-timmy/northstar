@@ -42,6 +42,7 @@ test("issue observability keeps lifecycle labels mutually exclusive and preserve
         return jsonResponse([
           { name: "northstar:ready" },
           { name: "northstar:running" },
+          { name: "northstar:exception" },
           { name: "northstar:completed" },
           { name: "customer:keep" },
         ]);
@@ -61,7 +62,7 @@ test("issue observability keeps lifecycle labels mutually exclusive and preserve
   const deletedLabels = requests
     .filter((request) => request.method === "DELETE")
     .map((request) => decodeURIComponent(request.url.split("/labels/").at(-1) ?? ""));
-  assert.deepEqual(deletedLabels.sort(), ["northstar:ready", "northstar:running"]);
+  assert.deepEqual(deletedLabels.sort(), ["northstar:exception", "northstar:ready", "northstar:running"]);
   assert.equal(deletedLabels.includes("northstar:completed"), false);
   assert.equal(deletedLabels.includes("customer:keep"), false);
   assert.deepEqual(

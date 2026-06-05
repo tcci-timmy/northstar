@@ -120,6 +120,46 @@ test("watch loop heartbeats writer lease before starting a long cycle", async ()
   ]);
 });
 
+test("watch loop keeps heartbeating writer lease while a long cycle is still running", async () => {
+  const heartbeats: string[] = [];
+  let tick = 0;
+  let resolveCycle: (() => void) | undefined;
+  const cycleContinues = new Promise<void>((resolve) => {
+    resolveCycle = resolve;
+  });
+  const loop = createWatchLoop({
+    intervalMs: 1,
+    heartbeatIntervalMs: 1,
+    maxCycles: 1,
+    acquireWriter: async () => ({
+      heartbeat: async (now) => {
+        heartbeats.push(now ?? "missing");
+        if (heartbeats.length >= 3) {
+          resolveCycle?.();
+        }
+      },
+      release: async () => undefined,
+    }),
+    runCycle: async () => {
+      await cycleContinues;
+      return { activeIssues: 1, effectsStarted: 0 };
+    },
+    sleep: async () => undefined,
+    shouldStop: () => false,
+    now: () => `2026-05-31T01:45:0${tick++}.000Z`,
+  });
+
+  const result = await loop.run();
+
+  assert.equal(result.cycles, 1);
+  assert.ok(heartbeats.length >= 4, `expected background heartbeats, got ${heartbeats.length}`);
+  assert.deepEqual(heartbeats.slice(0, 3), [
+    "2026-05-31T01:45:00.000Z",
+    "2026-05-31T01:45:01.000Z",
+    "2026-05-31T01:45:02.000Z",
+  ]);
+});
+
 test("watch loop stops before a cycle when writer ownership is lost", async () => {
   let ownerChecks = 0;
   let cycles = 0;

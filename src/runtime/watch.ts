@@ -11,6 +11,7 @@ export interface WatchCycleResult {
 
 export interface WatchLoopOptions {
   intervalMs: number;
+  heartbeatIntervalMs?: number;
   maxCycles?: number;
   acquireWriter(): Promise<WatchWriterLease | undefined>;
   runCycle(): Promise<WatchCycleResult>;
@@ -45,7 +46,12 @@ export function createWatchLoop(options: WatchLoopOptions) {
           } catch {
             return { cycles, skipped_reason: "writer_lock_lost" };
           }
+          const cycleHeartbeat = startCycleHeartbeat(writer, options);
           await options.runCycle();
+          const heartbeatFailed = await cycleHeartbeat.stop();
+          if (heartbeatFailed) {
+            return { cycles, skipped_reason: "writer_lock_lost" };
+          }
           cycles += 1;
           try {
             await writer.heartbeat?.((options.now ?? (() => new Date().toISOString()))());
@@ -61,6 +67,35 @@ export function createWatchLoop(options: WatchLoopOptions) {
       } finally {
         await writer.release();
       }
+    },
+  };
+}
+
+function startCycleHeartbeat(writer: WatchWriterLease, options: WatchLoopOptions): { stop(): Promise<boolean> } {
+  if (!writer.heartbeat || !options.heartbeatIntervalMs || options.heartbeatIntervalMs <= 0) {
+    return { stop: async () => false };
+  }
+  let failed = false;
+  let heartbeatChain = Promise.resolve();
+  const heartbeatNow = async () => {
+    heartbeatChain = heartbeatChain
+      .then(async () => {
+        await writer.heartbeat?.((options.now ?? (() => new Date().toISOString()))());
+      })
+      .catch(() => {
+        failed = true;
+      });
+    await heartbeatChain;
+  };
+  const timer = setInterval(() => {
+    void heartbeatNow();
+  }, options.heartbeatIntervalMs);
+
+  return {
+    async stop() {
+      clearInterval(timer);
+      await heartbeatChain;
+      return failed;
     },
   };
 }

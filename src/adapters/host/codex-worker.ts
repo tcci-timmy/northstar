@@ -7,6 +7,7 @@ import type {
 } from "../../orchestrator/software-dev-driver.ts";
 import { buildCapabilityReport } from "./capabilities.ts";
 import { codexLoader } from "./sdk-loaders.ts";
+import { resolveWorkspaceDirectory } from "./workspace-directory.ts";
 
 export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
   private readonly loader: () => Promise<unknown>;
@@ -27,15 +28,15 @@ export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
   }
 
   async runImplementation(input: SoftwareDevWorkerInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("implement", input, this.implementationTimeoutMs, workspaceDirectory(input.worktree_path, this.workingDirectory));
+    return await this.run("implement", input, this.implementationTimeoutMs, await resolveWorkspaceDirectory(input.worktree_path, this.workingDirectory));
   }
 
   async runVerification(input: SoftwareDevVerificationInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("verify", input, this.verificationTimeoutMs, workspaceDirectory(input.worktree_path, this.workingDirectory));
+    return await this.run("verify", input, this.verificationTimeoutMs, await resolveWorkspaceDirectory(input.worktree_path, this.workingDirectory));
   }
 
   async runRelease(input: SoftwareDevReleaseInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("release", input, this.verificationTimeoutMs, workspaceDirectory(input.worktree_path, this.workingDirectory));
+    return await this.run("release", input, this.verificationTimeoutMs, await resolveWorkspaceDirectory(input.worktree_path, this.workingDirectory));
   }
 
   private async run(
@@ -172,11 +173,6 @@ function requireNonEmptyString(value: unknown, message: string): string {
   const text = nonEmptyString(value);
   if (!text) throw new Error(message);
   return text;
-}
-
-function workspaceDirectory(worktreePath: string | undefined, fallback: string): string {
-  if (!worktreePath || worktreePath.startsWith("agent-owned://")) return fallback;
-  return worktreePath;
 }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {

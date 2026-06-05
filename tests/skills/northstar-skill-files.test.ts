@@ -8,6 +8,10 @@ const repoRoot = resolve(import.meta.dirname, "../..");
 test("northstar skill source files and package scripts exist", async () => {
   const skill = await readFile(join(repoRoot, "skills/northstar/SKILL.md"), "utf8");
   const readme = await readFile(join(repoRoot, "skills/northstar/README.md"), "utf8");
+  const cliReference = await readFile(join(repoRoot, "skills/northstar/references/cli.md"), "utf8");
+  const operationsReference = await readFile(join(repoRoot, "skills/northstar/references/operations.md"), "utf8");
+  const recoveryReference = await readFile(join(repoRoot, "skills/northstar/references/recovery.md"), "utf8");
+  const projectViewerReference = await readFile(join(repoRoot, "skills/northstar/references/project-viewer.md"), "utf8");
   const configTemplate = await readFile(join(repoRoot, "skills/northstar/templates/northstar.yaml"), "utf8");
   const workflowTemplate = await readFile(join(repoRoot, "skills/northstar/templates/workflow.issue-to-pr-release.yaml"), "utf8");
   const pkg = JSON.parse(await readFile(join(repoRoot, "package.json"), "utf8"));
@@ -15,7 +19,23 @@ test("northstar skill source files and package scripts exist", async () => {
   assert.match(skill, /Northstar Global Skill/);
   assert.match(skill, /setup this repo/i);
   assert.match(skill, /recover stuck issues/i);
+  for (const referencePath of [
+    "references/cli.md",
+    "references/operations.md",
+    "references/recovery.md",
+    "references/project-viewer.md",
+  ]) {
+    assert.match(skill, new RegExp(referencePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  }
+  assert.match(cliReference, /Northstar CLI Reference/);
+  assert.match(operationsReference, /Northstar Operations Reference/);
+  assert.match(recoveryReference, /Northstar Recovery Reference/);
+  assert.match(projectViewerReference, /Northstar Project Viewer Reference/);
   assert.match(readme, /npm run skill:sync/);
+  assert.match(readme, /~\/\.codex\/skills\/northstar/);
+  assert.match(readme, /~\/\.opencode\/skills\/northstar/);
+  assert.match(readme, /~\/\.pi\/agent\/skills\/northstar/);
+  assert.match(readme, /~\/\.pi-agent\/skills\/northstar/);
   assert.match(configTemplate, /__PROJECT_ROOT__/);
   assert.match(configTemplate, /auto_release: true/);
   assert.match(configTemplate, /project:\n    enabled: false/);
@@ -26,12 +46,14 @@ test("northstar skill source files and package scripts exist", async () => {
   assert.match(workflowTemplate, /verification_result/);
   assert.match(workflowTemplate, /max_recovery_attempts_from: runtime.max_recovery_attempts/);
   assert.equal(pkg.scripts["skill:sync"], "node skills/northstar/scripts/sync-global.mjs");
+  assert.equal(pkg.scripts["skill:install-agents"], "node skills/northstar/scripts/install-agent-commands.mjs");
   assert.equal(pkg.scripts["skill:doctor"], "node skills/northstar/scripts/doctor.mjs");
   assert.equal(pkg.scripts["skill:render-config"], "node skills/northstar/scripts/render-config.mjs");
 });
 
 test("northstar skill documents phase commands and aliases", async () => {
   const skill = await readFile(join(repoRoot, "skills/northstar/SKILL.md"), "utf8");
+  const operations = await readFile(join(repoRoot, "skills/northstar/references/operations.md"), "utf8");
 
   for (const command of [
     "/northstar-plan",
@@ -56,7 +78,7 @@ test("northstar skill documents phase commands and aliases", async () => {
   assert.match(skill, /Guided auto/i);
   assert.match(skill, /aggressive recovery with guards/i);
   for (const command of ["plan-grill", "plan-spec", "plan-implementation", "plan-issues"]) {
-    assert.match(skill, new RegExp(command));
+    assert.match(`${skill}\n${operations}`, new RegExp(command));
   }
 
   for (const contract of [
@@ -65,14 +87,14 @@ test("northstar skill documents phase commands and aliases", async () => {
     "northstar:implementation-planning",
     "northstar:issue-slicing",
   ]) {
-    assert.match(skill, new RegExp(contract.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.match(operations, new RegExp(contract.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   }
   assert.doesNotMatch(skill, /mattpocock:/);
   assert.doesNotMatch(skill, /superpowers:/);
 });
 
 test("northstar skill defines an interactive ask-question workflow from init to completion", async () => {
-  const skill = await readFile(join(repoRoot, "skills/northstar/SKILL.md"), "utf8");
+  const skill = await readFile(join(repoRoot, "skills/northstar/references/operations.md"), "utf8");
 
   assert.match(skill, /Interactive Ask-Question Workflow/);
   assert.match(skill, /Ask one short multiple-choice question at a time/);
@@ -119,7 +141,7 @@ test("northstar skill defines an interactive ask-question workflow from init to 
 });
 
 test("northstar skill requires Chrome automation when Project view APIs are unavailable", async () => {
-  const skill = await readFile(join(repoRoot, "skills/northstar/SKILL.md"), "utf8");
+  const skill = await readFile(join(repoRoot, "skills/northstar/references/project-viewer.md"), "utf8");
 
   assert.match(skill, /Project view API is unavailable/);
   assert.match(skill, /use Chrome automation to operate the GitHub UI/);
@@ -141,7 +163,7 @@ test("northstar skill requires Chrome automation when Project view APIs are unav
 });
 
 test("northstar skill documents raw sqlite inspection without imagined history columns", async () => {
-  const skill = await readFile(join(repoRoot, "skills/northstar/SKILL.md"), "utf8");
+  const skill = await readFile(join(repoRoot, "skills/northstar/references/recovery.md"), "utf8");
 
   assert.match(skill, /Raw SQLite Inspection/);
   assert.match(skill, /Prefer `inspect --summary`/);
@@ -150,4 +172,18 @@ test("northstar skill documents raw sqlite inspection without imagined history c
   assert.match(skill, /json_extract\(payload_json,'\$\.reason_code'\)/);
   assert.doesNotMatch(skill, /from_state/);
   assert.doesNotMatch(skill, /to_state/);
+});
+
+test("northstar skill documents CLI location and help lookup", async () => {
+  const skill = await readFile(join(repoRoot, "skills/northstar/SKILL.md"), "utf8");
+  const cli = await readFile(join(repoRoot, "skills/northstar/references/cli.md"), "utf8");
+
+  assert.match(skill, /CLI Location/);
+  assert.match(skill, /node --run northstar -- <command>/);
+  assert.match(cli, /Northstar CLI Reference/);
+  assert.match(cli, /package binary is `northstar`/);
+  assert.match(cli, /npm run northstar -- <command>/);
+  assert.match(cli, /node --run northstar -- --help/);
+  assert.match(cli, /node --run northstar -- watch --help/);
+  assert.match(cli, /tsx listen EPERM/);
 });

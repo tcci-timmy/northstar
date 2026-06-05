@@ -22,7 +22,7 @@ const IMPLEMENTATION_ARTIFACT = {
   pr: {
     url: "https://github.test/pull/17",
     number: 17,
-    head_ref: "northstar/issue-7-template-issue",
+    head_ref: "northstar/7",
     head_sha: "head-sha-17",
   },
   changed_files: ["src/example.ts"],
@@ -33,8 +33,8 @@ const IMPLEMENTATION_ARTIFACT = {
     path_checked: ".northstar/runtime/worktrees/issue-7-template-issue",
     base_source: "origin/main",
     base_commit: "base-sha-17",
-    expected_branch: "northstar/issue-7-template-issue",
-    observed_branch: "northstar/issue-7-template-issue",
+    expected_branch: "northstar/7",
+    observed_branch: "northstar/7",
     expected_head_sha: "head-sha-17",
     observed_head_sha: "head-sha-17",
     matches_expected: true,
@@ -66,8 +66,8 @@ function verificationArtifact(input: {
     },
     workspace_evidence: {
       path_checked: ".northstar/runtime/worktrees/issue-7-template-issue",
-      expected_branch: "northstar/issue-7-template-issue",
-      observed_branch: "northstar/issue-7-template-issue",
+      expected_branch: "northstar/7",
+      observed_branch: "northstar/7",
       expected_head_sha: "head-sha-17",
       observed_head_sha: "head-sha-17",
       matches_expected: true,
@@ -373,7 +373,8 @@ test("software-dev driver delegates git operations to implementation and release
   const pr = await driver.finalizeWorkerArtifact({ ...domainContext({}), branch: prepared.branch, changedFiles: ["src/example.ts"] });
   assert.match(worker.implementationPrompt, /implementation worker subagent owns git workspace setup/i);
   assert.match(worker.implementationPrompt, /"branch": "northstar\/7"/);
-  assert.match(worker.implementationPrompt, /"worktree_path_hint": ".northstar\/runtime\/worktrees\/issue-7-template-issue"/);
+  assert.match(worker.implementationPrompt, /"worktree_path_hint": "\/repo\/.northstar\/runtime\/worktrees\/issue-7-template-issue"/);
+  assert.match(worker.implementationPrompt, /"project_root_path": "\/repo"/);
   assert.match(worker.implementationPrompt, /"implementation_worker_must_create_worktree": true/);
   assert.match(worker.implementationPrompt, /"northstar_will_not_run_git": true/);
   assert.match(worker.implementationPrompt, /fetch task\.repo\.base_branch from origin/);
@@ -410,7 +411,7 @@ test("software-dev driver delegates git operations to implementation and release
   assert.equal(worker.verificationRoleName, "verifier_agent");
   assert.equal(pr.prNumber, 17);
   assert.equal(pr.prUrl, "https://github.test/pull/17");
-  assert.equal(pr.branch, "northstar/issue-7-template-issue");
+  assert.equal(pr.branch, "northstar/7");
   assert.equal(pr.commitSha, "head-sha-17");
 
   const release = await driver.releaseVerifiedItem({
@@ -431,6 +432,7 @@ test("software-dev driver delegates git operations to implementation and release
   assert.match(worker.releasePrompt, /release\.local_sync\.synced must be true/);
   assert.match(worker.releasePrompt, /release\.repo_root_sync\.status must be synced, skipped, or failed_retryable/);
   assert.match(worker.releasePrompt, /release\.worktree_cleanup\.removed must be true/);
+  assert.match(worker.releasePrompt, /labels_to_remove.*northstar:ready.*northstar:running.*northstar:verifying.*northstar:exception.*northstar:release-pending.*northstar:releasing/s);
   assert.match(worker.releasePrompt, /self-check that artifact_kind, issue_number, and role exactly match/);
   assert.match(worker.releasePrompt, /Canonical release_result JSON example:/);
   assert.equal(release.confirmed, true);
@@ -463,6 +465,94 @@ test("software-dev driver rejects implementation artifact with wrong kind", asyn
     () => driver.finalizeWorkerArtifact({ ...domainContext({}), branch: "", changedFiles: [] }),
     /agent result artifact_kind must be implementation_result/,
   );
+});
+
+test("software-dev driver rejects implementation artifacts for another issue branch", async () => {
+  const metrics = emptyMetrics();
+  const wrongBranchArtifact = {
+    ...IMPLEMENTATION_ARTIFACT,
+    pr: {
+      ...IMPLEMENTATION_ARTIFACT.pr,
+      head_ref: "northstar/8",
+      head_sha: "wrong-head-sha",
+    },
+    workspace_evidence: {
+      ...IMPLEMENTATION_ARTIFACT.workspace_evidence,
+      path_checked: ".northstar/runtime/worktrees/issue-8-other",
+      expected_branch: "northstar/8",
+      observed_branch: "northstar/8",
+      expected_head_sha: "wrong-head-sha",
+      observed_head_sha: "wrong-head-sha",
+      matches_expected: true,
+    },
+  };
+  const worker = new RecordingWorker({ implementationArtifact: wrongBranchArtifact });
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "pi",
+    runId: "northstar-test",
+    github: new ThrowingDeliveryGitHub(),
+    worker,
+    host: new QueuedHostSessionBridge(),
+    metrics,
+  });
+
+  await driver.prepareStage(domainContext({}));
+  await assert.rejects(
+    () => driver.finalizeWorkerArtifact({ ...domainContext({}), branch: "northstar/7", changedFiles: ["src/example.ts"] }),
+    /implementation_result pr\.head_ref must equal expected branch northstar\/7/,
+  );
+  assert.equal(metrics.software_dev_malformed_artifacts_rejected, 1);
+});
+
+test("software-dev driver keeps prepared branch isolated across concurrent issues", async () => {
+  const implementationArtifact31 = {
+    ...IMPLEMENTATION_ARTIFACT,
+    issue_number: 31,
+    pr: {
+      ...(IMPLEMENTATION_ARTIFACT.pr as Record<string, unknown>),
+      head_ref: "northstar/31",
+      head_sha: "3131313131313131313131313131313131313131",
+    },
+    workspace_evidence: {
+      ...(IMPLEMENTATION_ARTIFACT.workspace_evidence as Record<string, unknown>),
+      path_checked: "/repo/.northstar/runtime/worktrees/issue-31",
+      expected_branch: "northstar/31",
+      observed_branch: "northstar/31",
+      expected_head_sha: "3131313131313131313131313131313131313131",
+      observed_head_sha: "3131313131313131313131313131313131313131",
+      matches_expected: true,
+    },
+  };
+  const worker = new RecordingWorker({ implementationArtifact: implementationArtifact31 });
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-test",
+    github: new ThrowingDeliveryGitHub(),
+    worker,
+    host: new QueuedHostSessionBridge({ runId: "northstar-test", idGenerator: () => "nonce" }),
+    metrics: emptyMetrics(),
+    workspaceHints: { projectRoot: "/repo" },
+  });
+
+  const prepared31 = await driver.prepareStage(domainContext({ issueNumber: 31, issueTitle: "Issue thirty one" }));
+  const prepared32 = await driver.prepareStage(domainContext({ issueNumber: 32, issueTitle: "Issue thirty two" }));
+  assert.equal(prepared31.branch, "northstar/31");
+  assert.equal(prepared32.branch, "northstar/32");
+
+  const pr = await driver.finalizeWorkerArtifact(domainContext({
+    issueNumber: 31,
+    issueTitle: "Issue thirty one",
+    runtimeContext: {
+      branch: prepared31.branch,
+      worktree_path: prepared31.worktreePath,
+    },
+  }));
+
+  assert.equal(pr.branch, "northstar/31");
+  assert.match(worker.implementationPrompt, /"branch": "northstar\/31"/);
+  assert.doesNotMatch(worker.implementationPrompt, /"branch": "northstar\/32"/);
 });
 
 test("software-dev driver rejects non-json implementation artifact output", async () => {
@@ -611,14 +701,16 @@ test("software-dev worker output secret detector ignores task slug text", () => 
 });
 
 function domainContext(roleOverride: Record<string, unknown>): DomainDriverContext {
-  const { issueBody, runtimeContext, roleName, role, stageName, ...roleDefinitionOverride } = roleOverride;
+  const { issueBody, issueNumber, issueTitle, runtimeContext, roleName, role, stageName, ...roleDefinitionOverride } = roleOverride;
+  const number = typeof issueNumber === "number" ? issueNumber : 7;
+  const title = typeof issueTitle === "string" ? issueTitle : "Template issue";
   return {
     issue: {
-      id: "github:7",
-      number: 7,
-      title: "Template issue",
+      id: `github:${number}`,
+      number,
+      title,
       body: typeof issueBody === "string" ? issueBody : "Body details",
-      sourceUrl: "https://github.test/issues/7",
+      sourceUrl: `https://github.test/issues/${number}`,
     },
     workflow: {
       id: "issue_to_pr_release",

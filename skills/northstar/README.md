@@ -2,6 +2,15 @@
 
 This directory is the source of truth for the Northstar Codex skill.
 
+## Layout
+
+- `SKILL.md`: compact agent entrypoint, core rules, CLI location, and reference index.
+- `references/cli.md`: CLI entrypoint, help lookup, command table, and environment errors.
+- `references/operations.md`: setup, guided questions, planning, execution, status, and reports.
+- `references/recovery.md`: lifecycle states, worker/git boundaries, artifact retry routing, and raw SQLite inspection.
+- `references/project-viewer.md`: GitHub Project fields, views, Chrome fallback, and browser verification gate.
+- `templates/`: portable config and workflow templates copied into consumer repos.
+
 ## Sync
 
 Run from the Northstar repo root:
@@ -11,6 +20,23 @@ npm run skill:sync
 ```
 
 This overwrites the global skill at `~/.codex/skills/northstar` or `%USERPROFILE%\.codex\skills\northstar`.
+
+## Deploy To Agents
+
+Run from the Northstar repo root:
+
+```bash
+npm run skill:install-agents
+```
+
+This deploys the full skill directory, including references and templates, to every supported agent location and updates OpenCode command bindings:
+
+- Codex: `~/.codex/skills/northstar`
+- OpenCode: `~/.opencode/skills/northstar` plus `~/.opencode/opencode.json` command and skill path entries
+- Pi: `~/.pi/agent/skills/northstar` plus `~/.pi/agent/extensions/northstar`
+- Pi-agent legacy: `~/.pi-agent/skills/northstar` plus `~/.pi-agent/northstar`
+
+The installer returns a JSON object with `codex`, `opencode`, `pi`, and `piAgent` keys so operators can verify each target independently.
 
 ## Doctor
 
@@ -42,7 +68,7 @@ Use explicit config paths and let Northstar workers own feature git operations:
 
 ```bash
 npm run northstar -- inspect --config /path/to/consumer/.northstar.yaml --issue 15 --json
-npm run northstar -- watch --config /path/to/consumer/.northstar.yaml --bounded --max-cycles 40 --idle-timeout-seconds 120
+npm run northstar -- watch --config /path/to/consumer/.northstar.yaml --max-cycles 40 --interval-ms 5000 --log-json
 npm run northstar -- release --config /path/to/consumer/.northstar.yaml --issue 15 --confirmed
 npm run northstar -- reconcile --config /path/to/consumer/.northstar.yaml --issue 15
 ```

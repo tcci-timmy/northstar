@@ -23,7 +23,7 @@ const requiredCommands = [
   "northstar-report",
 ];
 
-test("northstar agent command installer enables codex claude opencode and pi-agent entries", async () => {
+test("northstar agent command installer deploys codex opencode pi and pi-agent skills", async () => {
   const { installAgentCommands } = await import(installerModule);
   const dir = await mkdtemp(join(tmpdir(), "northstar-agent-commands-"));
 
@@ -48,6 +48,10 @@ test("northstar agent command installer enables codex claude opencode and pi-age
 
     assert.equal(result.codex.targetDir, join(home, ".codex/skills/northstar"));
     assert.match(await readFile(join(home, ".codex/skills/northstar/SKILL.md"), "utf8"), /Northstar/);
+    assert.match(
+      await readFile(join(home, ".codex/skills/northstar/references/cli.md"), "utf8"),
+      /Northstar CLI Reference/,
+    );
 
     for (const command of requiredCommands) {
       const content = await readFile(join(home, ".claude/commands", `${command}.md`), "utf8");
@@ -67,7 +71,17 @@ test("northstar agent command installer enables codex claude opencode and pi-age
       assert.doesNotMatch(opencodeConfig.command[command].template, /__NORTHSTAR_ROOT__/);
     }
     assert.deepEqual(opencodeConfig.instructions, ["/existing/instructions.md", join(repoRoot, "docs/agent-playbooks/northstar-operator.md")]);
-    assert.deepEqual(opencodeConfig.skills.paths, ["/existing/skill", join(repoRoot, "skills/northstar")]);
+    assert.deepEqual(opencodeConfig.skills.paths, ["/existing/skill", join(home, ".opencode/skills/northstar")]);
+    assert.equal(result.opencode.skillDir, join(home, ".opencode/skills/northstar"));
+    assert.equal(result.opencode.skillPath, join(home, ".opencode/skills/northstar"));
+    assert.match(
+      await readFile(join(home, ".opencode/skills/northstar/SKILL.md"), "utf8"),
+      /Northstar Global Skill/,
+    );
+    assert.match(
+      await readFile(join(home, ".opencode/skills/northstar/templates/workflow.issue-to-pr-release.yaml"), "utf8"),
+      /issue_to_pr_release/,
+    );
 
     assert.match(
       await readFile(join(home, ".pi-agent/northstar/northstar-slash-command-prompt.md"), "utf8"),
@@ -81,6 +95,8 @@ test("northstar agent command installer enables codex claude opencode and pi-age
       await readFile(join(home, ".pi/agent/extensions/northstar/index.ts"), "utf8"),
       /registerCommand/,
     );
+    assert.equal(result.pi.extensionPath, join(home, ".pi/agent/extensions/northstar/index.ts"));
+    assert.equal(result.pi.skillDir, join(home, ".pi/agent/skills/northstar"));
     assert.match(
       await readFile(join(home, ".pi/agent/skills/northstar/SKILL.md"), "utf8"),
       /Northstar Global Skill/,
@@ -89,6 +105,9 @@ test("northstar agent command installer enables codex claude opencode and pi-age
       await readFile(join(home, ".pi/agent/skills/northstar/templates/workflow.issue-to-pr-release.yaml"), "utf8"),
       /issue_to_pr_release/,
     );
+    assert.equal(result.piAgent.promptPath, join(home, ".pi-agent/northstar/northstar-slash-command-prompt.md"));
+    assert.equal(result.piAgent.routerPath, join(home, ".pi-agent/northstar/northstar-slash-router.mjs"));
+    assert.equal(result.piAgent.skillDir, join(home, ".pi-agent/skills/northstar"));
     assert.match(
       await readFile(join(home, ".pi-agent/skills/northstar/SKILL.md"), "utf8"),
       /Northstar Global Skill/,

@@ -7,6 +7,7 @@ import type {
 } from "../../orchestrator/software-dev-driver.ts";
 import { buildCapabilityReport, parseHostModelReference, type HostCapabilityName } from "./capabilities.ts";
 import { piLoader } from "./sdk-loaders.ts";
+import { resolveWorkspaceDirectory } from "./workspace-directory.ts";
 
 export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
   private readonly loader: () => Promise<unknown>;
@@ -27,15 +28,15 @@ export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
   }
 
   async runImplementation(input: SoftwareDevWorkerInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("implement", input, this.implementationTimeoutMs, workspaceDirectory(input.worktree_path, this.workingDirectory));
+    return await this.run("implement", input, this.implementationTimeoutMs, await resolveWorkspaceDirectory(input.worktree_path, this.workingDirectory));
   }
 
   async runVerification(input: SoftwareDevVerificationInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("verify", input, this.verificationTimeoutMs, workspaceDirectory(input.worktree_path, this.workingDirectory));
+    return await this.run("verify", input, this.verificationTimeoutMs, await resolveWorkspaceDirectory(input.worktree_path, this.workingDirectory));
   }
 
   async runRelease(input: SoftwareDevReleaseInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("release", input, this.verificationTimeoutMs, workspaceDirectory(input.worktree_path, this.workingDirectory));
+    return await this.run("release", input, this.verificationTimeoutMs, await resolveWorkspaceDirectory(input.worktree_path, this.workingDirectory));
   }
 
   private async run(
@@ -48,12 +49,15 @@ export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
     const sdk = adaptPiSdk(await this.loader());
     const modelResolution = resolvePiModel(sdk, input.role?.model);
     const sessionManager = sdk.SessionManager.create(workingDirectory);
-    const result = await sdk.createAgentSession({
+    const sessionOptions: Record<string, unknown> = {
       cwd: workingDirectory,
-      agentDir: sdk.getAgentDir?.(),
       sessionManager,
+      ...(sdk.getAgentDir ? { agentDir: sdk.getAgentDir() } : {}),
+      ...(modelResolution.authStorage ? { authStorage: modelResolution.authStorage } : {}),
+      ...(modelResolution.modelRegistry ? { modelRegistry: modelResolution.modelRegistry } : {}),
       ...(modelResolution.model ? { model: modelResolution.model } : {}),
-    });
+    };
+    const result = await sdk.createAgentSession(sessionOptions);
     const session = adaptPiSession(result);
     await input.on_stream_session_started?.({
       stream_adapter: "pi",
@@ -99,17 +103,15 @@ export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
   }
 }
 
-function workspaceDirectory(worktreePath: string | undefined, fallback: string): string {
-  if (!worktreePath || worktreePath.startsWith("agent-owned://")) return fallback;
-  return worktreePath;
-}
-
 interface PiSdkAdapter {
   SessionManager: {
     create(cwd: string): unknown;
   };
+  AuthStorage?: {
+    create(): unknown;
+  };
   ModelRegistry?: {
-    create(): {
+    create(authStorage?: unknown): {
       find(provider: string, modelId: string): unknown;
     };
   };
@@ -154,7 +156,14 @@ function adaptPiSession(raw: unknown): PiSessionAdapter {
 function resolvePiModel(
   sdk: PiSdkAdapter,
   roleModel: string | undefined,
-): { model?: unknown; applied: HostCapabilityName[]; defaulted: HostCapabilityName[]; unsupported: HostCapabilityName[] } {
+): {
+  model?: unknown;
+  authStorage?: unknown;
+  modelRegistry?: unknown;
+  applied: HostCapabilityName[];
+  defaulted: HostCapabilityName[];
+  unsupported: HostCapabilityName[];
+} {
   const reference = parseHostModelReference(roleModel);
   if (!reference?.provider) {
     return { defaulted: ["model"], applied: [], unsupported: [] };
@@ -163,13 +172,14 @@ function resolvePiModel(
   if (sdk.ModelRegistry && typeof sdk.ModelRegistry.create !== "function") {
     throw new Error("HOST_SDK_CONFIG_INVALID: Pi SDK ModelRegistry missing create");
   }
-  const registry = sdk.ModelRegistry?.create();
+  const authStorage = typeof sdk.AuthStorage?.create === "function" ? sdk.AuthStorage.create() : undefined;
+  const registry = sdk.ModelRegistry?.create(authStorage);
   if (registry && typeof registry.find !== "function") {
     throw new Error("HOST_SDK_CONFIG_INVALID: Pi SDK ModelRegistry missing find");
   }
   const model = registry?.find(reference.provider, reference.modelId);
   if (model) {
-    return { model, applied: ["model"], defaulted: [], unsupported: [] };
+    return { model, authStorage, modelRegistry: registry, applied: ["model"], defaulted: [], unsupported: [] };
   }
   return { applied: [], defaulted: [], unsupported: ["model"] };
 }

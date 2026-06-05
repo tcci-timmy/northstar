@@ -30,8 +30,8 @@ export async function installAgentCommands({
   const codex = await syncGlobalSkill({ targetDir: join(home, ".codex/skills/northstar") });
   const claude = await installClaudeCommands({ home, northstarRoot });
   const opencode = await installOpenCodeCommands({ home, northstarRoot });
-  const pi = await installPiAgentPrompt({ home, northstarRoot });
-  return { codex, claude, opencode, pi };
+  const { pi, piAgent } = await installPiAgentPrompt({ home, northstarRoot });
+  return { codex, claude, opencode, pi, piAgent };
 }
 
 async function installClaudeCommands({ home, northstarRoot }) {
@@ -64,7 +64,9 @@ async function installOpenCodeCommands({ home, northstarRoot }) {
   const config = await readJsonIfExists(configPath, { $schema: "https://opencode.ai/config.json" });
   const commands = JSON.parse(renderTemplate(await readFile(join(northstarRoot, "integrations/opencode/northstar-commands.json"), "utf8"), { northstarRoot }));
   const playbookPath = join(northstarRoot, "docs/agent-playbooks/northstar-operator.md");
-  const skillPath = join(northstarRoot, "skills/northstar");
+  const sourceSkillDir = join(northstarRoot, "skills/northstar");
+  const skillPath = join(home, ".opencode/skills/northstar");
+  await copyDirectoryOverwrite(sourceSkillDir, skillPath);
   const instructions = Array.isArray(config.instructions) ? config.instructions : [];
   const skills = config.skills && typeof config.skills === "object" ? config.skills : {};
   const skillPaths = Array.isArray(skills.paths) ? skills.paths : [];
@@ -74,10 +76,10 @@ async function installOpenCodeCommands({ home, northstarRoot }) {
       ...(config.command ?? {}),
       ...commands,
     },
-    instructions: unique([...instructions, playbookPath]),
+    instructions: unique([...withoutNorthstarPlaybooks(instructions), playbookPath]),
     skills: {
       ...skills,
-      paths: unique([...skillPaths, skillPath]),
+      paths: unique([...withoutNorthstarSkillPaths(skillPaths), skillPath]),
     },
   };
   await mkdir(dirname(configPath), { recursive: true });
@@ -87,6 +89,7 @@ async function installOpenCodeCommands({ home, northstarRoot }) {
     commands: Object.keys(commands),
     playbookPath,
     skillPath,
+    skillDir: skillPath,
   };
 }
 
@@ -119,18 +122,38 @@ async function installPiAgentPrompt({ home, northstarRoot }) {
   await copyDirectoryOverwrite(sourceSkillDir, legacySkillTarget);
 
   return {
-    promptPath: join(legacyTarget, "northstar-slash-command-prompt.md"),
-    routerPath: join(legacyTarget, "northstar-slash-router.mjs"),
-    extensionPath: join(extensionTarget, "index.ts"),
-    skillPath: join(piSkillTarget, "SKILL.md"),
-    skillDir: piSkillTarget,
-    legacySkillPath: join(legacySkillTarget, "SKILL.md"),
-    legacySkillDir: legacySkillTarget,
+    pi: {
+      extensionPath: join(extensionTarget, "index.ts"),
+      skillPath: join(piSkillTarget, "SKILL.md"),
+      skillDir: piSkillTarget,
+    },
+    piAgent: {
+      promptPath: join(legacyTarget, "northstar-slash-command-prompt.md"),
+      routerPath: join(legacyTarget, "northstar-slash-router.mjs"),
+      skillPath: join(legacySkillTarget, "SKILL.md"),
+      skillDir: legacySkillTarget,
+      legacyCommandDir: legacyTarget,
+    },
   };
 }
 
 function unique(values) {
   return [...new Set(values.filter((value) => typeof value === "string" && value.trim() !== ""))];
+}
+
+function withoutNorthstarSkillPaths(values) {
+  return values.filter((value) => !isNormalizedSuffix(value, "/skills/northstar"));
+}
+
+function withoutNorthstarPlaybooks(values) {
+  return values.filter((value) => !isNormalizedSuffix(value, "/docs/agent-playbooks/northstar-operator.md"));
+}
+
+function isNormalizedSuffix(value, suffix) {
+  if (typeof value !== "string") {
+    return false;
+  }
+  return value.replaceAll("\\", "/").replace(/\/+$/, "").endsWith(suffix);
 }
 
 async function writeRenderedFile(source, target, context) {

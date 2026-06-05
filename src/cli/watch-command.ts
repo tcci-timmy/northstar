@@ -17,14 +17,42 @@ export interface WatchCommandOptions {
 }
 
 export function parseWatchOptions(args: string[]): WatchCommandOptions {
-  return {
-    configPath: optionValue(args, "--config") ?? ".northstar.yaml",
-    maxCycles: numberOption(args, "--max-cycles"),
-    intervalMs: numberOption(args, "--interval-ms") ?? 1000,
-    logJson: args.includes("--log-json"),
+  const parsed: WatchCommandOptions = {
+    configPath: ".northstar.yaml",
+    maxCycles: undefined,
+    intervalMs: 1000,
+    logJson: false,
   };
-}
 
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "--log-json") {
+      parsed.logJson = true;
+      continue;
+    }
+    if (arg === "--config") {
+      parsed.configPath = requiredOptionValue(args, index, arg);
+      index += 1;
+      continue;
+    }
+    if (arg === "--max-cycles") {
+      parsed.maxCycles = parseNonNegativeInteger(requiredOptionValue(args, index, arg), arg);
+      index += 1;
+      continue;
+    }
+    if (arg === "--interval-ms") {
+      parsed.intervalMs = parseNonNegativeInteger(requiredOptionValue(args, index, arg), arg);
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("--")) {
+      throw new Error(`Unknown watch option: ${arg}`);
+    }
+    throw new Error(`Unexpected watch argument: ${arg}`);
+  }
+
+  return parsed;
+}
 export function createWatchOrchestratorRunner(options: {
   runCycle(): Promise<{ activeIssues: number; effectsStarted: number; historyRows?: number; summary?: Record<string, unknown> }>;
 }) {
@@ -144,6 +172,7 @@ export async function runWatchCommand(args: string[], io: { log(line: string): v
     const loop = createWatchLoop({
       intervalMs: options.intervalMs,
       maxCycles: options.maxCycles,
+      heartbeatIntervalMs: Math.max(1_000, Math.min(options.intervalMs, Math.floor(config.runtime.watchLockStaleSeconds * 1_000 / 3))),
       acquireWriter: async () => {
         const result = await acquireFileWatchWriter({
           path: lockPath,
@@ -178,14 +207,15 @@ export async function runWatchCommand(args: string[], io: { log(line: string): v
   }
 }
 
-function optionValue(args: string[], option: string): string | undefined {
-  const index = args.indexOf(option);
-  return index === -1 ? undefined : args[index + 1];
+function requiredOptionValue(args: string[], index: number, option: string): string {
+  const value = args[index + 1];
+  if (value === undefined || value.startsWith("--")) {
+    throw new Error(`${option} requires a value`);
+  }
+  return value;
 }
 
-function numberOption(args: string[], option: string): number | undefined {
-  const value = optionValue(args, option);
-  if (value === undefined) return undefined;
+function parseNonNegativeInteger(value: string, option: string): number {
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed < 0) {
     throw new Error(`${option} must be a non-negative integer`);

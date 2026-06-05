@@ -179,7 +179,7 @@ test("codex sdk worker waits for streamed thread id before reporting stream sess
   assert.equal(result.final_response, "done delayed");
 });
 
-test("codex sdk worker keeps repo root as implementation working directory for agent-owned workspaces", async () => {
+test("codex sdk worker isolates agent-owned implementation sessions in issue stage roots", async () => {
   let workingDirectory = "";
   const worker = new CodexSdkSoftwareDevWorker({
     workingDirectory: "/consumer-root",
@@ -209,10 +209,10 @@ test("codex sdk worker keeps repo root as implementation working directory for a
     prompt: "implement",
   });
 
-  assert.equal(workingDirectory, "/consumer-root");
+  assert.equal(workingDirectory, "/consumer-root/.northstar/runtime/stage-roots/issue-1");
 });
 
-test("codex sdk worker keeps repo root as verification working directory for agent-owned workspaces", async () => {
+test("codex sdk worker isolates agent-owned verification sessions in issue stage roots", async () => {
   let workingDirectory = "";
   const worker = new CodexSdkSoftwareDevWorker({
     workingDirectory: "/consumer-root",
@@ -239,7 +239,7 @@ test("codex sdk worker keeps repo root as verification working directory for age
     prompt: "verify",
   });
 
-  assert.equal(workingDirectory, "/consumer-root");
+  assert.equal(workingDirectory, "/consumer-root/.northstar/runtime/stage-roots/issue-1");
 });
 
 test("codex sdk worker rejects invalid sdk exports", async () => {
@@ -366,7 +366,7 @@ test("opencode sdk worker uses issue worktree as verification working directory"
   assert.equal(promptDirectory, "/consumer-root/.northstar/runtime/worktrees/issue-1");
 });
 
-test("opencode sdk worker keeps repo root as implementation working directory for agent-owned workspaces", async () => {
+test("opencode sdk worker isolates agent-owned implementation sessions in issue stage roots", async () => {
   let createDirectory = "";
   let promptDirectory = "";
   const worker = new OpenCodeSdkSoftwareDevWorker({
@@ -400,8 +400,8 @@ test("opencode sdk worker keeps repo root as implementation working directory fo
     prompt: "implement",
   });
 
-  assert.equal(createDirectory, "/consumer-root");
-  assert.equal(promptDirectory, "/consumer-root");
+  assert.equal(createDirectory, "/consumer-root/.northstar/runtime/stage-roots/issue-1");
+  assert.equal(promptDirectory, "/consumer-root/.northstar/runtime/stage-roots/issue-1");
 });
 
 test("opencode sdk worker supports legacy SDK client shape and applies role agent", async () => {
@@ -641,6 +641,12 @@ test("pi sdk worker starts session, prompts, extracts final assistant text, and 
 
   assert.deepEqual(sessionManagers, [{ cwd: "/repo/.northstar/runtime/worktrees/issue-1" }]);
   assert.equal(createOptions[0].cwd, "/repo/.northstar/runtime/worktrees/issue-1");
+  assert.equal(typeof createOptions[0].authStorage, "object");
+  assert.equal(typeof createOptions[0].modelRegistry, "object");
+  assert.equal(
+    (createOptions[0].modelRegistry as { authStorage?: unknown }).authStorage,
+    createOptions[0].authStorage,
+  );
   assert.equal((createOptions[0].model as { id: string }).id, "gpt-5");
   assert.equal(result.root_session_id, "pi-session-1");
   assert.equal(result.child_run_id, "pi-session-1:implement");
@@ -724,7 +730,7 @@ test("pi sdk worker uses issue worktree as verification working directory", asyn
   assert.equal(createOptions[0].cwd, "/repo/.northstar/runtime/worktrees/issue-1");
 });
 
-test("pi sdk worker keeps repo root as verification working directory for agent-owned workspaces", async () => {
+test("pi sdk worker isolates agent-owned verification sessions in issue stage roots", async () => {
   const sessionManagers: Array<{ cwd: string }> = [];
   const createOptions: Record<string, unknown>[] = [];
   const worker = new PiSdkSoftwareDevWorker({
@@ -753,8 +759,8 @@ test("pi sdk worker keeps repo root as verification working directory for agent-
     timeout_ms: 5_000,
   });
 
-  assert.deepEqual(sessionManagers, [{ cwd: "/repo" }]);
-  assert.equal(createOptions[0].cwd, "/repo");
+  assert.deepEqual(sessionManagers, [{ cwd: "/repo/.northstar/runtime/stage-roots/issue-1" }]);
+  assert.equal(createOptions[0].cwd, "/repo/.northstar/runtime/stage-roots/issue-1");
 });
 
 test("pi sdk worker rejects missing final assistant text", async () => {
@@ -1124,9 +1130,18 @@ function fakePiSdk(input: {
         return { cwd };
       },
     },
-    ModelRegistry: {
+    AuthStorage: {
       create() {
+        return { kind: "auth-storage" };
+      },
+    },
+    ModelRegistry: {
+      create(authStorage: unknown) {
+        if (!authStorage) {
+          throw new Error("fake Pi SDK ModelRegistry.create requires authStorage");
+        }
         return {
+          authStorage,
           find(provider: string, modelId: string) {
             if (!input.model) return undefined;
             return input.model.provider === provider && input.model.id === modelId ? input.model : undefined;

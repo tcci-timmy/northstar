@@ -302,10 +302,8 @@ export class SoftwareDevDomainDriver implements DomainDriver {
   private readonly metrics: SoftwareDevMetrics;
   private readonly baseBranch: string;
   private readonly workspaceHints: SoftwareDevWorkspaceHints;
-  private branch = "";
   private fixturePath = "";
   private fixtureContent = "";
-  private worktreePath = "";
 
   constructor(input: {
     repo: string;
@@ -330,13 +328,18 @@ export class SoftwareDevDomainDriver implements DomainDriver {
     this.workspaceHints = input.workspaceHints ?? {};
   }
 
+  private workspaceFor(input: DomainDriverContext): StagePreparation {
+    const slug = issueSlug(input.issue.number, input.issue.title);
+    return {
+      branch: stringField(input.runtimeContext.branch) ?? `northstar/${input.issue.number}`,
+      worktreePath: stringField(input.runtimeContext.worktree_path) ?? `agent-owned://${this.kind}/${this.runId}/${slug}`,
+    };
+  }
+
   async prepareStage(input: DomainDriverContext): Promise<StagePreparation> {
     this.fixturePath = "";
     this.fixtureContent = "";
-    const slug = issueSlug(input.issue.number, input.issue.title);
-    this.branch = stringField(input.runtimeContext.branch) ?? `northstar/${input.issue.number}`;
-    this.worktreePath = stringField(input.runtimeContext.worktree_path) ?? `agent-owned://${this.kind}/${this.runId}/${slug}`;
-    return { worktreePath: this.worktreePath, branch: this.branch };
+    return this.workspaceFor(input);
   }
 
   async finalizeWorkerArtifact(input: FinalizeWorkerArtifactInput): Promise<PullRequestResult> {
@@ -363,6 +366,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
 
   async recoverVerifierArtifact(input: RecoverVerifierArtifactInput): Promise<PullRequestResult> {
     const verificationRole = resolveVerificationRole(input);
+    const workspace = this.workspaceFor(input);
     const task = buildSoftwareDevAgentTask({
       taskKind: "verification",
       runId: this.runId,
@@ -370,13 +374,13 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       stage: "verification",
       attempt: numericRuntimeAttempt(input.runtimeContext),
       repo: repoTaskMetadata(this.repo, this.baseBranch),
-      workspace: workspaceTaskMetadata(this.worktreePath, this.branch, this.workspaceHints),
+      workspace: workspaceTaskMetadata(workspace.worktreePath, workspace.branch, this.workspaceHints),
       issue: issueTaskMetadata(input),
       expectedArtifactKind: "verification_result",
     });
     const promptBase = buildSoftwareDevAgentStagePrompt(task, {
       context: input,
-      branch: this.branch,
+      branch: workspace.branch,
       expectedArtifactFields: ["browser_evidence"],
       artifactMetadata: {
         prNumber: input.pullRequest.prNumber,
@@ -402,6 +406,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
   }
 
   private async runImplementationWorker(input: DomainDriverContext): Promise<Record<string, unknown>> {
+    const workspace = this.workspaceFor(input);
     const task = buildSoftwareDevAgentTask({
       taskKind: "implementation",
       runId: this.runId,
@@ -409,13 +414,13 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       stage: input.stage.name,
       attempt: numericRuntimeAttempt(input.runtimeContext),
       repo: repoTaskMetadata(this.repo, this.baseBranch),
-      workspace: workspaceTaskMetadata(this.worktreePath, this.branch, this.workspaceHints),
+      workspace: workspaceTaskMetadata(workspace.worktreePath, workspace.branch, this.workspaceHints),
       issue: issueTaskMetadata(input),
       expectedArtifactKind: "implementation_result",
     });
     const prompt = buildSoftwareDevAgentStagePrompt(task, {
       context: input,
-      branch: this.branch,
+      branch: workspace.branch,
       expectedArtifactFields: ["changed_files"],
     });
     const implementation = await this.worker.runImplementation({
@@ -424,8 +429,8 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       issue_number: input.issue.number,
       issue_url: input.issue.sourceUrl,
       repo: this.repo,
-      branch: this.branch,
-      worktree_path: this.worktreePath,
+      branch: workspace.branch,
+      worktree_path: workspace.worktreePath,
       fixture_path: this.fixturePath,
       fixture_content: this.fixtureContent,
       prompt,
@@ -437,12 +442,21 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       issueNumber: input.issue.number,
       roleName: input.role.name,
     });
+    try {
+      validateImplementationArtifactBinding(artifact, workspace.branch);
+    } catch (error) {
+      if (error instanceof ArtifactValidationError) {
+        this.metrics.software_dev_malformed_artifacts_rejected += 1;
+      }
+      throw error;
+    }
     this.metrics.software_dev_driver_shell_fallbacks += implementation.shell_fallbacks;
     return artifact;
   }
 
 
   async releaseVerifiedItem(input: ReleaseVerifiedItemInput): Promise<ReleaseResult> {
+    const workspace = this.workspaceFor(input);
     const task = buildSoftwareDevAgentTask({
       taskKind: "release",
       runId: this.runId,
@@ -450,13 +464,13 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       stage: input.stage.name,
       attempt: numericRuntimeAttempt(input.runtimeContext),
       repo: repoTaskMetadata(this.repo, this.baseBranch),
-      workspace: workspaceTaskMetadata(this.worktreePath, this.branch, this.workspaceHints),
+      workspace: workspaceTaskMetadata(workspace.worktreePath, workspace.branch, this.workspaceHints),
       issue: issueTaskMetadata(input),
       expectedArtifactKind: "release_result",
     });
     const prompt = buildSoftwareDevAgentStagePrompt(task, {
       context: input,
-      branch: this.branch,
+      branch: workspace.branch,
       expectedArtifactFields: ["release", "issue_update"],
       artifactMetadata: releaseArtifactMetadata(input),
     });
@@ -464,7 +478,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       ...softwareDevWorkerRoleContext(input.role),
       on_stream_session_started: input.recordStreamSession,
       prompt,
-      worktree_path: this.worktreePath,
+      worktree_path: workspace.worktreePath,
       task_json: task,
       expected_artifact_kind: "release_result",
     });
@@ -500,6 +514,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
     promptOverride?: string,
     verificationRole: DomainDriverContext["role"] = input.role,
   ): Promise<Record<string, unknown>> {
+    const workspace = this.workspaceFor(input);
     const task = buildSoftwareDevAgentTask({
       taskKind: "verification",
       runId: this.runId,
@@ -507,13 +522,13 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       stage: "verification",
       attempt: numericRuntimeAttempt(input.runtimeContext),
       repo: repoTaskMetadata(this.repo, this.baseBranch),
-      workspace: workspaceTaskMetadata(this.worktreePath, this.branch),
+      workspace: workspaceTaskMetadata(workspace.worktreePath, workspace.branch, this.workspaceHints),
       issue: issueTaskMetadata(input),
       expectedArtifactKind: "verification_result",
     });
     const prompt = promptOverride ?? buildSoftwareDevAgentStagePrompt(task, {
       context: input,
-      branch: this.branch,
+      branch: workspace.branch,
       expectedArtifactFields: ["browser_evidence"],
       artifactMetadata: {
         prNumber: pullRequest.prNumber,
@@ -527,7 +542,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       on_stream_session_started: input.recordStreamSession,
       pr_url: pullRequest.prUrl,
       expected_fixture_path: this.fixturePath,
-      worktree_path: this.worktreePath,
+      worktree_path: workspace.worktreePath,
       prompt,
       task_json: task,
       expected_artifact_kind: "verification_result",
@@ -712,10 +727,13 @@ function workspaceTaskMetadata(workspaceUri: string, branch: string, hints: Soft
   const syncWorktreePath = projectRoot && hints.syncWorktreeDir
     ? resolve(projectRoot, hints.syncWorktreeDir)
     : undefined;
+  const worktreePathHint = projectRoot
+    ? resolve(projectRoot, ".northstar", "runtime", "worktrees", slug)
+    : `.northstar/runtime/worktrees/${slug}`;
   return {
     workspace_uri: workspaceUri,
     branch,
-    worktree_path_hint: `.northstar/runtime/worktrees/${slug}`,
+    worktree_path_hint: worktreePathHint,
     ...(projectRoot ? { project_root_path: projectRoot } : {}),
     ...(syncWorktreePath ? { sync_worktree_path_hint: syncWorktreePath } : {}),
   };
@@ -1041,6 +1059,8 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
       "- Allowed status values: ready_for_verification, blocked, failed_retryable, failed_terminal.",
       "- For status blocked or failed_retryable, set retryable=true. For ready_for_verification or failed_terminal, set retryable=false.",
       "- For status ready_for_verification, include workspace_evidence proving task.workspace.worktree_path_hint is on task.workspace.branch at the PR head commit with matches_expected=true.",
+      "- For status ready_for_verification, pr.head_ref, workspace_evidence.expected_branch, and workspace_evidence.observed_branch must exactly equal task.workspace.branch. Do not report a PR or branch from another issue.",
+      "- For status ready_for_verification, pr.head_sha, workspace_evidence.expected_head_sha, and workspace_evidence.observed_head_sha must all identify the same head commit.",
       "- For status ready_for_verification, workspace_evidence.base_source must identify the fetched remote base or managed sync workspace used to create/reuse the issue branch, such as origin/main or task.workspace.sync_worktree_path_hint, and workspace_evidence.base_commit must include that base commit SHA.",
       "Canonical implementation_result JSON example:",
       JSON.stringify({
@@ -1097,6 +1117,7 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
       "- For status completed, release.local_sync is the required detached managed sync workspace state. A stale or unsynced project root must not make completed fail when release.local_sync is current.",
       "- For status completed, release.repo_root_sync.status must be synced, skipped, or failed_retryable. If status is skipped or failed_retryable, release.repo_root_sync.reason must explain why the project root was not synced.",
       "- For status completed, release.worktree_cleanup.removed must be true and release.worktree_cleanup.path must identify the removed issue worktree.",
+      "- For status completed, issue_update.labels_to_remove must include stale lifecycle labels: northstar:ready, northstar:running, northstar:verifying, northstar:exception, northstar:release-pending, and northstar:releasing.",
       "- The release worker must merge the PR into the configured base branch, sync the detached managed local base workspace to the remote base branch, attempt best-effort project root sync, remove the issue worktree, and self-check these release fields before returning.",
       "Canonical release_result JSON example:",
       JSON.stringify({
@@ -1131,7 +1152,14 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
           comment_summary: `Released via PR #${prNumber}.`,
           close_issue: true,
           labels_to_add: ["northstar:released"],
-          labels_to_remove: ["northstar:ready"],
+          labels_to_remove: [
+            "northstar:ready",
+            "northstar:running",
+            "northstar:verifying",
+            "northstar:exception",
+            "northstar:release-pending",
+            "northstar:releasing",
+          ],
         },
         evidence: [
           { type: "merge_commit", value: mergeSha },
@@ -1161,6 +1189,53 @@ function prNumberFromRuntimeContext(runtimeContext: DomainDriverContext["runtime
     if (typeof value === "number" && Number.isInteger(value) && value > 0) return value;
   }
   return undefined;
+}
+
+function validateImplementationArtifactBinding(artifact: Record<string, unknown>, expectedBranch: string): void {
+  const pr = objectRecord(artifact.pr, "pr");
+  const workspace = objectRecord(artifact.workspace_evidence, "workspace_evidence");
+  const headRef = stringFieldRequired(pr.head_ref, "pr.head_ref");
+  const headSha = stringFieldRequired(pr.head_sha, "pr.head_sha");
+  const expectedWorkspaceBranch = stringFieldRequired(workspace.expected_branch, "workspace_evidence.expected_branch");
+  const observedWorkspaceBranch = stringFieldRequired(workspace.observed_branch, "workspace_evidence.observed_branch");
+  const expectedHeadSha = stringFieldRequired(workspace.expected_head_sha, "workspace_evidence.expected_head_sha");
+  const observedHeadSha = stringFieldRequired(workspace.observed_head_sha, "workspace_evidence.observed_head_sha");
+
+  if (headRef !== expectedBranch) {
+    throw new ArtifactValidationError(
+      "ARTIFACT_BINDING_MISMATCH",
+      "pr.head_ref",
+      `implementation_result pr.head_ref must equal expected branch ${expectedBranch}`,
+    );
+  }
+  if (expectedWorkspaceBranch !== expectedBranch) {
+    throw new ArtifactValidationError(
+      "ARTIFACT_BINDING_MISMATCH",
+      "workspace_evidence.expected_branch",
+      `implementation_result workspace_evidence.expected_branch must equal expected branch ${expectedBranch}`,
+    );
+  }
+  if (observedWorkspaceBranch !== expectedBranch) {
+    throw new ArtifactValidationError(
+      "ARTIFACT_BINDING_MISMATCH",
+      "workspace_evidence.observed_branch",
+      `implementation_result workspace_evidence.observed_branch must equal expected branch ${expectedBranch}`,
+    );
+  }
+  if (expectedHeadSha !== headSha) {
+    throw new ArtifactValidationError(
+      "ARTIFACT_BINDING_MISMATCH",
+      "workspace_evidence.expected_head_sha",
+      "implementation_result workspace_evidence.expected_head_sha must equal pr.head_sha",
+    );
+  }
+  if (observedHeadSha !== headSha) {
+    throw new ArtifactValidationError(
+      "ARTIFACT_BINDING_MISMATCH",
+      "workspace_evidence.observed_head_sha",
+      "implementation_result workspace_evidence.observed_head_sha must equal pr.head_sha",
+    );
+  }
 }
 
 export function validateWorkerOutput(kind: string, role: string, finalResponse: string, metrics: SoftwareDevMetrics): void {

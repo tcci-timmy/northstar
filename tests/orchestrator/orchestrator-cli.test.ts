@@ -433,6 +433,54 @@ test("resumeIssue restores quarantined issue to ready", async () => {
   }
 });
 
+test("quarantineIssue blocks active issue and records operator reason", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-quarantine-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain: new FakeDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 304,
+      title: "Quarantine active",
+      body: "Quarantine flow",
+      sourceUrl: "https://github.test/issues/304",
+      labels: ["northstar:ready"],
+    });
+    await orchestrator.startIssue({ issueId: "github:304" });
+
+    const result = await orchestrator.quarantineIssue({
+      issueId: "github:304",
+      reason: "validation run invalidated by duplicate watch",
+    });
+    const snapshot = store.getIssue("github:304");
+
+    assert.equal(result.quarantined, true);
+    assert.equal(snapshot.lifecycle_state, "quarantined");
+    assert.equal(snapshot.current_session_id, undefined);
+    assert.equal(snapshot.runtime_context_json.owner_lease, undefined);
+    assert.equal(snapshot.runtime_context_json.stage_cursor, undefined);
+    assert.equal(snapshot.runtime_context_json.child_runs?.[0]?.status, "blocked");
+    assert.equal(
+      store.listHistory("github:304").some((entry) => (
+        entry.event_type === "operator_quarantine"
+        && entry.payload.reason === "validation run invalidated by duplicate watch"
+      )),
+      true,
+    );
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("resumeIssue can immediately restart quarantined issue", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-resume-running-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));

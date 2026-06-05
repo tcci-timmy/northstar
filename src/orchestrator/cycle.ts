@@ -817,6 +817,32 @@ export function createProductionOrchestrator(options: {
       };
     },
 
+    async quarantineIssue(input: { issueId: string; reason: string }) {
+      const snapshot = options.store.getIssue(input.issueId);
+      const quarantined = applyRuntimeEvents(snapshot, workflow, [{
+        type: "operator_quarantine",
+        reason: input.reason,
+      }]);
+      if (quarantined.operatorMessages.length > 0) {
+        const message = quarantined.operatorMessages.map((item) => `${item.code}: ${item.message}`).join("; ");
+        throw new Error(message);
+      }
+
+      options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, quarantined.history, quarantined.snapshot);
+      await syncIssueProgress(options.observability, quarantined.snapshot, options.now(), `Operator quarantined issue: ${input.reason}`);
+      await syncProjectProjection(options.observability, manual, options.store, quarantined.snapshot, workflow, options.projectId, {
+        persistSyncedMarker: true,
+        persistRetryMarker: true,
+        now: options.now(),
+        progress: options.progress,
+      });
+
+      return {
+        quarantined: true,
+        issue: quarantined.snapshot,
+      };
+    },
+
     async resumeIssue(input: { issueId: string; reason: string; targetLifecycle: "ready" | "running" }) {
       const snapshot = options.store.getIssue(input.issueId);
       const resumed = applyRuntimeEvents(snapshot, workflow, [{

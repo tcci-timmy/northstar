@@ -121,6 +121,7 @@ function gitOwnershipInstructions(task: SoftwareDevAgentTask): string[] {
       "Record the base you used in workspace_evidence.base_source and workspace_evidence.base_commit before returning ready_for_verification.",
       "Do not checkout the local base branch in the issue worktree or sync workspace; keep base sync workspaces detached from origin/task.repo.base_branch so project root main being checked out does not block the agent flow.",
       "If the issue worktree already exists for a retry, inspect it and continue from it when it is on the expected branch. Only recreate the same hinted worktree when it is missing, corrupt, or on an unrecoverably wrong branch.",
+      "Never reuse a worktree, branch, pull request, or pushed commit belonging to a different issue number. If the hinted worktree is on any branch other than task.workspace.branch, switch only after confirming it is the same issue branch; otherwise recreate the hinted worktree for this issue.",
       "Do not edit the repository root for implementation work. Work inside the issue worktree you create or reuse.",
       "The implementation worker subagent owns commit, push, and pull-request creation or reuse. Northstar will not run git.",
     ];

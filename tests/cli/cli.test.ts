@@ -61,6 +61,7 @@ test("runNorthstarCli rejects unknown commands", () => {
 test("northstar help lists command surface", () => {
   assert.match(formatNorthstarHelp(), /northstar init/);
   assert.match(formatNorthstarHelp(), /northstar retry-sync/);
+  assert.match(formatNorthstarHelp(), /northstar quarantine/);
   assert.match(formatNorthstarHelp(), /northstar resume/);
 });
 
@@ -226,4 +227,6 @@ test("parseWatchOptions returns defaults and rejects invalid numeric bounds", ()
   });
   assert.throws(() => parseWatchOptions(["--max-cycles", "-1"]), /--max-cycles/);
   assert.throws(() => parseWatchOptions(["--interval-ms", "1.5"]), /--interval-ms/);
+  assert.throws(() => parseWatchOptions(["--bounded"]), /Unknown watch option: --bounded/);
+  assert.throws(() => parseWatchOptions(["--config"]), /--config requires a value/);
 });

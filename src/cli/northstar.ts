@@ -12,6 +12,7 @@ export const CLI_COMMANDS = [
   "heartbeat",
   "release",
   "repair-runtime",
+  "quarantine",
   "resume",
   "inspect",
   "plan-grill",
