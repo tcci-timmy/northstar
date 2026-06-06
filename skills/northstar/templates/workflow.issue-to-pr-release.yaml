@@ -133,6 +133,15 @@ workflow:
         on_exhausted:
           type: quarantine
 
+      - name: release_artifact_rejected_retries_release
+        match:
+          category: runtime_invariant
+          summary: release_artifact_rejected_retryable
+        action:
+          type: retry_same_stage
+        on_exhausted:
+          type: quarantine
+
       - name: verifier_artifact_rejected_returns_to_implementation
         match:
           category: runtime_invariant

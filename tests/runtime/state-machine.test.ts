@@ -1141,6 +1141,8 @@ test("completed release child artifact forces terminal completion even from stal
         worktree_cleanup: {
           path: ".northstar/runtime/worktrees/issue-13",
           removed: true,
+          path_exists_after: false,
+          git_worktree_list_contains_path_after: false,
         },
       },
       issue_update: {
@@ -1174,6 +1176,8 @@ test("completed release child artifact forces terminal completion even from stal
   assert.deepEqual(result.snapshot.runtime_context_json.release?.worktree_cleanup, {
     path: ".northstar/runtime/worktrees/issue-13",
     removed: true,
+    path_exists_after: false,
+    git_worktree_list_contains_path_after: false,
   });
 });
 

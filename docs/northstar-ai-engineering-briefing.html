@@ -1,0 +1,837 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Northstar：讓 AI 開發變成可治理的工程系統</title>
+    <style>
+      :root {
+        --bg: #0d1b2a;
+        --bg-2: #111f33;
+        --panel: #1b263b;
+        --panel-2: #22344d;
+        --line: #415a77;
+        --line-soft: rgba(120, 141, 169, 0.42);
+        --text: #e0e1dd;
+        --muted: #a9bdd0;
+        --faint: #748cab;
+        --accent: #ffc300;
+        --accent-2: #ffd60a;
+        --ok: #62d394;
+        --warn: #ff9f1c;
+        --danger: #ff5d73;
+        --blue: #7bb7ff;
+        --purple: #b69cff;
+        --shadow: 0 24px 80px rgba(0, 0, 0, 0.35);
+      }
+
+      * { box-sizing: border-box; }
+      html {
+        scroll-behavior: smooth;
+        scroll-snap-type: y mandatory;
+      }
+      body {
+        margin: 0;
+        color: var(--text);
+        font-family: Inter, "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, sans-serif;
+        background:
+          radial-gradient(1100px 620px at 0% 0%, rgba(65, 90, 119, 0.44), transparent 58%),
+          radial-gradient(900px 540px at 100% 8%, rgba(255, 195, 0, 0.13), transparent 52%),
+          linear-gradient(160deg, #08111d 0%, var(--bg) 50%, #0a1524 100%);
+        line-height: 1.58;
+        overflow-x: hidden;
+      }
+
+      body::before {
+        content: "";
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        background-image:
+          linear-gradient(rgba(255,255,255,0.035) 1px, transparent 1px),
+          linear-gradient(90deg, rgba(255,255,255,0.035) 1px, transparent 1px);
+        background-size: 48px 48px;
+        mask-image: radial-gradient(circle at 50% 30%, black, transparent 76%);
+        z-index: -1;
+      }
+
+      a { color: inherit; }
+
+      .deck-nav {
+        position: fixed;
+        right: 22px;
+        top: 50%;
+        transform: translateY(-50%);
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        z-index: 20;
+      }
+      .dot {
+        width: 11px;
+        height: 11px;
+        border-radius: 999px;
+        border: 1px solid rgba(255,255,255,0.55);
+        background: rgba(255,255,255,0.12);
+        cursor: pointer;
+        transition: transform 160ms ease, background 160ms ease, border-color 160ms ease;
+      }
+      .dot.active {
+        background: var(--accent);
+        border-color: var(--accent-2);
+        transform: scale(1.45);
+      }
+
+      .topbar {
+        position: fixed;
+        top: 14px;
+        left: 50%;
+        transform: translateX(-50%);
+        width: min(1160px, calc(100vw - 40px));
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        z-index: 18;
+        color: var(--muted);
+        font-size: 12px;
+        letter-spacing: .08em;
+        text-transform: uppercase;
+        pointer-events: none;
+      }
+      .progress-track {
+        width: 220px;
+        height: 4px;
+        border-radius: 999px;
+        background: rgba(255,255,255,0.12);
+        overflow: hidden;
+      }
+      .progress-fill {
+        height: 100%;
+        width: 8.3%;
+        background: linear-gradient(90deg, var(--accent), var(--accent-2));
+      }
+
+      .slide {
+        min-height: 100vh;
+        scroll-snap-align: start;
+        display: grid;
+        place-items: center;
+        padding: 74px 7vw 52px;
+        position: relative;
+      }
+      .slide-inner {
+        width: min(1120px, 100%);
+        border: 1px solid var(--line-soft);
+        background: rgba(13, 27, 42, 0.76);
+        border-radius: 28px;
+        box-shadow: var(--shadow);
+        padding: clamp(24px, 4vw, 48px);
+        position: relative;
+        overflow: hidden;
+      }
+      .slide-inner::after {
+        content: "";
+        position: absolute;
+        right: -100px;
+        top: -100px;
+        width: 280px;
+        height: 280px;
+        border-radius: 999px;
+        background: radial-gradient(circle, rgba(255,195,0,.14), transparent 64%);
+        pointer-events: none;
+      }
+
+      .eyebrow {
+        color: var(--accent);
+        font-weight: 800;
+        letter-spacing: .12em;
+        text-transform: uppercase;
+        font-size: 12px;
+        margin-bottom: 12px;
+      }
+      h1, h2, h3, p { margin-top: 0; }
+      h1 {
+        font-size: clamp(42px, 6.4vw, 84px);
+        line-height: .98;
+        letter-spacing: -.055em;
+        margin-bottom: 22px;
+      }
+      h2 {
+        font-size: clamp(30px, 4.4vw, 56px);
+        line-height: 1.08;
+        letter-spacing: -.04em;
+        margin-bottom: 20px;
+      }
+      h3 {
+        font-size: 19px;
+        line-height: 1.25;
+        margin-bottom: 8px;
+      }
+      .lead {
+        font-size: clamp(18px, 2.1vw, 25px);
+        color: var(--muted);
+        max-width: 900px;
+      }
+      .muted { color: var(--muted); }
+      .faint { color: var(--faint); }
+      .accent { color: var(--accent); }
+      .ok { color: var(--ok); }
+      .warn { color: var(--warn); }
+      .danger { color: var(--danger); }
+      .mono {
+        font-family: "JetBrains Mono", "Fira Code", Consolas, ui-monospace, monospace;
+        font-size: .92em;
+      }
+
+      .grid { display: grid; gap: 16px; }
+      .g2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .g3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .g4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+      .card {
+        border: 1px solid var(--line-soft);
+        background: linear-gradient(180deg, rgba(34, 52, 77, .82), rgba(20, 36, 57, .72));
+        border-radius: 18px;
+        padding: 18px;
+        min-height: 116px;
+      }
+      .card strong { color: var(--text); }
+      .metric {
+        font-size: 36px;
+        line-height: 1;
+        letter-spacing: -.05em;
+        color: var(--accent);
+        font-weight: 900;
+      }
+      .split {
+        display: grid;
+        grid-template-columns: 1.08fr .92fr;
+        gap: 24px;
+        align-items: center;
+      }
+      .quote {
+        border-left: 4px solid var(--accent);
+        padding-left: 18px;
+        color: var(--muted);
+        font-size: 20px;
+      }
+      ul, ol { margin: 10px 0 0 20px; padding: 0; }
+      li { margin: 6px 0; }
+
+      .ribbon {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 22px;
+      }
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 11px;
+        border: 1px solid var(--line-soft);
+        border-radius: 999px;
+        color: var(--muted);
+        background: rgba(255,255,255,.04);
+        font-size: 13px;
+      }
+
+      .big-number {
+        width: 46px;
+        height: 46px;
+        display: grid;
+        place-items: center;
+        border-radius: 14px;
+        background: rgba(255,195,0,.12);
+        border: 1px solid rgba(255,195,0,.44);
+        color: var(--accent);
+        font-weight: 900;
+        margin-bottom: 12px;
+      }
+
+      .svg-panel {
+        width: 100%;
+        overflow: auto;
+        border-radius: 20px;
+        border: 1px solid var(--line-soft);
+        background: rgba(5, 14, 25, .56);
+        padding: 12px;
+      }
+      svg { max-width: 100%; height: auto; display: block; }
+
+      .legend { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; color: var(--muted); font-size: 13px; }
+      .legend-item { display: inline-flex; align-items: center; gap: 7px; }
+      .swatch { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+
+      .callout {
+        margin-top: 18px;
+        padding: 16px 18px;
+        border-radius: 16px;
+        background: rgba(255, 195, 0, .10);
+        border: 1px solid rgba(255, 195, 0, .35);
+      }
+
+      .two-col-list {
+        columns: 2;
+        column-gap: 32px;
+      }
+
+      .nav-help {
+        position: absolute;
+        bottom: 18px;
+        right: 24px;
+        color: var(--faint);
+        font-size: 12px;
+      }
+
+      @media (max-width: 960px) {
+        .g2, .g3, .g4, .split { grid-template-columns: 1fr; }
+        .deck-nav { display: none; }
+        .topbar { display: none; }
+        .slide { padding: 26px 16px; }
+        .slide-inner { border-radius: 20px; }
+        .two-col-list { columns: 1; }
+      }
+
+      @media print {
+        html { scroll-snap-type: none; }
+        body { background: #fff; color: #111; }
+        .slide { min-height: auto; page-break-after: always; padding: 18px; }
+        .slide-inner { box-shadow: none; background: #fff; border-color: #bbb; }
+        .deck-nav, .topbar, .nav-help { display: none; }
+        .muted, .faint { color: #444; }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="topbar">
+      <div>Northstar Engineering Briefing</div>
+      <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+      <div id="slideCounter">01 / 12</div>
+    </div>
+    <nav class="deck-nav" id="deckNav" aria-label="投影片導覽"></nav>
+
+    <main>
+      <section class="slide" id="s1">
+        <div class="slide-inner">
+          <div class="eyebrow">價值先於架構</div>
+          <h1>Northstar 讓 AI 開發從「會寫程式」進化成「可治理的交付系統」</h1>
+          <p class="lead">
+            單一 agent 可以完成任務；Northstar 要解決的是團隊級問題：
+            多 issue、多 agent、多 repo、多失敗模式下，如何仍然可排程、可恢復、可審計、可交付。
+          </p>
+          <div class="ribbon">
+            <span class="pill">控制平面，而非 coding agent</span>
+            <span class="pill">耐久化 workflow state</span>
+            <span class="pill">Host adapter parity：Pi / Codex / OpenCode</span>
+            <span class="pill">GitHub 是投影，不是真相</span>
+          </div>
+          <div class="nav-help">使用 ← → 或 PageUp / PageDown 切頁</div>
+        </div>
+      </section>
+
+      <section class="slide" id="s2">
+        <div class="slide-inner">
+          <div class="eyebrow">為什麼需要 Northstar</div>
+          <h2>AI 開發真正卡住的地方，不是「生成程式碼」</h2>
+          <div class="grid g3">
+            <div class="card">
+              <div class="big-number">1</div>
+              <h3>狀態遺失</h3>
+              <p class="muted">agent 對話結束後，誰知道現在是 implementation、verification、release，還是卡在 recover？</p>
+            </div>
+            <div class="card">
+              <div class="big-number">2</div>
+              <h3>副作用不可控</h3>
+              <p class="muted">誰可以 merge PR？誰可以 close issue？誰可以改 GitHub Project？如果每個 agent 都能做，風險會失控。</p>
+            </div>
+            <div class="card">
+              <div class="big-number">3</div>
+              <h3>失敗不可恢復</h3>
+              <p class="muted">timeout、credential、merge conflict、artifact 不合格、Project sync 失敗，都需要分類與重試策略。</p>
+            </div>
+          </div>
+          <div class="callout">
+            <strong>Northstar 的定位：</strong>把 AI agent 從「一次性助手」放進「工程交付控制平面」，讓人、agent、GitHub、Dashboard 都對同一份 runtime truth 工作。
+          </div>
+        </div>
+      </section>
+
+      <section class="slide" id="s3">
+        <div class="slide-inner">
+          <div class="eyebrow">產品價值主張</div>
+          <h2>它賣的不是更聰明的模型，而是更可靠的交付閉環</h2>
+          <div class="split">
+            <div class="grid g2">
+              <div class="card">
+                <div class="metric">Durable</div>
+                <p class="muted">每個 issue 的 lifecycle、lease、child run、artifact、projection failure 都落在 SQLite history。</p>
+              </div>
+              <div class="card">
+                <div class="metric">Safe</div>
+                <p class="muted">release、recovery、GitHub mutation 都有 gates；Dashboard/skill 只走 allowlisted actions。</p>
+              </div>
+              <div class="card">
+                <div class="metric">Auditable</div>
+                <p class="muted">結果不是「agent 說完成」，而是 artifact schema + PR/merge/evidence + history。</p>
+              </div>
+              <div class="card">
+                <div class="metric">Portable</div>
+                <p class="muted">Codex / OpenCode / Pi 是 host；workflow 與 state machine 不綁單一 agent runtime。</p>
+              </div>
+            </div>
+            <div class="quote">
+              「AI 工程化」的核心不是讓 agent 少問兩句，而是把 AI 產出納入可驗證、可重試、可審計的 software delivery pipeline。
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="slide" id="s4">
+        <div class="slide-inner">
+          <div class="eyebrow">系統心智模型</div>
+          <h2>Northstar 是上層控制平面：下面可以換 agent，上面給人穩定操作面</h2>
+          <div class="svg-panel">
+            <svg viewBox="0 0 1040 520" role="img" aria-label="Northstar 架構分層圖">
+              <defs>
+                <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+                  <path d="M0,0 L0,6 L9,3 z" fill="#ffc300" />
+                </marker>
+                <style>
+                  .box{fill:#16253a;stroke:#748cab;stroke-width:1.5;rx:18}.box2{fill:#1d2f49;stroke:#ffc300;stroke-width:2;rx:18}.t{fill:#e0e1dd;font:700 18px Inter,sans-serif}.s{fill:#a9bdd0;font:13px Inter,sans-serif}.m{fill:#ffc300;font:700 13px ui-monospace,monospace}.a{stroke:#ffc300;stroke-width:2.2;fill:none;marker-end:url(#arrow)}
+                </style>
+              </defs>
+              <rect class="box" x="40" y="44" width="210" height="90" />
+              <text class="t" x="65" y="82">Consumer Repo</text>
+              <text class="s" x="65" y="108">.northstar.yaml / workflow</text>
+
+              <rect class="box2" x="310" y="32" width="420" height="116" />
+              <text class="t" x="340" y="74">Northstar Runtime / Orchestrator</text>
+              <text class="s" x="340" y="104">state machine、scheduler、leases、repair、effects</text>
+              <text class="m" x="340" y="128">source of truth：SQLite issues + issue_history</text>
+
+              <rect class="box" x="790" y="44" width="210" height="90" />
+              <text class="t" x="816" y="82">Operator Surfaces</text>
+              <text class="s" x="816" y="108">CLI / Skill / pi-web</text>
+
+              <rect class="box" x="90" y="236" width="230" height="92" />
+              <text class="t" x="120" y="274">Domain Driver</text>
+              <text class="s" x="120" y="300">software_dev first</text>
+
+              <rect class="box" x="405" y="218" width="230" height="126" />
+              <text class="t" x="438" y="256">Host Adapters</text>
+              <text class="s" x="438" y="284">Pi / Codex / OpenCode</text>
+              <text class="s" x="438" y="310">model / skills / timeout</text>
+
+              <rect class="box" x="720" y="236" width="230" height="92" />
+              <text class="t" x="750" y="274">GitHub Adapters</text>
+              <text class="s" x="750" y="300">issue / PR / Project v2</text>
+
+              <rect class="box" x="235" y="404" width="250" height="70" />
+              <text class="t" x="265" y="443">Artifacts</text>
+              <text class="s" x="265" y="465">implementation / verification / release</text>
+
+              <rect class="box" x="560" y="404" width="250" height="70" />
+              <text class="t" x="590" y="443">Projection</text>
+              <text class="s" x="590" y="465">labels / comments / board fields</text>
+
+              <path class="a" d="M250 89 H305" />
+              <path class="a" d="M730 89 H786" />
+              <path class="a" d="M520 148 V214" />
+              <path class="a" d="M405 281 H326" />
+              <path class="a" d="M635 281 H714" />
+              <path class="a" d="M488 342 C450 365 410 382 365 402" />
+              <path class="a" d="M720 342 C705 365 696 382 690 402" />
+            </svg>
+          </div>
+          <div class="legend">
+            <span class="legend-item"><span class="swatch" style="background:#1d2f49;border:1px solid #ffc300"></span>Northstar 控制真相</span>
+            <span class="legend-item"><span class="swatch" style="background:#16253a;border:1px solid #748cab"></span>外部介面 / adapters</span>
+            <span class="legend-item"><span class="swatch" style="background:#ffc300"></span>受控資料流</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="slide" id="s5">
+        <div class="slide-inner">
+          <div class="eyebrow">State Machine</div>
+          <h2>固定 lifecycle 是整個產品的骨架</h2>
+          <p class="lead">
+            Workflow 可以變，host 可以換，但 runtime lifecycle 必須穩定。
+            這讓 scheduling、dashboard、repair、report 都能共用同一套語義。
+          </p>
+          <div class="svg-panel">
+            <svg viewBox="0 0 1160 650" role="img" aria-label="Northstar state machine 中文圖">
+              <defs>
+                <marker id="smArrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+                  <path d="M0,0 L0,6 L9,3 z" fill="#ffc300" />
+                </marker>
+                <marker id="badArrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+                  <path d="M0,0 L0,6 L9,3 z" fill="#ff5d73" />
+                </marker>
+                <style>
+                  .state{fill:#17283f;stroke:#7bb7ff;stroke-width:1.6}.active{fill:#203657;stroke:#ffc300;stroke-width:2}.terminal{fill:#163326;stroke:#62d394;stroke-width:2}.bad{fill:#3a1c29;stroke:#ff5d73;stroke-width:2}.label{fill:#e0e1dd;font:800 17px Inter,sans-serif}.sub{fill:#a9bdd0;font:12px Inter,sans-serif}.edge{stroke:#ffc300;stroke-width:2.2;fill:none;marker-end:url(#smArrow)}.edgeBad{stroke:#ff5d73;stroke-width:2;fill:none;marker-end:url(#badArrow);stroke-dasharray:6 5}.edgeSoft{stroke:#748cab;stroke-width:1.8;fill:none;marker-end:url(#smArrow);stroke-dasharray:4 5}.note{fill:#ffc300;font:700 12px Inter,sans-serif}
+                </style>
+              </defs>
+
+              <rect class="state" x="50" y="80" width="130" height="72" rx="18" />
+              <text class="label" x="85" y="112">ready</text><text class="sub" x="72" y="134">可派工</text>
+              <rect class="active" x="230" y="80" width="130" height="72" rx="18" />
+              <text class="label" x="266" y="112">claimed</text><text class="sub" x="248" y="134">取得 lease</text>
+              <rect class="active" x="410" y="80" width="130" height="72" rx="18" />
+              <text class="label" x="447" y="112">running</text><text class="sub" x="432" y="134">實作中</text>
+              <rect class="active" x="590" y="80" width="130" height="72" rx="18" />
+              <text class="label" x="620" y="112">verifying</text><text class="sub" x="623" y="134">驗證中</text>
+              <rect class="state" x="770" y="80" width="130" height="72" rx="18" />
+              <text class="label" x="806" y="112">verified</text><text class="sub" x="795" y="134">可 release</text>
+              <rect class="state" x="950" y="80" width="150" height="72" rx="18" />
+              <text class="label" x="976" y="112">release_pending</text><text class="sub" x="990" y="134">等人工核准</text>
+
+              <rect class="active" x="770" y="250" width="130" height="72" rx="18" />
+              <text class="label" x="803" y="282">releasing</text><text class="sub" x="800" y="304">merge/cleanup</text>
+              <rect class="terminal" x="950" y="250" width="130" height="72" rx="18" />
+              <text class="label" x="982" y="282">completed</text><text class="sub" x="990" y="304">完成</text>
+
+              <rect class="bad" x="410" y="420" width="130" height="72" rx="18" />
+              <text class="label" x="448" y="452">exception</text><text class="sub" x="432" y="474">政策判斷</text>
+              <rect class="bad" x="590" y="420" width="130" height="72" rx="18" />
+              <text class="label" x="623" y="452">quarantined</text><text class="sub" x="613" y="474">需人工介入</text>
+              <rect class="bad" x="770" y="420" width="130" height="72" rx="18" />
+              <text class="label" x="808" y="452">failed</text><text class="sub" x="805" y="474">終止失敗</text>
+              <rect class="state" x="950" y="420" width="130" height="72" rx="18" />
+              <text class="label" x="985" y="452">cancelled</text><text class="sub" x="982" y="474">外部取消</text>
+
+              <path class="edge" d="M180 116 H226" /><text class="note" x="184" y="102">start/watch</text>
+              <path class="edge" d="M360 116 H406" /><text class="note" x="356" y="102">start_stage</text>
+              <path class="edge" d="M540 116 H586" /><text class="note" x="532" y="102">implementation_result</text>
+              <path class="edge" d="M720 116 H766" /><text class="note" x="716" y="102">verification_result</text>
+              <path class="edgeSoft" d="M900 116 H946" /><text class="note" x="905" y="102">manual mode</text>
+              <path class="edge" d="M1025 152 C1025 210 922 286 904 286" /><text class="note" x="970" y="214">release --confirmed</text>
+              <path class="edge" d="M900 286 H946" /><text class="note" x="912" y="272">release_result</text>
+              <path class="edge" d="M835 152 V246" /><text class="note" x="846" y="205">auto release</text>
+
+              <path class="edgeBad" d="M475 154 V416" />
+              <path class="edgeBad" d="M655 154 C650 270 532 348 493 417" />
+              <path class="edgeBad" d="M835 322 C790 370 710 410 664 420" />
+              <text class="note" x="286" y="356">artifact rejected / timeout / blocked / retryable failure</text>
+
+              <path class="edgeSoft" d="M540 456 H586" /><text class="note" x="548" y="442">retry exhausted</text>
+              <path class="edgeSoft" d="M720 456 H766" /><text class="note" x="731" y="442">terminal</text>
+              <path class="edgeSoft" d="M655 420 C618 340 520 250 475 154" /><text class="note" x="552" y="330">operator resume</text>
+              <path class="edgeSoft" d="M1015 420 C1006 350 1020 330 1020 322" /><text class="note" x="990" y="382">GitHub issue closed</text>
+
+              <rect x="50" y="540" width="1050" height="64" rx="14" fill="rgba(255,195,0,.08)" stroke="rgba(255,195,0,.32)" />
+              <text x="74" y="570" fill="#e0e1dd" font-size="16" font-weight="800">不變量</text>
+              <text x="154" y="570" fill="#a9bdd0" font-size="14">active 狀態必須有 owner_lease；artifact 不合格不能推進 lifecycle；projection 失敗只記 retryable history，不讓 issue 失敗。</text>
+            </svg>
+          </div>
+        </div>
+      </section>
+
+      <section class="slide" id="s6">
+        <div class="slide-inner">
+          <div class="eyebrow">Workflow</div>
+          <h2>Workflow 把「工程判斷」變成機器可執行契約</h2>
+          <div class="grid g3">
+            <div class="card">
+              <h3>Roles</h3>
+              <p class="muted">implementation_agent、verifier_agent、release_agent。每個 role 有 model、skills、timeout、artifact。</p>
+            </div>
+            <div class="card">
+              <h3>Stages</h3>
+              <p class="muted">implementation → verification → release。stage 映射固定 lifecycle，但可以換 domain。</p>
+            </div>
+            <div class="card">
+              <h3>Exception Policy</h3>
+              <p class="muted">failed_retryable 重試、verification fail 回 implementation、blocked/terminal 進 quarantine。</p>
+            </div>
+          </div>
+          <div class="callout">
+            <strong>重點：</strong>Northstar core 不硬編碼「issue worker → PR verifier → release worker」。這只是 software_development workflow 的一種配置。
+          </div>
+        </div>
+      </section>
+
+      <section class="slide" id="s7">
+        <div class="slide-inner">
+          <div class="eyebrow">Workflow SVG</div>
+          <h2>從 GitHub Issue 到完成 Release 的受控資料流</h2>
+          <div class="svg-panel">
+            <svg viewBox="0 0 1180 700" role="img" aria-label="Northstar workflow 泳道圖">
+              <defs>
+                <marker id="wfArrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+                  <path d="M0,0 L0,6 L9,3 z" fill="#ffc300" />
+                </marker>
+                <style>
+                  .lane{fill:rgba(255,255,255,.035);stroke:rgba(120,141,169,.35)}.laneTitle{fill:#ffc300;font:800 15px Inter,sans-serif}.node{fill:#17283f;stroke:#748cab;stroke-width:1.4}.nodeHot{fill:#203657;stroke:#ffc300;stroke-width:2}.nodeOk{fill:#173326;stroke:#62d394;stroke-width:2}.nodeBad{fill:#3a1c29;stroke:#ff5d73;stroke-width:1.8}.txt{fill:#e0e1dd;font:800 14px Inter,sans-serif}.subtxt{fill:#a9bdd0;font:12px Inter,sans-serif}.edge{stroke:#ffc300;stroke-width:2.1;fill:none;marker-end:url(#wfArrow)}.edgeSoft{stroke:#748cab;stroke-width:1.6;fill:none;marker-end:url(#wfArrow);stroke-dasharray:5 5}.small{fill:#ffc300;font:700 11px Inter,sans-serif}
+                </style>
+              </defs>
+
+              <rect class="lane" x="24" y="40" width="1132" height="96" rx="16" /><text class="laneTitle" x="44" y="68">GitHub / Consumer Repo</text>
+              <rect class="lane" x="24" y="160" width="1132" height="122" rx="16" /><text class="laneTitle" x="44" y="188">Northstar Control Plane</text>
+              <rect class="lane" x="24" y="310" width="1132" height="122" rx="16" /><text class="laneTitle" x="44" y="338">Host Workers：Pi / Codex / OpenCode</text>
+              <rect class="lane" x="24" y="460" width="1132" height="96" rx="16" /><text class="laneTitle" x="44" y="488">Artifacts / Validation</text>
+              <rect class="lane" x="24" y="580" width="1132" height="84" rx="16" /><text class="laneTitle" x="44" y="608">Dashboard / Operator / Projection</text>
+
+              <rect class="node" x="120" y="72" width="138" height="44" rx="12" /><text class="txt" x="145" y="99">ready issue</text>
+              <rect class="nodeHot" x="120" y="198" width="138" height="50" rx="12" /><text class="txt" x="148" y="220">intake</text><text class="subtxt" x="140" y="240">idempotent</text>
+              <path class="edge" d="M189 116 V194" />
+
+              <rect class="nodeHot" x="314" y="198" width="150" height="50" rx="12" /><text class="txt" x="345" y="220">scheduler</text><text class="subtxt" x="333" y="240">deps/capacity</text>
+              <path class="edge" d="M258 223 H310" />
+
+              <rect class="nodeHot" x="520" y="198" width="150" height="50" rx="12" /><text class="txt" x="548" y="220">claim lease</text><text class="subtxt" x="548" y="240">owner_lease</text>
+              <path class="edge" d="M464 223 H516" />
+
+              <rect class="nodeHot" x="720" y="198" width="150" height="50" rx="12" /><text class="txt" x="746" y="220">start_stage</text><text class="subtxt" x="744" y="240">child run</text>
+              <path class="edge" d="M670 223 H716" />
+
+              <rect class="node" x="720" y="346" width="150" height="54" rx="12" /><text class="txt" x="738" y="368">implementation</text><text class="subtxt" x="744" y="390">branch/worktree</text>
+              <path class="edge" d="M795 248 V342" />
+
+              <rect class="nodeOk" x="720" y="486" width="150" height="44" rx="12" /><text class="txt" x="737" y="513">implementation_result</text>
+              <path class="edge" d="M795 400 V482" />
+
+              <rect class="node" x="910" y="72" width="150" height="44" rx="12" /><text class="txt" x="940" y="99">PR created</text>
+              <path class="edge" d="M870 508 C930 508 985 390 985 120" />
+
+              <rect class="node" x="910" y="346" width="150" height="54" rx="12" /><text class="txt" x="944" y="368">verification</text><text class="subtxt" x="936" y="390">tests/evidence</text>
+              <path class="edge" d="M870 223 C940 236 985 290 985 342" />
+
+              <rect class="nodeOk" x="910" y="486" width="150" height="44" rx="12" /><text class="txt" x="933" y="513">verification_result</text>
+              <path class="edge" d="M985 400 V482" />
+
+              <rect class="node" x="520" y="346" width="150" height="54" rx="12" /><text class="txt" x="560" y="368">release</text><text class="subtxt" x="542" y="390">merge/cleanup</text>
+              <path class="edge" d="M910 508 C800 558 610 520 595 404" />
+
+              <rect class="nodeOk" x="520" y="486" width="150" height="44" rx="12" /><text class="txt" x="550" y="513">release_result</text>
+              <path class="edge" d="M595 400 V482" />
+
+              <rect class="nodeOk" x="314" y="198" width="0" height="0" rx="0" opacity="0" />
+              <rect class="nodeOk" x="314" y="486" width="150" height="44" rx="12" /><text class="txt" x="350" y="513">completed</text>
+              <path class="edge" d="M520 508 H468" />
+
+              <rect class="node" x="120" y="606" width="170" height="36" rx="10" /><text class="txt" x="145" y="630">pi-web board</text>
+              <rect class="node" x="350" y="606" width="170" height="36" rx="10" /><text class="txt" x="377" y="630">skill commands</text>
+              <rect class="node" x="580" y="606" width="170" height="36" rx="10" /><text class="txt" x="606" y="630">GitHub Project</text>
+              <rect class="nodeBad" x="810" y="606" width="170" height="36" rx="10" /><text class="txt" x="844" y="630">recovery gate</text>
+
+              <path class="edgeSoft" d="M390 530 C340 570 260 585 205 602" />
+              <path class="edgeSoft" d="M595 530 C615 560 646 580 665 602" />
+              <path class="edgeSoft" d="M795 530 C840 555 875 575 895 602" />
+
+              <text class="small" x="90" y="272">所有 transition 先寫 history + snapshot</text>
+              <text class="small" x="695" y="452">artifact schema 驗證後才推進 lifecycle</text>
+              <text class="small" x="560" y="574">projection 可失敗重試，但不改 lifecycle</text>
+            </svg>
+          </div>
+        </div>
+      </section>
+
+      <section class="slide" id="s8">
+        <div class="slide-inner">
+          <div class="eyebrow">GitHub Binding</div>
+          <h2>GitHub 是協作介面；Northstar runtime 才是控制真相</h2>
+          <div class="grid g3">
+            <div class="card">
+              <h3>Intake：把 issue 正規化</h3>
+              <ul>
+                <li>讀取 <span class="mono">northstar:ready</span> 等 ready label</li>
+                <li>解析 Depends-On / Blocked-By / native linked issue</li>
+                <li>建立 issue packet，重跑必須 idempotent</li>
+              </ul>
+            </div>
+            <div class="card">
+              <h3>PR / Release：把交付可驗證化</h3>
+              <ul>
+                <li>implementation artifact 記錄 branch / commit / PR</li>
+                <li>verification artifact 記錄 gate / browser evidence</li>
+                <li>release artifact 確認 merge / cleanup / sync</li>
+              </ul>
+            </div>
+            <div class="card">
+              <h3>Projection：讓人看得懂</h3>
+              <ul>
+                <li>issue label、status marker、comment</li>
+                <li>Project v2 欄位：Lifecycle / Status / PR URL / Merge SHA</li>
+                <li>projection 失敗只記錄 retryable，不讓 lifecycle 失敗</li>
+              </ul>
+            </div>
+          </div>
+          <div class="callout">
+            <strong>設計關鍵：</strong>如果 GitHub Project sync 掛掉，issue 不應該變 failed；因為那是可視化投影失敗，不是產品實作失敗。
+          </div>
+        </div>
+      </section>
+
+      <section class="slide" id="s9">
+        <div class="slide-inner">
+          <div class="eyebrow">Host Adapter</div>
+          <h2>Pi、Codex、OpenCode 都是可替換 host；Northstar 保持中立</h2>
+          <div class="split">
+            <div>
+              <div class="card">
+                <h3>共享請求契約</h3>
+                <p class="mono muted">HostExecutionRequest = { host, role_name, role, execution }</p>
+                <ul>
+                  <li><span class="mono">role.agent</span>、<span class="mono">role.model</span>、<span class="mono">load_skills</span>、timeout 由 workflow 傳入</li>
+                  <li>worker 回傳 <span class="mono">capability_report</span>：applied / defaulted / unsupported</li>
+                  <li>unsupported optional capability 不阻塞，但不能 silently drop</li>
+                </ul>
+              </div>
+            </div>
+            <div class="grid">
+              <div class="card"><h3>Pi</h3><p class="muted">透過 <span class="mono">@earendil-works/pi-coding-agent</span>：SessionManager、createAgentSession、subscribe、prompt。</p></div>
+              <div class="card"><h3>Codex / OpenCode</h3><p class="muted">走各自 SDK worker；同樣接收 role metadata 與 timeout。</p></div>
+              <div class="card"><h3>為什麼重要</h3><p class="muted">團隊可以比較 host 能力，而不是把流程鎖死在單一 agent 產品。</p></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="slide" id="s10">
+        <div class="slide-inner">
+          <div class="eyebrow">Skill / Dashboard / 中控</div>
+          <h2>人機協作的安全邊界：所有高風險動作都必須經過 gate</h2>
+          <div class="grid g3">
+            <div class="card">
+              <h3>Northstar Skill</h3>
+              <p class="muted">把操作分成 plan / setup / execute / observe / recover / report。agent 必須顯示 exact argv 與 expected effects。</p>
+            </div>
+            <div class="card">
+              <h3>pi-web Dashboard</h3>
+              <p class="muted">以 board / detail / timeline / session link 讓 operator 看 runtime truth，而不是猜 agent 進度。</p>
+            </div>
+            <div class="card">
+              <h3>Pi Operator Assistant</h3>
+              <p class="muted">Pi 可以解釋狀態、建議下一步、協助 wizard；但不能繞過 Northstar 直接改 DB 或執行任意 shell。</p>
+            </div>
+          </div>
+          <div class="callout">
+            <strong>中控機制：</strong>config gate、GitHub mutation gate、execution gate、recovery gate。這些 gate 讓 AI agent 可以變強，但不能任意越權。
+          </div>
+        </div>
+      </section>
+
+      <section class="slide" id="s11">
+        <div class="slide-inner">
+          <div class="eyebrow">團隊導入</div>
+          <h2>導入 Northstar 的真正目標：建立 AI 開發的作業系統</h2>
+          <div class="grid g4">
+            <div class="card">
+              <div class="big-number">A</div>
+              <h3>先把 issue 寫成可驗收</h3>
+              <p class="muted">明確 AC、測試命令、artifact 欄位、是否需要 browser evidence。</p>
+            </div>
+            <div class="card">
+              <div class="big-number">B</div>
+              <h3>用 workflow 分工</h3>
+              <p class="muted">實作、驗證、release 分離；不要讓單一 agent 又寫又審又 merge。</p>
+            </div>
+            <div class="card">
+              <div class="big-number">C</div>
+              <h3>用 dashboard 運營</h3>
+              <p class="muted">看 lifecycle、PR、blocked、retryable failure、next action。</p>
+            </div>
+            <div class="card">
+              <div class="big-number">D</div>
+              <h3>用 metrics 迭代</h3>
+              <p class="muted">追 cycle time、quarantine、artifact rejection、release failure、projection failure。</p>
+            </div>
+          </div>
+          <div class="callout">
+            第一階段不要追求「全自動」。先追求「每一次 AI 交付都可解釋、可驗證、可恢復」。
+          </div>
+        </div>
+      </section>
+
+      <section class="slide" id="s12">
+        <div class="slide-inner">
+          <div class="eyebrow">結論</div>
+          <h2>Northstar 的價值：把 AI 開發從個人技巧變成團隊能力</h2>
+          <div class="grid g2">
+            <div class="card">
+              <h3>如果沒有 Northstar</h3>
+              <ul>
+                <li>agent 完成度難以比較</li>
+                <li>失敗狀態散落在對話、terminal、GitHub comment</li>
+                <li>release 權限與責任邊界模糊</li>
+                <li>多 issue 並行容易失控</li>
+              </ul>
+            </div>
+            <div class="card">
+              <h3>有了 Northstar</h3>
+              <ul>
+                <li>每個 issue 有單一 runtime truth</li>
+                <li>每個階段有 artifact contract</li>
+                <li>每個高風險動作有 gate 與 audit</li>
+                <li>多 host、多 workflow、多 repo 可逐步擴展</li>
+              </ul>
+            </div>
+          </div>
+          <p class="lead" style="margin-top:22px">
+            對團隊而言，Northstar 不是「又一個 agent UI」，而是把 AI agent 納入 software engineering discipline 的平台層。
+          </p>
+          <p class="faint mono" style="margin-top:24px">
+            Sources: ~/apps/northstar/docs/specs/*, src/runtime/state-machine.ts, src/orchestrator/*,
+            src/adapters/github/*, src/adapters/host/*, src/operator-dashboard/*, integrations/pi-agent/*, ~/apps/pi-web/docs/northstar-integration.md
+          </p>
+        </div>
+      </section>
+    </main>
+
+    <script>
+      const slides = [...document.querySelectorAll('.slide')];
+      const nav = document.getElementById('deckNav');
+      const counter = document.getElementById('slideCounter');
+      const fill = document.getElementById('progressFill');
+
+      slides.forEach((slide, i) => {
+        const button = document.createElement('button');
+        button.className = 'dot';
+        button.type = 'button';
+        button.setAttribute('aria-label', `前往第 ${i + 1} 張`);
+        button.addEventListener('click', () => slide.scrollIntoView({ behavior: 'smooth' }));
+        nav.appendChild(button);
+      });
+
+      const dots = [...document.querySelectorAll('.dot')];
+      function setActive(index) {
+        dots.forEach((dot, i) => dot.classList.toggle('active', i === index));
+        counter.textContent = `${String(index + 1).padStart(2, '0')} / ${String(slides.length).padStart(2, '0')}`;
+        fill.style.width = `${((index + 1) / slides.length) * 100}%`;
+      }
+
+      const observer = new IntersectionObserver((entries) => {
+        const visible = entries
+          .filter((entry) => entry.isIntersecting)
+          .sort((a, b) => b.intersectionRatio - a.intersectionRatio)[0];
+        if (!visible) return;
+        setActive(slides.indexOf(visible.target));
+      }, { threshold: [0.54, 0.72] });
+      slides.forEach((slide) => observer.observe(slide));
+      setActive(0);
+
+      function currentIndex() {
+        const center = window.scrollY + window.innerHeight / 2;
+        let best = 0;
+        let bestDistance = Infinity;
+        slides.forEach((slide, i) => {
+          const slideCenter = slide.offsetTop + slide.offsetHeight / 2;
+          const distance = Math.abs(center - slideCenter);
+          if (distance < bestDistance) { best = i; bestDistance = distance; }
+        });
+        return best;
+      }
+
+      window.addEventListener('keydown', (event) => {
+        const keysNext = ['ArrowRight', 'ArrowDown', 'PageDown', ' '];
+        const keysPrev = ['ArrowLeft', 'ArrowUp', 'PageUp'];
+        if (![...keysNext, ...keysPrev].includes(event.key)) return;
+        event.preventDefault();
+        const delta = keysNext.includes(event.key) ? 1 : -1;
+        const next = Math.max(0, Math.min(slides.length - 1, currentIndex() + delta));
+        slides[next].scrollIntoView({ behavior: 'smooth' });
+      });
+    </script>
+  </body>
+</html>

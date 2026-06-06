@@ -102,6 +102,8 @@ const RELEASE_ARTIFACT = {
     worktree_cleanup: {
       path: ".northstar/runtime/worktrees/issue-7-template-issue",
       removed: true,
+      path_exists_after: false,
+      git_worktree_list_contains_path_after: false,
     },
   },
   issue_update: {
@@ -364,6 +366,10 @@ test("software-dev driver delegates git operations to implementation and release
       projectRoot: "/repo",
       syncWorktreeDir: ".northstar/runtime/sync-worktrees/main",
     },
+    releaseCleanupVerifier: {
+      pathExists: async () => false,
+      gitWorktreeListContainsPath: async () => false,
+    },
   });
 
   const prepared = await driver.prepareStage(domainContext({}));
@@ -432,6 +438,10 @@ test("software-dev driver delegates git operations to implementation and release
   assert.match(worker.releasePrompt, /release\.local_sync\.synced must be true/);
   assert.match(worker.releasePrompt, /release\.repo_root_sync\.status must be synced, skipped, or failed_retryable/);
   assert.match(worker.releasePrompt, /release\.worktree_cleanup\.removed must be true/);
+  assert.match(worker.releasePrompt, /git -C task\.workspace\.project_root_path worktree remove --force task\.workspace\.worktree_path_hint/);
+  assert.match(worker.releasePrompt, /git -C task\.workspace\.project_root_path worktree prune/);
+  assert.match(worker.releasePrompt, /release\.worktree_cleanup\.path_exists_after must be false/);
+  assert.match(worker.releasePrompt, /release\.worktree_cleanup\.git_worktree_list_contains_path_after must be false/);
   assert.match(worker.releasePrompt, /labels_to_remove.*northstar:ready.*northstar:running.*northstar:verifying.*northstar:exception.*northstar:release-pending.*northstar:releasing/s);
   assert.match(worker.releasePrompt, /self-check that artifact_kind, issue_number, and role exactly match/);
   assert.match(worker.releasePrompt, /Canonical release_result JSON example:/);
@@ -441,6 +451,56 @@ test("software-dev driver delegates git operations to implementation and release
   assert.deepEqual(release.issueUpdate?.labels_to_add, ["northstar:released"]);
 
   assert.equal(github.calls.length, 0);
+});
+
+test("software-dev driver rejects completed release artifacts when the claimed cleanup path still exists", async () => {
+  const metrics = emptyMetrics();
+  const worker = new RecordingWorker();
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-release-cleanup-validation",
+    github: new ThrowingDeliveryGitHub(),
+    worker,
+    host: new QueuedHostSessionBridge(),
+    metrics,
+    workspaceHints: { projectRoot: "/repo" },
+    releaseCleanupVerifier: {
+      pathExists: async () => true,
+      gitWorktreeListContainsPath: async () => false,
+    },
+  });
+
+  await assert.rejects(
+    () => driver.releaseVerifiedItem(domainContext({ roleName: "release_agent", stageName: "release" })),
+    /release worktree cleanup was reported removed but path still exists/,
+  );
+  assert.equal(metrics.software_dev_malformed_artifacts_rejected, 1);
+});
+
+test("software-dev driver rejects completed release artifacts when git worktree metadata still contains the cleanup path", async () => {
+  const metrics = emptyMetrics();
+  const worker = new RecordingWorker();
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-release-cleanup-metadata-validation",
+    github: new ThrowingDeliveryGitHub(),
+    worker,
+    host: new QueuedHostSessionBridge(),
+    metrics,
+    workspaceHints: { projectRoot: "/repo" },
+    releaseCleanupVerifier: {
+      pathExists: async () => false,
+      gitWorktreeListContainsPath: async () => true,
+    },
+  });
+
+  await assert.rejects(
+    () => driver.releaseVerifiedItem(domainContext({ roleName: "release_agent", stageName: "release" })),
+    /release worktree cleanup was reported removed but git worktree metadata still contains the path/,
+  );
+  assert.equal(metrics.software_dev_malformed_artifacts_rejected, 1);
 });
 
 test("software-dev driver rejects implementation artifact with wrong kind", async () => {

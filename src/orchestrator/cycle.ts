@@ -420,13 +420,12 @@ export function createProductionOrchestrator(options: {
               now: options.now(),
             })
           : undefined;
-        const eventType = artifactRejectionEventType(error);
         const rejected = agentArtifactRejectedResultOrThrow({
           snapshot: prRecorded?.snapshot ?? snapshot,
           workflow,
           error,
           now: options.now(),
-          eventType,
+          eventType: "worker_artifact_rejected",
         });
         options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, [...(prRecorded?.history ?? []), ...rejected.history], rejected.snapshot);
         await syncIssueProgress(options.observability, rejected.snapshot, options.now(), errorMessage(error));
@@ -436,7 +435,7 @@ export function createProductionOrchestrator(options: {
           now: options.now(),
           progress: options.progress,
         });
-        return { next_action: eventType, issue: rejected.snapshot };
+        return { next_action: "worker_artifact_rejected", issue: rejected.snapshot };
       }
       snapshot = options.store.getIssue(input.issueId);
       let result = submitPullRequestRecorded({
@@ -677,7 +676,7 @@ export function createProductionOrchestrator(options: {
           workflow,
           error,
           now: options.now(),
-          eventType: "verifier_artifact_rejected",
+          eventType: "release_artifact_rejected",
         });
         options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, rejected.history, rejected.snapshot);
         await syncIssueProgress(options.observability, rejected.snapshot, options.now(), errorMessage(error));
@@ -687,7 +686,7 @@ export function createProductionOrchestrator(options: {
           now: options.now(),
           progress: options.progress,
         });
-        return { next_action: "verifier_artifact_rejected", issue: rejected.snapshot };
+        return { next_action: "release_artifact_rejected", issue: rejected.snapshot };
       }
       snapshot = options.store.getIssue(input.issueId);
 
@@ -1103,6 +1102,7 @@ export function createProductionOrchestrator(options: {
           )
         )
         .slice(0, Math.max(0, input.maxStarts));
+      const hasDevelopmentActiveEffect = activeEffects.some((snapshot) => isActiveDevelopmentEffect(snapshot, workflow));
       if (activeEffects.length > 0) {
         await Promise.all(activeEffects.map(async (snapshot) => {
           if (snapshot.lifecycle_state === "running" || snapshot.lifecycle_state === "verifying") {
@@ -1112,10 +1112,17 @@ export function createProductionOrchestrator(options: {
           await this.releaseIssue({ issueId: snapshot.issue_id, autoRelease: true });
         }));
         progressed = true;
+        allIssues = options.store.listAllIssuesForTests();
       }
 
       let started = 0;
-      if (!progressed) {
+      const mayStartAfterProgress = activeEffects.length > 0 && !hasDevelopmentActiveEffect;
+      const startCapacity = !progressed
+        ? input.maxStarts
+        : mayStartAfterProgress
+          ? Math.max(0, input.maxStarts - countActiveDevelopmentSlots(allIssues, workflow))
+          : 0;
+      if (!progressed || startCapacity > 0) {
         const scheduled = scheduleReadyIssues({
           issues: allIssues.map((snapshot) => ({
             issueId: snapshot.issue_id,
@@ -1126,7 +1133,7 @@ export function createProductionOrchestrator(options: {
               : [],
             priority: typeof snapshot.runtime_context_json.priority === "number" ? snapshot.runtime_context_json.priority : 0,
           })),
-          maxStarts: input.maxStarts,
+          maxStarts: startCapacity,
         });
         for (const invalid of scheduled.quarantined) {
           const invalidSnapshot = options.store.getIssue(invalid.issueId);
@@ -1177,7 +1184,7 @@ export function createProductionOrchestrator(options: {
         }
         const startableIssueIds = new Set(scheduled.startable.map((issue) => issue.issueId));
         for (const snapshot of allIssues) {
-          if (snapshot.lifecycle_state === "ready" && started < input.maxStarts && startableIssueIds.has(snapshot.issue_id)) {
+          if (snapshot.lifecycle_state === "ready" && started < startCapacity && startableIssueIds.has(snapshot.issue_id)) {
             const current = options.store.getIssue(snapshot.issue_id);
             if (recoverableBlockedByForSnapshot(current).length > 0) continue;
             const unblocked = clearDependencyBlockIfPresent({ snapshot: current, now: options.now() });
@@ -2528,14 +2535,12 @@ function agentArtifactRejectedResult(input: {
   workflow: WorkflowDefinition;
   error: unknown;
   now: string;
-  eventType: "worker_artifact_rejected" | "verifier_artifact_rejected";
+  eventType: AgentArtifactRejectedEventType;
 }) {
   const message = errorMessage(input.error);
   const result = releaseActiveRuntimeOwnership(input.snapshot, input.workflow, {
     now: input.now,
-    reasonCode: input.eventType === "worker_artifact_rejected"
-      ? "worker_artifact_rejected_retryable"
-      : "artifact_rejected_retryable",
+    reasonCode: artifactRejectedReasonCode(input.eventType),
     details: {
       error: message,
     },
@@ -2570,12 +2575,23 @@ function agentArtifactRejectedResultOrThrow(input: {
   workflow: WorkflowDefinition;
   error: unknown;
   now: string;
-  eventType: "worker_artifact_rejected" | "verifier_artifact_rejected";
+  eventType: AgentArtifactRejectedEventType;
 }) {
   if (!isAgentArtifactRejection(input.error)) {
     throw input.error;
   }
   return agentArtifactRejectedResult(input);
+}
+
+type AgentArtifactRejectedEventType =
+  | "worker_artifact_rejected"
+  | "verifier_artifact_rejected"
+  | "release_artifact_rejected";
+
+function artifactRejectedReasonCode(eventType: AgentArtifactRejectedEventType): string {
+  if (eventType === "worker_artifact_rejected") return "worker_artifact_rejected_retryable";
+  if (eventType === "release_artifact_rejected") return "release_artifact_rejected_retryable";
+  return "artifact_rejected_retryable";
 }
 
 function pullRequestFromError(error: unknown): {
@@ -2642,12 +2658,6 @@ function isAgentArtifactRejection(error: unknown): boolean {
   }
   return /agent result .* must be|browser acceptance requires a structured verifier evidence artifact|ARTIFACT_BROWSER_EVIDENCE_REQUIRED|ArtifactValidationError/i
     .test(errorMessage(error));
-}
-
-function artifactRejectionEventType(error: unknown): "worker_artifact_rejected" | "verifier_artifact_rejected" {
-  return /agent result .* must be/i.test(errorMessage(error))
-    ? "worker_artifact_rejected"
-    : "verifier_artifact_rejected";
 }
 
 function isRecoverableDispatchBlocker(error: unknown): boolean {
@@ -2885,6 +2895,18 @@ function recoverableBlockedByForSnapshot(snapshot: IssueSnapshot): string[] {
   const blockedBy = snapshot.runtime_context_json.blocked_by;
   if (!Array.isArray(blockedBy)) return [];
   return blockedBy.map(String).filter((value) => value === "sync_worktree" || value === "host_liveness");
+}
+
+function countActiveDevelopmentSlots(snapshots: IssueSnapshot[], workflow: WorkflowDefinition): number {
+  return snapshots.filter((snapshot) => isActiveDevelopmentEffect(snapshot, workflow)).length;
+}
+
+function isActiveDevelopmentEffect(snapshot: IssueSnapshot, workflow: WorkflowDefinition): boolean {
+  if (snapshot.lifecycle_state !== "running" && snapshot.lifecycle_state !== "verifying") return false;
+  const roleName = roleNameForStage(workflow, currentStageName(snapshot, workflow));
+  return snapshot.runtime_context_json.child_runs?.some((run) =>
+    run.role === roleName && (run.status === "running" || run.status === "queued")
+  ) ?? false;
 }
 
 function arraysEqual(left: string[], right: string[]): boolean {

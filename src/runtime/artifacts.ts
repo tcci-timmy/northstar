@@ -288,6 +288,20 @@ export function validateArtifactPayload(value: unknown, workflow?: WorkflowDefin
         "release completed requires release.worktree_cleanup.removed=true",
       );
     }
+    if (booleanValue(worktreeCleanup.path_exists_after, "release.worktree_cleanup.path_exists_after") !== false) {
+      throw new ArtifactValidationError(
+        "ARTIFACT_MERGE_NOT_CONFIRMED",
+        "release.worktree_cleanup.path_exists_after",
+        "release completed requires release.worktree_cleanup.path_exists_after=false",
+      );
+    }
+    if (booleanValue(worktreeCleanup.git_worktree_list_contains_path_after, "release.worktree_cleanup.git_worktree_list_contains_path_after") !== false) {
+      throw new ArtifactValidationError(
+        "ARTIFACT_MERGE_NOT_CONFIRMED",
+        "release.worktree_cleanup.git_worktree_list_contains_path_after",
+        "release completed requires release.worktree_cleanup.git_worktree_list_contains_path_after=false",
+      );
+    }
     const issueUpdate = objectValue(record.issue_update, "issue_update");
     requireString(issueUpdate.comment_summary, "issue_update.comment_summary");
     requireArray(record.evidence, "evidence");

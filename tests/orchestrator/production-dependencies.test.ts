@@ -231,6 +231,8 @@ function agentOwnedFakeWorker(kind: "codex" | "opencode" | "pi"): SoftwareDevWor
       worktree_cleanup: {
         path: ".northstar/runtime/worktrees/issue-1-production",
         removed: true,
+        path_exists_after: false,
+        git_worktree_list_contains_path_after: false,
       },
     },
     issue_update: { comment_summary: "Released", close_issue: true, labels_to_add: ["northstar:released"], labels_to_remove: ["northstar:ready"] },

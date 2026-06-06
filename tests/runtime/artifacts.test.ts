@@ -301,6 +301,8 @@ test("release_result completed requires confirmed release and issue update", () 
       worktree_cleanup: {
         path: ".northstar/runtime/worktrees/issue-123-add-todo-filter",
         removed: true,
+        path_exists_after: false,
+        git_worktree_list_contains_path_after: false,
       },
     },
     evidence: [
@@ -347,6 +349,8 @@ test("release_result completed requires local sync and worktree cleanup evidence
       worktree_cleanup: {
         path: ".northstar/runtime/worktrees/issue-123-add-todo-filter",
         removed: true,
+        path_exists_after: false,
+        git_worktree_list_contains_path_after: false,
       },
     },
     evidence: [
@@ -493,6 +497,8 @@ test("artifact validators enforce verification recommendation, release confirmat
         worktree_cleanup: {
           path: ".northstar/runtime/worktrees/issue-123-add-todo-filter",
           removed: true,
+          path_exists_after: false,
+          git_worktree_list_contains_path_after: false,
         },
       },
       evidence: [{ type: "merge_commit", value: "def456" }],

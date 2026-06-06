@@ -227,6 +227,9 @@ export async function runWatchCommand(args: string[], io: { log(line: string): v
         });
         return { activeIssues: result.activeIssues, effectsStarted: result.effectsStarted };
       },
+      onCycleProgress: async (event) => {
+        emit(event);
+      },
       sleep: async (ms) => await new Promise((resolveSleep) => setTimeout(resolveSleep, ms)),
       shouldStop: () => stopping,
     });

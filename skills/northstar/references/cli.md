@@ -23,10 +23,10 @@ For a consumer-repo-local watch, run this from the consumer repo or any child di
 NORTHSTAR_ROOT=/path/to/northstar /path/to/northstar/scripts/northstar-watch-here.mjs
 ```
 
-Linux/macOS wrapper:
+Cross-platform Node helper:
 
 ```bash
-NORTHSTAR_ROOT=/path/to/northstar /path/to/northstar/scripts/northstar-watch-here.sh
+NORTHSTAR_ROOT=/path/to/northstar node /path/to/northstar/scripts/northstar-watch-here.mjs
 ```
 
 Windows PowerShell wrapper:
