@@ -43,6 +43,7 @@ export interface WatchLockAcquireInput {
   now?: () => string;
   isPidAlive?: (pid: number) => boolean;
   host?: string;
+  terminatePid?: (pid: number, signal: NodeJS.Signals) => void;
   testHooks?: WatchLockTestHooks;
 }
 
@@ -54,13 +55,14 @@ interface WatchLockTestHooks {
 }
 
 export async function acquireFileWatchWriter(input: WatchLockAcquireInput): Promise<WatchLockAcquireResult> {
+  const localHost = input.host ?? hostname();
   const createRecord = (now: string): WatchLockRecord => ({
     pid: globalThis.process?.pid ?? 0,
     started_at: now,
     heartbeat_at: now,
     project_root: input.projectRoot,
     config_path: input.configPath,
-    host: input.host ?? hostname(),
+    host: localHost,
     lease_id: randomUUID(),
   });
 
@@ -132,6 +134,14 @@ export async function acquireFileWatchWriter(input: WatchLockAcquireInput): Prom
       previous,
     };
   }
+
+  if (reclaimReason === "heartbeat_stale" && previous.host === localHost) {
+    terminateStaleWriterOwner(previous.pid, {
+      isPidAlive,
+      terminatePid: input.terminatePid ?? defaultTerminatePid,
+    });
+  }
+
   return {
     acquired: true,
     reclaimed: true,
@@ -317,6 +327,24 @@ async function cleanupOwnerFiles(path: string, keepLeaseId?: string): Promise<vo
 
 function ownerPathFor(path: string, leaseId: string): string {
   return `${path}.${leaseId}.owner`;
+}
+
+function terminateStaleWriterOwner(
+  pid: number,
+  input: { isPidAlive: (pid: number) => boolean; terminatePid: (pid: number, signal: NodeJS.Signals) => void },
+): void {
+  if (!pid || pid === (globalThis.process?.pid ?? 0)) return;
+  if (!input.isPidAlive(pid)) return;
+  input.terminatePid(pid, "SIGTERM");
+}
+
+function defaultTerminatePid(pid: number, signal: NodeJS.Signals): void {
+  if (!pid || pid === (globalThis.process?.pid ?? 0) || !globalThis.process?.kill) return;
+  try {
+    globalThis.process.kill(pid, signal);
+  } catch {
+    // best effort only
+  }
 }
 
 function defaultIsPidAlive(pid: number): boolean {
