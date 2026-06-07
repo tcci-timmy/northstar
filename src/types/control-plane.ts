@@ -62,6 +62,27 @@ export interface ChildRun {
   last_seen_at: string;
   artifact_history_id?: number;
   capability_report?: HostCapabilityReport;
+  telemetry?: ChildRunTelemetry;
+}
+
+export interface TokenUsageTelemetry {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  total?: number;
+}
+
+export interface CostTelemetry {
+  estimatedUsd?: number;
+  known?: boolean;
+}
+
+export interface ChildRunTelemetry {
+  durationMs?: number;
+  errorCount?: number;
+  tokenUsage?: TokenUsageTelemetry;
+  cost?: CostTelemetry;
 }
 
 export interface RuntimeExceptionContext {

@@ -551,6 +551,46 @@ test("child artifact submission records artifact history id on the child run", (
   assert.equal(result.snapshot.runtime_context_json.child_runs?.[0]?.artifact_history_id, 42);
 });
 
+test("child artifact submission records session telemetry on the child run", () => {
+  const result = applyRuntimeEvents(
+    newIssueSnapshot("artifact-telemetry-1", {
+      lifecycle_state: "running",
+      owner_lease: lease,
+      stage_cursor: "implementation",
+      child_runs: [{
+        child_run_id: "child-1",
+        lease_id: "lease-1",
+        root_session_id: "root-1",
+        role: "implementation_agent",
+        status: "running",
+        session_id: "child-session-1",
+        started_at: now,
+        last_seen_at: now,
+      }],
+    }),
+    workflow,
+    [{
+      type: "child_artifact",
+      child_run_id: "child-1",
+      status: "succeeded",
+      artifact_history_id: 42,
+      at: now,
+      telemetry: {
+        durationMs: 12_000,
+        errorCount: 1,
+        tokenUsage: { input: 100, output: 50, cacheRead: 25, total: 175 },
+        cost: { estimatedUsd: 0.03, known: true },
+      },
+    }],
+  );
+
+  const telemetry = result.snapshot.runtime_context_json.child_runs?.[0]?.telemetry;
+  assert.equal(telemetry?.durationMs, 12_000);
+  assert.equal(telemetry?.errorCount, 1);
+  assert.equal(telemetry?.tokenUsage?.total, 175);
+  assert.equal(telemetry?.cost?.estimatedUsd, 0.03);
+});
+
 test("invalid child artifact records rejection and raises exception", () => {
   const result = applyRuntimeEvents(
     newIssueSnapshot("artifact-reject-1", {

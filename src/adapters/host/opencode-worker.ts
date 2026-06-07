@@ -37,7 +37,7 @@ export class OpenCodeSdkSoftwareDevWorker implements SoftwareDevWorker {
   }
 
   async runRelease(input: SoftwareDevReleaseInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("release", input, this.verificationTimeoutMs, await resolveWorkspaceDirectory(input.worktree_path, this.workingDirectory));
+    return await this.run("release", input, this.verificationTimeoutMs, this.workingDirectory);
   }
 
   async dispose(): Promise<void> {
@@ -51,6 +51,7 @@ export class OpenCodeSdkSoftwareDevWorker implements SoftwareDevWorker {
     workingDirectory = this.workingDirectory,
   ): Promise<SoftwareDevWorkerResult> {
     const timeoutMs = input.timeout_ms ?? fallbackTimeoutMs;
+    const startedAt = Date.now();
     const agent = input.role?.agent ?? "build";
     const client = await this.client();
     const root = await withTimeout(client.startRoot(input.prompt, workingDirectory, agent), timeoutMs, `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} root session timed out or could not authenticate`);
@@ -66,6 +67,10 @@ export class OpenCodeSdkSoftwareDevWorker implements SoftwareDevWorker {
       session_id: child.sessionId,
       final_response: child.finalResponse,
       shell_fallbacks: 0,
+      telemetry: {
+        durationMs: Math.max(0, Date.now() - startedAt),
+        errorCount: 0,
+      },
       capability_report: buildCapabilityReport({
         host: "opencode",
         applied: input.role?.agent ? ["agent"] : [],

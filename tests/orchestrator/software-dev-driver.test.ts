@@ -6,6 +6,7 @@ import {
   createSoftwareDevCommandPlan,
   QueuedHostSessionBridge,
   SoftwareDevDomainDriver,
+  telemetryForSoftwareDevArtifact,
   validateWorkerOutput,
 } from "../../src/orchestrator/software-dev-driver.ts";
 import type { DomainDriverContext } from "../../src/orchestrator/domain-driver.ts";
@@ -146,6 +147,9 @@ test("software-dev prompt has deterministic default when template is omitted", (
   assert.match(prompt, /Issue title: Template issue/);
   assert.match(prompt, /Stage: implementation/);
   assert.match(prompt, /Role: implementation_agent/);
+  assert.match(prompt, /Do not run package test commands from task\.workspace\.project_root_path/);
+  assert.match(prompt, /report commands executed against task\.workspace\.worktree_path_hint/);
+  assert.match(prompt, /Do not merge pull requests from this worker stage/);
 });
 
 test("queued host bridge planned ids include run issue stage and unique nonce", () => {
@@ -433,6 +437,8 @@ test("software-dev driver delegates git operations to implementation and release
   assert.match(worker.releasePrompt, /sync_worktree_path_hint/);
   assert.match(worker.releasePrompt, /\/repo\/\.northstar\/runtime\/sync-worktrees\/main/);
   assert.match(worker.releasePrompt, /remove the issue worktree/i);
+  assert.match(worker.releasePrompt, /Do not cd into task\.workspace\.worktree_path_hint during release cleanup/);
+  assert.doesNotMatch(worker.releasePrompt, /Do not merge pull requests from this worker stage/);
   assert.match(worker.releasePrompt, /"release_worker_owns_local_base_branch_sync": true/);
   assert.match(worker.releasePrompt, /"release_worker_owns_worktree_cleanup": true/);
   assert.match(worker.releasePrompt, /release\.local_sync\.synced must be true/);
@@ -726,6 +732,35 @@ test("software-dev driver passes role context and role timeout to workers", asyn
   }]);
 });
 
+test("software-dev driver attaches worker telemetry to accepted artifacts", async () => {
+  const driver = new SoftwareDevDomainDriver({
+    repo: "owner/repo",
+    kind: "codex",
+    runId: "northstar-telemetry",
+    github: new ThrowingDeliveryGitHub(),
+    worker: new RecordingWorker({ telemetry: {
+      durationMs: 123_000,
+      errorCount: 1,
+      tokenUsage: { input: 100, output: 50, total: 150 },
+      cost: { estimatedUsd: 0.04, known: true },
+    } }),
+    host: new QueuedHostSessionBridge(),
+    metrics: emptyMetrics(),
+  });
+
+  const pr = await driver.finalizeWorkerArtifact({
+    ...domainContext({}),
+    branch: "",
+    changedFiles: ["src/example.ts"],
+  });
+
+  const telemetry = telemetryForSoftwareDevArtifact(pr.workerArtifact);
+  assert.equal(telemetry?.durationMs, 123_000);
+  assert.equal(telemetry?.errorCount, 1);
+  assert.equal(telemetry?.tokenUsage?.total, 150);
+  assert.equal(telemetry?.cost?.estimatedUsd, 0.04);
+});
+
 test("software-dev command plan uses argv arrays and avoids root checkout", () => {
   const plan = createSoftwareDevCommandPlan({
     projectRoot: "/repo",
@@ -821,6 +856,12 @@ class RecordingWorker {
   private readonly verification: Record<string, unknown> | ((role: string) => Record<string, unknown>);
   private readonly releaseArtifact: Record<string, unknown>;
   private readonly implementationFinalResponse?: string;
+  private readonly telemetry?: {
+    durationMs: number;
+    errorCount: number;
+    tokenUsage: { input: number; output: number; total: number };
+    cost: { estimatedUsd: number; known: boolean };
+  };
   private readonly onImplementationInput?: (input: { role_name?: string; role?: unknown; timeout_ms?: number; worktree_path?: string }) => void;
 
   constructor(options: {
@@ -828,12 +869,19 @@ class RecordingWorker {
     verificationArtifact?: Record<string, unknown>;
     releaseArtifact?: Record<string, unknown>;
     implementationFinalResponse?: string;
+    telemetry?: {
+      durationMs: number;
+      errorCount: number;
+      tokenUsage: { input: number; output: number; total: number };
+      cost: { estimatedUsd: number; known: boolean };
+    };
     onImplementationInput?: (input: { role_name?: string; role?: unknown; timeout_ms?: number; worktree_path?: string }) => void;
   } = {}) {
     this.implementationArtifact = options.implementationArtifact ?? IMPLEMENTATION_ARTIFACT;
     this.verification = options.verificationArtifact ?? ((role) => verificationArtifact({ role }));
     this.releaseArtifact = options.releaseArtifact ?? RELEASE_ARTIFACT;
     this.implementationFinalResponse = options.implementationFinalResponse;
+    this.telemetry = options.telemetry;
     this.onImplementationInput = options.onImplementationInput;
   }
 
@@ -846,6 +894,7 @@ class RecordingWorker {
       session_id: "session-implementation-1",
       final_response: this.implementationFinalResponse ?? JSON.stringify(this.implementationArtifact),
       shell_fallbacks: 0 as const,
+      ...(this.telemetry ? { telemetry: this.telemetry } : {}),
     };
   }
 

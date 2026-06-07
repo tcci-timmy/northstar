@@ -13,6 +13,7 @@ import {
 import type { HostCapabilityReport } from "../adapters/host/capabilities.ts";
 import { ArtifactValidationError, validateArtifactPayload } from "../runtime/artifacts.ts";
 import { redactSecrets } from "../runtime/redaction.ts";
+import type { ChildRunTelemetry } from "../types/control-plane.ts";
 import type { HostAdapter, HostChildRunResult, StartBackgroundChildRequest, StartRootSessionRequest } from "../types/host.ts";
 import type { RoleDefinition } from "../types/workflow.ts";
 import type {
@@ -115,9 +116,21 @@ export interface SoftwareDevWorkerResult {
   final_response: string;
   shell_fallbacks: 0;
   capability_report?: HostCapabilityReport;
+  telemetry?: ChildRunTelemetry;
 }
 
 export type VerifierArtifactErrorWithPullRequest = Error & { pullRequest?: PullRequestResult };
+
+const artifactTelemetry = new WeakMap<Record<string, unknown>, ChildRunTelemetry>();
+
+export function telemetryForSoftwareDevArtifact(artifact: Record<string, unknown> | undefined): ChildRunTelemetry | undefined {
+  return artifact ? artifactTelemetry.get(artifact) : undefined;
+}
+
+function attachTelemetry<T extends Record<string, unknown>>(artifact: T, telemetry: ChildRunTelemetry | undefined): T {
+  if (telemetry) artifactTelemetry.set(artifact, telemetry);
+  return artifact;
+}
 
 export interface SoftwareDevGitHubGateway {
   createFixtureBranch(input: {
@@ -448,10 +461,10 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       expected_artifact_kind: "implementation_result",
     });
     validateWorkerOutput(this.kind, "implementation", implementation.final_response, this.metrics);
-    const artifact = parseImplementationArtifact(implementation.final_response, {
+    const artifact = attachTelemetry(parseImplementationArtifact(implementation.final_response, {
       issueNumber: input.issue.number,
       roleName: input.role.name,
-    });
+    }), implementation.telemetry);
     try {
       validateImplementationArtifactBinding(artifact, workspace.branch);
     } catch (error) {
@@ -493,10 +506,10 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       expected_artifact_kind: "release_result",
     });
     validateWorkerOutput(this.kind, "release", release.final_response, this.metrics);
-    const artifact = parseReleaseArtifact(release.final_response, {
+    const artifact = attachTelemetry(parseReleaseArtifact(release.final_response, {
       issueNumber: input.issue.number,
       roleName: input.role.name,
-    });
+    }), release.telemetry);
     try {
       await this.validateReleaseCleanupSideEffects(artifact);
     } catch (error) {
@@ -600,10 +613,10 @@ export class SoftwareDevDomainDriver implements DomainDriver {
     });
     try {
       validateWorkerOutput(this.kind, "verification", verification.final_response, this.metrics);
-      const artifact = parseVerificationArtifact(verification.final_response, {
+      const artifact = attachTelemetry(parseVerificationArtifact(verification.final_response, {
         issueNumber: input.issue.number,
         roleName: verificationRole.name,
-      });
+      }), verification.telemetry);
       validateVerifierArtifactIfBrowserRequired(input, artifact, this.metrics);
       this.metrics.software_dev_driver_shell_fallbacks += verification.shell_fallbacks;
       return artifact;
@@ -646,6 +659,7 @@ export function buildSoftwareDevPrompt(input: {
 
   const expectedArtifactFields = canonicalArtifactFields(input.expectedArtifactFields);
   const retryContext = retryContextInstructions(input);
+  const isReleaseStage = expectedArtifactFields.includes("release") || expectedArtifactFields.includes("issue_update");
   const rendered = template
     .replaceAll("{{issue_title}}", input.context.issue.title)
     .replaceAll("{{issue_body}}", input.context.issue.body)
@@ -664,9 +678,13 @@ export function buildSoftwareDevPrompt(input: {
     "Production execution constraints:",
     "- Do not leave long-running foreground commands running. Do not run `npm run dev` as a foreground command.",
     "- Use build, unit, coverage, or Playwright commands that terminate.",
+    "- For implementation-stage edits and verification commands, work from task.workspace.worktree_path_hint after the issue worktree exists. Do not run package test commands from task.workspace.project_root_path because the project root may contain .northstar runtime worktrees from other issues.",
+    "- In implementation_result commands_run and evidence, report commands executed against task.workspace.worktree_path_hint, not broad project-root commands that scan unrelated managed worktrees.",
     "- If a dev server is required for browser tests, rely on the Playwright webServer config or start and stop it within the same command.",
-    "- Do not merge pull requests from this worker stage.",
-    "- Do not close GitHub issues from this worker stage.",
+    ...(isReleaseStage ? [] : [
+      "- Do not merge pull requests from this worker stage.",
+      "- Do not close GitHub issues from this worker stage.",
+    ]),
     "- Do not change GitHub Project terminal fields from this worker stage.",
     "- Only Northstar's release stage may merge PRs or close issues. Treat acceptance criteria mentioning merged PRs or closed issues as release-stage responsibilities.",
     "- Before final response, stop any server process you started and summarize the terminating verification commands you ran.",
@@ -1168,6 +1186,7 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
       "- For status completed, release.local_sync is the required detached managed sync workspace state. A stale or unsynced project root must not make completed fail when release.local_sync is current.",
       "- For status completed, release.repo_root_sync.status must be synced, skipped, or failed_retryable. If status is skipped or failed_retryable, release.repo_root_sync.reason must explain why the project root was not synced.",
       "- For status completed, release.worktree_cleanup.removed must be true and release.worktree_cleanup.path must identify the removed issue worktree.",
+      "- Do not cd into task.workspace.worktree_path_hint during release cleanup; the release session must not have the issue worktree as its current working directory when it removes that same worktree.",
       "- Remove the issue worktree from task.workspace.project_root_path, not from inside the issue worktree. Run exactly this shape: git -C task.workspace.project_root_path worktree remove --force task.workspace.worktree_path_hint, then git -C task.workspace.project_root_path worktree prune.",
       "- After cleanup, verify task.workspace.worktree_path_hint no longer exists and git -C task.workspace.project_root_path worktree list --porcelain no longer contains it.",
       "- For status completed, release.worktree_cleanup.path_exists_after must be false and release.worktree_cleanup.git_worktree_list_contains_path_after must be false. If either check is true, return failed_retryable instead of completed.",

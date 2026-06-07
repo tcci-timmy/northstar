@@ -14,6 +14,7 @@ import type { HostAdapter } from "../types/host.ts";
 import { loadWorkflow, type RoleDefinition, type WorkflowDefinition } from "../types/workflow.ts";
 import type { DomainDriverContext, DomainStreamSessionRecord, PullRequestResult, ReleaseResult, ReleaseSyncWorktreeResult } from "./domain-driver.ts";
 import type { DomainDriver } from "./domain-driver.ts";
+import { telemetryForSoftwareDevArtifact } from "./software-dev-driver.ts";
 import { parseIssueDependencyMetadata } from "./dependencies.ts";
 import { dispatchStageRoot } from "./host-dispatch.ts";
 import { claimAndStartRelease, claimAndStartStage, submitChildArtifactPayload, submitConfirmedRelease, submitExternalMerge, submitPullRequestRecorded, submitSyncWorktreeRefreshResult, submitVerifierArtifact, submitWorkerArtifact } from "./issue-flow.ts";
@@ -457,6 +458,7 @@ export function createProductionOrchestrator(options: {
             childRunId: implementationChild.child_run_id,
             artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
             artifact: pr.workerArtifact,
+            telemetry: telemetryForSoftwareDevArtifact(pr.workerArtifact),
             now: options.now(),
           })
         : submitWorkerArtifact({
@@ -469,6 +471,7 @@ export function createProductionOrchestrator(options: {
             branch: pr.branch,
             commitSha: pr.commitSha,
             changedFiles: ["northstar-orchestrator-smoke.txt"],
+            telemetry: undefined,
             now: options.now(),
           });
       snapshot = result.snapshot;
@@ -567,6 +570,7 @@ export function createProductionOrchestrator(options: {
             childRunId: dispatch.childRun.child_run_id,
             artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
             artifact: verifierArtifact,
+            telemetry: telemetryForSoftwareDevArtifact(verifierArtifact),
             now: options.now(),
           })
         : submitVerifierArtifact({
@@ -599,6 +603,9 @@ export function createProductionOrchestrator(options: {
       let snapshot = options.store.getIssue(input.issueId);
       if (terminalLifecycleStates.includes(snapshot.lifecycle_state)) {
         return snapshot;
+      }
+      if (!["verified", "release_pending", "releasing"].includes(snapshot.lifecycle_state)) {
+        throw new Error(`Issue ${input.issueId} must be verified, release_pending, or releasing before release; current lifecycle is ${snapshot.lifecycle_state}`);
       }
       const prRecord = snapshot.runtime_context_json.pr as
         | { prNumber?: unknown; prUrl?: unknown; branch?: unknown; commitSha?: unknown; headCommit?: unknown }
@@ -739,6 +746,7 @@ export function createProductionOrchestrator(options: {
             childRunId: latestChildRunIdForRole(snapshot, releaseRole) ?? `release-${input.issueId}`,
             artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
             artifact: release.releaseArtifact,
+            telemetry: telemetryForSoftwareDevArtifact(release.releaseArtifact),
             now: options.now(),
           })
         : submitConfirmedRelease({

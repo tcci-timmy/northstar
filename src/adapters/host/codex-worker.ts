@@ -36,7 +36,7 @@ export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
   }
 
   async runRelease(input: SoftwareDevReleaseInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("release", input, this.verificationTimeoutMs, await resolveWorkspaceDirectory(input.worktree_path, this.workingDirectory));
+    return await this.run("release", input, this.verificationTimeoutMs, this.workingDirectory);
   }
 
   private async run(
@@ -46,6 +46,7 @@ export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
     workingDirectory = this.workingDirectory,
   ): Promise<SoftwareDevWorkerResult> {
     const timeoutMs = input.timeout_ms ?? fallbackTimeoutMs;
+    const startedAt = Date.now();
     const sdk = await this.loader();
     const Codex = (sdk as {
       Codex?: new () => {
@@ -76,6 +77,10 @@ export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
       session_id: turn.threadId,
       final_response: turn.finalResponse,
       shell_fallbacks: 0,
+      telemetry: {
+        durationMs: Math.max(0, Date.now() - startedAt),
+        errorCount: 0,
+      },
       capability_report: buildCapabilityReport({
         host: "codex",
         unsupported: [
