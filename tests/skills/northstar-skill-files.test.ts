@@ -194,6 +194,6 @@ test("northstar skill documents CLI location and help lookup", async () => {
   assert.match(cli, /node --run northstar -- --help/);
   assert.match(cli, /node --run northstar -- watch --help/);
   assert.match(cli, /tsx listen EPERM/);
-  assert.match(cli, /northstar-watch-here\.sh/);
-  assert.match(cli, /northstar-watch-here\.ps1/);
+  assert.match(cli, /northstar-watch-here\.mjs/);
+  assert.doesNotMatch(cli, /northstar-watch-here\.sh/);
 });

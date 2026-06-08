@@ -23,17 +23,11 @@ For a consumer-repo-local watch, run this from the consumer repo or any child di
 NORTHSTAR_ROOT=/path/to/northstar /path/to/northstar/scripts/northstar-watch-here.mjs
 ```
 
-Linux/macOS wrapper:
-
-```bash
-NORTHSTAR_ROOT=/path/to/northstar /path/to/northstar/scripts/northstar-watch-here.sh
-```
-
-Windows PowerShell wrapper:
+Windows PowerShell example:
 
 ```powershell
 $env:NORTHSTAR_ROOT="C:\path\to\northstar"
-& "C:\path\to\northstar\scripts\northstar-watch-here.ps1"
+node "$env:NORTHSTAR_ROOT/scripts/northstar-watch-here.mjs"
 ```
 
 The helper discovers the consumer git root, uses `$CONSUMER_ROOT/.northstar.yaml` by default, changes into `NORTHSTAR_ROOT`, and runs `node --run northstar -- watch`. Optional overrides are `NORTHSTAR_CONFIG`, `NORTHSTAR_CONSUMER_ROOT`, `NORTHSTAR_WATCH_INTERVAL_MS`, `NORTHSTAR_WATCH_LOG`, `NORTHSTAR_WATCH_SUMMARY_INTERVAL`, `NORTHSTAR_WATCH_COLOR`, and `NORTHSTAR_NODE`.
