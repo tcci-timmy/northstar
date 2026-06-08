@@ -12,6 +12,9 @@ Acceptance Criteria:
 - Users can add a task with a due date.
 - Users can mark a daily planning task complete.
 
+Quantitative Metrics:
+- daily_planning_flow_pass_rate >= 0.95
+
 Required Tests:
 - npm test
 - npm run test:browser
@@ -45,7 +48,7 @@ test("northstar planning pipeline grills incomplete briefs into actionable quest
   assert.equal(result.metrics.planning_grill_questions_generated >= 3, true);
 });
 
-test("northstar planning pipeline turns brief and answers into a standard spec", async () => {
+test("northstar planning pipeline turns brief and answers into a superpowers-style design spec", async () => {
   const { generatePlanningSpec } = await import(planningModule);
 
   const result = generatePlanningSpec({
@@ -66,31 +69,84 @@ test("northstar planning pipeline turns brief and answers into a standard spec",
     includesMajorModules: true,
     looksForDeepModules: true,
   });
-  assert.match(result.markdown, /# Todo Planning Workflow Spec/);
+  assert.match(result.markdown, /# Todo Planning Workflow Design/);
   for (const heading of [
-    "## Northstar Spec Contract",
-    "## Objective",
-    "## Source Brief",
-    "## Constraints",
-    "## Product Requirements",
-    "## User Stories",
+    "## Goal",
+    "## Decision",
+    "## Non-Goals",
+    "## Architecture",
+    "## Components",
+    "## Data Flow",
+    "## Error Handling",
+    "## Testing Strategy",
     "## Acceptance Criteria",
     "## Quantitative Metrics",
     "## Required Tests",
     "## Open Questions",
+    "## Source Inputs",
   ]) {
     assert.match(result.markdown, new RegExp(heading.replaceAll("#", "\\#")));
   }
-  assert.match(result.markdown, /Browser evidence is required/);
-  assert.match(result.markdown, /northstar:planning-spec/);
+  assert.match(result.markdown, /daily_planning_flow_pass_rate >= 0\.95/);
   assert.doesNotMatch(result.markdown, /mattpocock:/);
   assert.doesNotMatch(result.markdown, /superpowers:/);
-  assert.match(result.markdown, /Do not interview/);
-  assert.match(result.markdown, /Implementation Decisions/);
-  assert.match(result.markdown, /Testing Decisions/);
-  assert.match(result.markdown, /Out of Scope/);
   assert.equal(result.metrics.planning_spec_generated, 1);
   assert.equal(result.metrics.planning_spec_contract_present, 1);
+});
+
+test("northstar planning pipeline strips answer-heading noise and normalizes primary decision text", async () => {
+  const { generatePlanningSpec } = await import(planningModule);
+
+  const result = generatePlanningSpec({
+    briefText: `# Dashboard UI\n\nBuild a dashboard UI.\n\nAcceptance Criteria:\n- Show issue cards.\n\nQuantitative Metrics:\n- dashboard_first_paint_ms <= 1200\n\nRequired Tests:\n- npm test\n`,
+    answersText: [
+      "# Planning answers: ui",
+      "Primary decision: two-column layout with collapsible mobile drawer.",
+      "",
+      "## UI Design",
+      "### Screen Inventory",
+      "- Dashboard page",
+      "### Interaction States",
+      "- loading, empty, error",
+    ].join("\n"),
+    briefPath: "docs/briefs/dashboard.md",
+  });
+
+  assert.match(result.markdown, /## Decision\nUse two-column layout with collapsible mobile drawer as the primary implementation direction\./);
+  assert.doesNotMatch(result.markdown, /Use # Planning answers/);
+  assert.doesNotMatch(result.markdown, /- ### Screen Inventory/);
+});
+
+test("northstar planning pipeline adds UI-focused grill questions and ASCII template for UI briefs", async () => {
+  const { generatePlanningGrill } = await import(planningModule);
+
+  const result = generatePlanningGrill({
+    briefText: "Build a dashboard UI with responsive layouts and interaction states.",
+    briefPath: "docs/briefs/ui.md",
+  });
+
+  assert.equal(result.metrics.planning_grill_ui_questions_generated, 4);
+  assert.match(result.markdown, /## UI Design Drill-Down \(ASCII-friendly\)/);
+  assert.match(result.markdown, /ASCII template example/);
+  assert.match(result.markdown, /Which UI screens\/surfaces are in scope/);
+});
+
+test("northstar planning pipeline blocks implementation plans when spec sections are unresolved", async () => {
+  const { generatePlanningSpec, generateImplementationPlan } = await import(planningModule);
+  const unresolvedSpec = generatePlanningSpec({
+    briefText: "# Missing Sections\nBuild something quickly.",
+    answersText: "",
+    briefPath: "docs/briefs/missing.md",
+  });
+
+  assert.throws(
+    () => generateImplementationPlan({
+      specText: unresolvedSpec.markdown,
+      specPath: "docs/specs/missing.md",
+    }),
+    (error) => error?.code === "NORTHSTAR_PLANNING_SPEC_INCOMPLETE"
+      && /NORTHSTAR_PLANNING_SPEC_INCOMPLETE|placeholder|required/.test(error.message),
+  );
 });
 
 test("northstar planning pipeline turns a spec into an implementation plan compatible with issue intake", async () => {
@@ -119,7 +175,7 @@ test("northstar planning pipeline turns a spec into an implementation plan compa
     includesNorthstarCliGates: true,
     includesEvidenceAndProjectProjection: true,
   });
-  assert.match(plan.markdown, /# Todo Planning Workflow Implementation Plan/);
+  assert.match(plan.markdown, /# Todo Planning Workflow(?: Design)? Implementation Plan/);
   assert.doesNotMatch(plan.markdown, /REQUIRED SUB-SKILL/);
   assert.doesNotMatch(plan.markdown, /superpowers:writing-plans/);
   assert.doesNotMatch(plan.markdown, /writing-plans/);
@@ -133,10 +189,16 @@ test("northstar planning pipeline turns a spec into an implementation plan compa
   assert.doesNotMatch(plan.markdown, /mattpocock:/);
   assert.match(plan.markdown, /### Task 1:/);
   assert.match(plan.markdown, /### Task 2:/);
-  assert.match(plan.markdown, /- \[ \] \*\*Step 1:/);
   assert.match(plan.markdown, /Depends-On: Task 1/);
+  assert.match(plan.markdown, /Files:\n- Modify:/);
+  assert.match(plan.markdown, /TDD Steps:/);
+  assert.match(plan.markdown, /Code Snippets:\n```/);
+  assert.match(plan.markdown, /Step 1 \(RED\)/);
   assert.equal(plan.metrics.planning_implementation_tasks_generated >= 2, true);
   assert.equal(plan.metrics.planning_northstar_implementation_contract_present, 1);
+  assert.equal(plan.metrics.planning_implementation_file_targets_present, 1);
+  assert.equal(plan.metrics.planning_implementation_tdd_steps_present, 1);
+  assert.equal(plan.metrics.planning_implementation_code_snippets_present, 1);
 
   const issues = generateIssueDraftsFromSpecPlan({
     specText: spec.markdown,
@@ -160,5 +222,8 @@ test("northstar planning pipeline turns a spec into an implementation plan compa
   assert.match(issues.issueDrafts[0].body, /Tracer Bullet Vertical Slice/);
   assert.match(issues.issueDrafts[0].body, /Type: AFK/);
   assert.match(issues.issueDrafts[0].body, /What to build/);
+  assert.match(issues.issueDrafts[0].body, /## Files To Touch/);
+  assert.match(issues.issueDrafts[0].body, /## TDD Plan/);
+  assert.match(issues.issueDrafts[0].body, /## Candidate Code Snippets/);
   assert.equal(issues.metrics.dependency_graph_edges >= 1, true);
 });

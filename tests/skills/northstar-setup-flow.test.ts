@@ -26,7 +26,7 @@ test("setup flow creates config draft and requires project confirmation", async 
   assert.match(result.configDraft, /db_path: \.northstar\/runtime\/control-plane\.sqlite3/);
   assert.match(result.configDraft, /development_capacity: 1/);
   assert.match(result.configDraft, /lease_timeout_seconds: 600/);
-  assert.match(result.configDraft, /child_timeout_seconds: 7200/);
+  assert.match(result.configDraft, /child_timeout_seconds: 1800/);
   assert.match(result.configDraft, /github:\n  repo: owner\/app/);
   assert.match(result.configDraft, /project:\n    enabled: false/);
 });

@@ -158,6 +158,8 @@ test("planning commands read inputs and produce connected artifacts", async () =
       "Build a browser-verified daily planning workflow.",
       "Acceptance Criteria:",
       "- Users can add daily planning tasks.",
+      "Quantitative Metrics:",
+      "- daily_planning_flow_pass_rate >= 0.95",
       "Required Tests:",
       "- npm test",
     ].join("\n"));
@@ -169,7 +171,7 @@ test("planning commands read inputs and produce connected artifacts", async () =
     assert.equal(await main(["plan-issues", "--config", configPath, "--spec", specPath, "--plan", planPath, "--dry-run"]), 0);
 
     assert.match(output.join("\n"), /planning_grill_questions_generated/);
-    assert.match(await readFile(specPath, "utf8"), /# Todo Planning Workflow Spec/);
+    assert.match(await readFile(specPath, "utf8"), /# Todo Planning Workflow Design/);
     assert.match(await readFile(planPath, "utf8"), /## Task 1:/);
     assert.match(output.at(-1) ?? "", /"issueDrafts"/);
   } finally {

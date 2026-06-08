@@ -133,6 +133,7 @@ function gitOwnershipInstructions(task: SoftwareDevAgentTask): string[] {
       "After merge, sync task.workspace.sync_worktree_path_hint as a detached managed base workspace to origin/task.repo.base_branch and confirm release.local_sync.local_head equals release.local_sync.remote_head at the merge commit. This managed sync is required for completed.",
       "Also attempt a best-effort sync of task.workspace.project_root_path when it is clean, writable, and safe. Repo root sync failure must not block completed when the managed sync workspace is current.",
       "Report repo root sync separately as release.repo_root_sync with status synced, skipped, or failed_retryable. For skipped or failed_retryable, include a concise reason such as repo_root_dirty, git_metadata_readonly, branch_checked_out_elsewhere, or unsafe_to_update.",
+      "Do not cd into task.workspace.worktree_path_hint during release cleanup; remove it from task.workspace.project_root_path so the release process is not trying to remove its own current working directory.",
       "After managed local/remote sync is confirmed, remove the issue worktree at task.workspace.worktree_path_hint.",
       "Before returning completed, self-check that release.local_sync head equals the remote merge commit, release.repo_root_sync is reported, and the reported issue worktree path no longer exists.",
       "Northstar will not run git, push, merge, sync local code, or remove worktrees on behalf of the release worker.",

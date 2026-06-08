@@ -381,6 +381,49 @@ test("releaseIssue does not rerun release worker for completed issues", async ()
   }
 });
 
+test("releaseIssue rejects ready issues without acquiring release lease", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-ready-release-guard-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  try {
+    store.createIssue(newIssueSnapshot("github:405", {
+      lifecycle_state: "ready",
+      runtime_context_json: {
+        child_runs: [],
+        pr: {
+          prNumber: 10,
+          prUrl: "https://github.test/pull/10",
+          branch: "northstar/405",
+          commitSha: "head-405",
+        },
+      },
+    }));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain: new ThrowIfReleaseDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await assert.rejects(
+      () => orchestrator.releaseIssue({ issueId: "github:405", autoRelease: true }),
+      /must be verified, release_pending, or releasing before release/,
+    );
+    const snapshot = store.getIssue("github:405");
+    const historyTypes = store.listHistory("github:405").map((entry) => entry.event_type);
+
+    assert.equal(snapshot.lifecycle_state, "ready");
+    assert.equal(snapshot.runtime_context_json.owner_lease, undefined);
+    assert.equal(historyTypes.includes("owner_lease_acquired"), false);
+    assert.equal(historyTypes.includes("child_run_started"), false);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("release artifact rejection transitions to exception without hard exit", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-release-artifact-reject-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));

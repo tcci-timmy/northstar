@@ -2,6 +2,8 @@ export const APPLY_REQUIRES_CONFIRMATION_ERROR = "NORTHSTAR_SPEC_PLAN_APPLY_REQU
 export const DEPENDENCY_CYCLE_ERROR = "NORTHSTAR_SPEC_PLAN_DEPENDENCY_CYCLE";
 export const SECRET_LEAK_DETECTED_ERROR = "NORTHSTAR_SPEC_PLAN_SECRET_LEAK_DETECTED";
 export const INVALID_INPUT_ERROR = "NORTHSTAR_SPEC_PLAN_INPUT_INVALID";
+export const TASK_DETAIL_REQUIRED_ERROR = "NORTHSTAR_SPEC_PLAN_TASK_DETAIL_REQUIRED";
+export const FILE_TARGET_INVALID_ERROR = "NORTHSTAR_SPEC_PLAN_FILE_TARGET_INVALID";
 
 const allowedModes = new Set(["dry-run", "apply"]);
 const toIssuesSkillLineage = Object.freeze(["northstar:issue-slicing"]);
@@ -14,6 +16,9 @@ const toIssuesContract = Object.freeze({
 const sectionNames = Object.freeze([
   "Objective",
   "Scope",
+  "Files",
+  "TDD Steps",
+  "Code Snippets",
   "Acceptance Criteria",
   "Quantitative Metrics",
   "Required Tests",
@@ -36,6 +41,8 @@ export function generateIssueDraftsFromSpecPlan(input = {}) {
   assertNoSecretShape(`${normalized.specText}\n${normalized.planText}`);
 
   const tasks = parsePlanTasks(normalized.planText);
+  validateTaskDetails(tasks);
+  validateTaskFileTargets(tasks, normalized.repoFiles);
   const dependencyGraph = buildDependencyGraph(tasks);
   const cycles = findDependencyCycles(dependencyGraph);
 
@@ -97,6 +104,7 @@ function normalizeInput(input) {
     projectId: input.projectId === undefined ? undefined : nonEmptyString(input.projectId, "projectId"),
     mode: input.mode ?? "dry-run",
     confirmed: input.confirmed,
+    repoFiles: normalizeRepoFiles(input.repoFiles),
   };
 
   if (!allowedModes.has(normalized.mode)) {
@@ -140,7 +148,7 @@ function parsePlanTasks(planText) {
 
 function extractTaskSections(content) {
   const sections = Object.fromEntries(sectionNames.map((name) => [name, ""]));
-  const headerPattern = /^(?:(?:#{2,}\s*(Objective|Scope|Acceptance Criteria|Quantitative Metrics|Required Tests)\s*(?::\s*(.*))?)|(?:(Objective|Scope|Acceptance Criteria|Quantitative Metrics|Required Tests)\s*:\s*(.*)))$/gim;
+  const headerPattern = /^(?:(?:#{2,}\s*(Objective|Scope|Files|TDD Steps|Code Snippets|Acceptance Criteria|Quantitative Metrics|Required Tests)\s*(?::\s*(.*))?)|(?:(Objective|Scope|Files|TDD Steps|Code Snippets|Acceptance Criteria|Quantitative Metrics|Required Tests)\s*:\s*(.*)))$/gim;
   const matches = [...content.matchAll(headerPattern)];
 
   for (const [index, match] of matches.entries()) {
@@ -165,6 +173,78 @@ function extractSpecSections(specText) {
     }
   }
   return sections;
+}
+
+function validateTaskDetails(tasks) {
+  for (const task of tasks) {
+    for (const section of ["Files", "TDD Steps", "Code Snippets"]) {
+      if (!hasSpecified(task.sections[section])) {
+        throwSpecPlanError(
+          TASK_DETAIL_REQUIRED_ERROR,
+          `${TASK_DETAIL_REQUIRED_ERROR}: ${task.id} missing ${section}`,
+        );
+      }
+    }
+
+    const targets = parseFileTargets(task.sections.Files);
+    if (targets.length === 0) {
+      throwSpecPlanError(
+        TASK_DETAIL_REQUIRED_ERROR,
+        `${TASK_DETAIL_REQUIRED_ERROR}: ${task.id} has no file targets`,
+      );
+    }
+  }
+}
+
+function validateTaskFileTargets(tasks, repoFiles) {
+  if (!Array.isArray(repoFiles) || repoFiles.length === 0) {
+    return;
+  }
+
+  const known = new Set(repoFiles.map((path) => normalizePath(path)));
+
+  for (const task of tasks) {
+    for (const target of parseFileTargets(task.sections.Files)) {
+      if (isCreateAction(target.action)) {
+        continue;
+      }
+
+      if (!known.has(normalizePath(target.path))) {
+        throwSpecPlanError(
+          FILE_TARGET_INVALID_ERROR,
+          `${FILE_TARGET_INVALID_ERROR}: ${task.id} references missing path ${target.path}`,
+        );
+      }
+    }
+  }
+}
+
+function parseFileTargets(sectionText) {
+  return String(sectionText)
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("-"))
+    .map((line) => line.match(/^-\s*([^:]+):\s*`?([^`]+?)`?\s*$/))
+    .filter(Boolean)
+    .map((match) => ({ action: match[1].trim(), path: match[2].trim() }));
+}
+
+function normalizeRepoFiles(value) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value
+    .filter((item) => typeof item === "string" && item.trim() !== "")
+    .map((item) => normalizePath(item));
+}
+
+function normalizePath(path) {
+  return String(path).replaceAll("\\", "/").trim();
+}
+
+function isCreateAction(action) {
+  return /create/i.test(String(action));
 }
 
 function parseDependencies(content) {
@@ -295,6 +375,15 @@ function issueDraftForTask({ task, mode, specSections, specPath, planPath, depen
     "## Scope",
     section("Scope"),
     "",
+    "## Files To Touch",
+    section("Files"),
+    "",
+    "## TDD Plan",
+    section("TDD Steps"),
+    "",
+    "## Candidate Code Snippets",
+    section("Code Snippets"),
+    "",
     "## Acceptance Criteria",
     section("Acceptance Criteria"),
     "",
@@ -324,6 +413,15 @@ function issueDraftForTask({ task, mode, specSections, specPath, planPath, depen
       taskId: task.id,
     },
   };
+}
+
+function hasSpecified(value) {
+  if (typeof value !== "string") {
+    return false;
+  }
+
+  const trimmed = value.trim();
+  return trimmed !== "" && trimmed !== "Not specified.";
 }
 
 function hasSpecifiedSection(body, name) {

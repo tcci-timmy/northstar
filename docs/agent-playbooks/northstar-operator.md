@@ -17,8 +17,8 @@ This playbook is the shared Northstar operator contract for Codex, Claude, OpenC
 | --- | --- | --- |
 | `/northstar-plan` | Interactive planning entrypoint | Start with `plan-grill` or ask for brief/spec paths |
 | `/northstar-grill` | Ask one planning question at a time | `plan-grill --config <config> --brief <brief> --dry-run` |
-| `/northstar-to-spec` | Convert approved context into PRD/spec | `plan-spec --config <config> --brief <brief> --answers <answers> --out <spec>` |
-| `/northstar-to-plan` | Convert PRD/spec into execution plan | `plan-implementation --config <config> --spec <spec> --out <plan>` |
+| `/northstar-to-spec` | Convert approved context into Superpowers-style design markdown | `plan-spec --config <config> --brief <brief> --answers <answers> --out <spec>` |
+| `/northstar-to-plan` | Convert approved design spec into execution plan | `plan-implementation --config <config> --spec <spec> --out <plan>` |
 | `/northstar-to-issues` | Draft or create GitHub issue slices | `plan-issues --config <config> --spec <spec> --plan <plan> --dry-run` |
 | `/northstar-setup` | Bootstrap or validate a consumer repo | `doctor --config <config>` |
 | `/northstar-init` | Alias for setup | `doctor --config <config>` |
@@ -38,13 +38,15 @@ This playbook is the shared Northstar operator contract for Codex, Claude, OpenC
 - Ask exactly one question at a time.
 - Walk the decision tree branch-by-branch.
 - If the answer is discoverable from source, docs, config, runtime state, git history, or GitHub state, inspect those sources instead of asking the operator.
-- Do not move to PRD/spec, implementation plan, issue creation, or execution until the operator approves the resolved direction.
+- For UI-facing work, include UI design questions (screen inventory, style system, interaction states) and collect ASCII wireframes during grill.
+- Do not move to design spec, implementation plan, issue creation, or execution until the operator approves the resolved direction.
 
-### PRD / Spec
+### Design Spec
 
 - Follow the `northstar:planning-spec` contract.
 - Synthesize known context; do not restart an interview.
-- Include objective, product requirements, user stories, implementation decisions, testing decisions, out-of-scope items, acceptance criteria, quantitative metrics, required tests, major modules, and deep-module opportunities.
+- Render Superpowers-style design markdown with Goal, Decision, Non-Goals, Architecture, Components, Data Flow, Error Handling, Testing Strategy, Acceptance Criteria, Quantitative Metrics, Required Tests, and Open Questions.
+- For UI topics, include UI Design sections and ASCII wireframes.
 - Leave unresolved questions in Open Questions instead of inventing answers.
 
 ### Implementation Plan

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { buildCliCommand, optionValue } from "./northstar.ts";
 
@@ -36,6 +36,7 @@ export async function runPlanningCommand(argv: string[]): Promise<unknown> {
       briefText: await readFile(briefPath, "utf8"),
       answersText: answersPath ? await readFile(answersPath, "utf8") : "",
       briefPath,
+      ...(answersPath ? { answersPath } : {}),
     });
     await maybeWriteOutput(built.args, result.markdown);
     return outputResult(result, built.args);
@@ -47,6 +48,8 @@ export async function runPlanningCommand(argv: string[]): Promise<unknown> {
     const result = generateImplementationPlan({
       specText: await readFile(specPath, "utf8"),
       specPath,
+      repoRoot: built.config.project.root,
+      repoFiles: await collectRepoFiles(built.config.project.root),
     });
     await maybeWriteOutput(built.args, result.markdown);
     return outputResult(result, built.args);
@@ -65,6 +68,7 @@ export async function runPlanningCommand(argv: string[]): Promise<unknown> {
     projectId: built.config.github.project?.projectId,
     mode: apply ? "apply" : "dry-run",
     confirmed: built.args.includes("--confirmed"),
+    repoFiles: await collectRepoFiles(built.config.project.root),
   });
 
   if (apply) {
@@ -124,4 +128,57 @@ async function createIssuesWithGh(input: {
     created.push({ title: draft.title, url: stdout.trim() });
   }
   return created;
+}
+
+async function collectRepoFiles(root: string): Promise<string[]> {
+  const ignored = new Set([".git", "node_modules", ".northstar", ".venv", ".idea", ".vscode", "dist", "build"]);
+  const maxFiles = 600;
+  const files: string[] = [];
+
+  async function walk(dir: string): Promise<void> {
+    if (files.length >= maxFiles) {
+      return;
+    }
+
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      if (files.length >= maxFiles) {
+        return;
+      }
+
+      if (entry.name.startsWith(".")) {
+        if (entry.name !== ".github") {
+          continue;
+        }
+      }
+
+      if (ignored.has(entry.name)) {
+        continue;
+      }
+
+      const absolute = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(absolute);
+        continue;
+      }
+
+      if (!entry.isFile()) {
+        continue;
+      }
+
+      const rel = relative(root, absolute).replaceAll("\\", "/");
+      if (rel && !rel.startsWith("..")) {
+        files.push(rel);
+      }
+    }
+  }
+
+  await walk(root);
+  return files.sort();
 }

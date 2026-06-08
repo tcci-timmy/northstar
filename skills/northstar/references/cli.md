@@ -75,7 +75,7 @@ If a sandbox reports `tsx listen EPERM /tmp/tsx-...pipe`, rerun the same command
 | `retry-sync` | Retry projection/effect sync without changing lifecycle intent. |
 | `resume` | Resume an operator-gated quarantined issue after diagnosis. |
 | `plan-grill` | Ask the next planning question from a brief. |
-| `plan-spec` | Produce a PRD/spec from a brief and answers. |
+| `plan-spec` | Produce a Superpowers-style design markdown (`# ... Design`) from a brief and answers. |
 | `plan-implementation` | Produce an implementation plan from a spec. |
 | `plan-issues` | Convert spec and plan into issue slices. Dry-run before apply. |
 
