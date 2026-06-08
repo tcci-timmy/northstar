@@ -170,6 +170,8 @@ test("release result artifact completes release stage from release child run", (
         worktree_cleanup: {
           path: ".northstar/runtime/worktrees/issue-44-release",
           removed: true,
+          path_exists_after: false,
+          git_worktree_list_contains_path_after: false,
         },
       },
       issue_update: {

@@ -4,7 +4,7 @@ Use this reference for setup, guided operation, planning, execution, status, and
 
 ## Phase Commands
 
-- `/northstar-plan`: interactive planning entrypoint for grill, spec, implementation plan, and issue generation.
+- `/northstar-plan`: interactive planning entrypoint for grill, design-spec, implementation plan, and issue generation.
 - `/northstar-setup`: initialize or validate consumer repo config, credentials, Project viewer, and runtime prerequisites.
 - `/northstar-execute`: guided auto execution of ready issues through watch or a single-issue flow.
 - `/northstar-observe`: inspect runtime, GitHub issue/PR, Project viewer, and progress evidence.
@@ -22,10 +22,10 @@ Planning aliases:
 
 Planning content contracts:
 
-- `/northstar-grill` follows `northstar:planning-grill`: ask exactly one question at a time, walk the decision tree branch-by-branch, inspect code/docs instead of asking when the answer is discoverable, and wait for user approval before moving to PRD/spec or implementation.
-- `/northstar-to-spec` follows `northstar:planning-spec`: synthesize the already resolved context into a PRD/spec; do not interview the user again.
-- `/northstar-to-plan` follows `northstar:implementation-planning`: create a runtime-ready execution contract from the PRD/spec with checkbox steps, exact commands, expected outcomes, focused verification, commit boundaries, workflow-stage mapping, issue-slicing hints, and runtime/Project evidence expectations.
-- `/northstar-to-issues` follows `northstar:issue-slicing`: convert the PRD/spec and implementation plan into independently grabbable tracer-bullet vertical slices.
+- `/northstar-grill` follows `northstar:planning-grill`: ask exactly one question at a time, walk the decision tree branch-by-branch, inspect code/docs instead of asking when the answer is discoverable, and wait for user approval before moving to design-spec or implementation. For UI topics, include UI design drill-down questions (screen inventory, style system, interaction states) and request ASCII wireframes.
+- `/northstar-to-spec` follows `northstar:planning-spec`: synthesize the resolved grill context into a Superpowers-style design spec markdown (`# ... Design`, Goal/Decision/Architecture/...); do not interview the user again.
+- `/northstar-to-plan` follows `northstar:implementation-planning`: create a runtime-ready execution contract from the approved design spec with checkbox steps, exact commands, expected outcomes, focused verification, commit boundaries, workflow-stage mapping, issue-slicing hints, and runtime/Project evidence expectations.
+- `/northstar-to-issues` follows `northstar:issue-slicing`: convert the design spec and implementation plan into independently grabbable tracer-bullet vertical slices.
 
 ## Natural Language Intents
 
@@ -186,7 +186,7 @@ Map issue operations to Northstar CLI command plans:
 
 1. For `/northstar-grill`, read the brief and run `plan-grill --config <config> --brief <brief> --dry-run`. Use the returned `nextQuestion` as the only user-facing question.
 2. Continue grilling until decisions that affect architecture, dependency order, verification, and Project/GitHub mutation gates are resolved. If a question can be answered by reading source, docs, config, history, or runtime state, inspect those instead of asking.
-3. For `/northstar-to-spec`, run `plan-spec --config <config> --brief <brief> --answers <answers> --out <spec>` only after the grill direction is approved.
+3. For `/northstar-to-spec`, run `plan-spec --config <config> --brief <brief> --answers <answers> --out <spec>` only after the grill direction is approved. Output must be a design markdown document (Goal/Decision/Architecture/...); UI design topics should carry ASCII wireframes in the spec.
 4. For `/northstar-to-plan`, run `plan-implementation --config <config> --spec <spec> --out <plan>`.
 5. For `/northstar-to-issues`, read the design spec and implementation plan named by the user, then run `plan-issues --config <config> --spec <spec> --plan <plan> --dry-run` by default.
 6. Review generated titles, source spec/plan paths, dependency markers, AFK/HITL classification, vertical-slice scope, acceptance criteria, quantitative metrics, required tests, and secret-scan results.

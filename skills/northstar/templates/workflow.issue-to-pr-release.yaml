@@ -11,7 +11,7 @@ workflow:
       load_skills: []
       prompt_template: "Implement {{issue_title}} from {{issue_body}}. Northstar will provide task JSON and expects {{expected_artifact_fields}}."
       artifact: implementation_result
-      timeout_seconds: 7200
+      timeout_seconds: 1800
       retry_policy:
         max_attempts: 2
         backoff_seconds:
@@ -24,7 +24,7 @@ workflow:
       model: gpt-5
       load_skills: []
       artifact: verification_result
-      timeout_seconds: 7200
+      timeout_seconds: 1800
 
     release_agent:
       run_mode: background_child
@@ -32,7 +32,7 @@ workflow:
       model: gpt-5
       load_skills: []
       artifact: release_result
-      timeout_seconds: 3600
+      timeout_seconds: 1800
 
   stages:
     implementation:
@@ -128,6 +128,15 @@ workflow:
         match:
           category: runtime_invariant
           summary: worker_artifact_rejected_retryable
+        action:
+          type: retry_same_stage
+        on_exhausted:
+          type: quarantine
+
+      - name: release_artifact_rejected_retries_release
+        match:
+          category: runtime_invariant
+          summary: release_artifact_rejected_retryable
         action:
           type: retry_same_stage
         on_exhausted:

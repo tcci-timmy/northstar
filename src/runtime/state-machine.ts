@@ -1,5 +1,6 @@
 import type {
   ChildRun,
+  ChildRunTelemetry,
   HistoryEntry,
   IssueSnapshot,
   LifecycleState,
@@ -60,6 +61,7 @@ export type RuntimeEvent =
       summary?: string;
       retryable?: boolean;
       schema_version?: string;
+      telemetry?: ChildRunTelemetry;
       payload?: Record<string, unknown>;
     }
   | { type: "projection_result"; projection_target: string; status: "failed"; attempt?: number; last_error: string; next_retry_at: string; payload?: Record<string, unknown> }
@@ -515,6 +517,9 @@ function applyChildArtifact(
     childRun.status = childStatusFromArtifact(event.status);
     childRun.last_seen_at = event.at;
     childRun.artifact_history_id = event.artifact_history_id;
+    if (event.telemetry) {
+      childRun.telemetry = event.telemetry;
+    }
   }
 
   if (event.status === "blocked" || event.status === "failed_retryable" || event.status === "failed_terminal") {

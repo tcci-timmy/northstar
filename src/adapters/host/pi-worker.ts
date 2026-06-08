@@ -5,6 +5,9 @@ import type {
   SoftwareDevWorkerInput,
   SoftwareDevWorkerResult,
 } from "../../orchestrator/software-dev-driver.ts";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { buildCapabilityReport, parseHostModelReference, type HostCapabilityName } from "./capabilities.ts";
 import { piLoader } from "./sdk-loaders.ts";
 import { resolveWorkspaceDirectory } from "./workspace-directory.ts";
@@ -36,7 +39,7 @@ export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
   }
 
   async runRelease(input: SoftwareDevReleaseInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("release", input, this.verificationTimeoutMs, await resolveWorkspaceDirectory(input.worktree_path, this.workingDirectory));
+    return await this.run("release", input, this.verificationTimeoutMs, this.workingDirectory);
   }
 
   private async run(
@@ -48,24 +51,44 @@ export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
     const timeoutMs = input.timeout_ms ?? fallbackTimeoutMs;
     const sdk = adaptPiSdk(await this.loader());
     const modelResolution = resolvePiModel(sdk, input.role?.model);
-    const sessionManager = sdk.SessionManager.create(workingDirectory);
-    const sessionOptions: Record<string, unknown> = {
+    const startedAt = Date.now();
+    let tokenUsage: NonNullable<SoftwareDevWorkerResult["telemetry"]>["tokenUsage"] | undefined;
+    let cost: NonNullable<SoftwareDevWorkerResult["telemetry"]>["cost"] | undefined;
+    let errorCount = 0;
+    const rootSessionManager = sdk.SessionManager.create(workingDirectory);
+    const rootResult = await sdk.createAgentSession(this.sessionOptions({
       cwd: workingDirectory,
-      sessionManager,
-      ...(sdk.getAgentDir ? { agentDir: sdk.getAgentDir() } : {}),
-      ...(modelResolution.authStorage ? { authStorage: modelResolution.authStorage } : {}),
-      ...(modelResolution.modelRegistry ? { modelRegistry: modelResolution.modelRegistry } : {}),
-      ...(modelResolution.model ? { model: modelResolution.model } : {}),
-    };
-    const result = await sdk.createAgentSession(sessionOptions);
+      sessionManager: rootSessionManager,
+      sdk,
+      modelResolution,
+    }));
+    const rootSession = adaptPiSession(rootResult);
+    const rootSessionFile = requireSessionFile(rootSessionManager);
+    await ensurePersistedSessionHeader(rootSessionFile, rootSession.sessionId, workingDirectory, Math.min(timeoutMs, 500));
+    const childSessionManager = sdk.SessionManager.forkFrom(rootSessionFile, workingDirectory, undefined, {
+      parentSession: rootSessionFile,
+    });
+    safeDispose(rootSession);
+
+    const result = await sdk.createAgentSession(this.sessionOptions({
+      cwd: workingDirectory,
+      sessionManager: childSessionManager,
+      sdk,
+      modelResolution,
+    }));
     const session = adaptPiSession(result);
     await input.on_stream_session_started?.({
       stream_adapter: "pi",
       stream_session_id: session.sessionId,
-      stream_root_session_id: session.sessionId,
-      stream_child_run_id: `${session.sessionId}:${role}`,
+      stream_root_session_id: rootSession.sessionId,
+      stream_child_run_id: session.sessionId,
     });
-    const promptRun = startPromptForFinalAssistantText(session, input.prompt);
+    const promptRun = startPromptForFinalAssistantText(session, input.prompt, (event) => {
+      const usage = extractTokenUsage(event);
+      if (usage.tokenUsage) tokenUsage = usage.tokenUsage;
+      if (usage.cost) cost = usage.cost;
+      if (extractAgentErrorMessage(event)) errorCount += 1;
+    });
     let finalResponse: string;
     try {
       finalResponse = await withTimeout(
@@ -82,11 +105,17 @@ export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
     }
 
     return {
-      root_session_id: session.sessionId,
-      child_run_id: `${session.sessionId}:${role}`,
+      root_session_id: rootSession.sessionId,
+      child_run_id: session.sessionId,
       session_id: session.sessionId,
       final_response: finalResponse,
       shell_fallbacks: 0,
+      telemetry: {
+        durationMs: Math.max(0, Date.now() - startedAt),
+        errorCount,
+        ...(tokenUsage ? { tokenUsage } : {}),
+        ...(cost ? { cost } : {}),
+      },
       capability_report: buildCapabilityReport({
         host: "pi",
         applied: modelResolution.applied,
@@ -101,11 +130,28 @@ export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
       }),
     };
   }
+
+  private sessionOptions(input: {
+    cwd: string;
+    sessionManager: unknown;
+    sdk: PiSdkAdapter;
+    modelResolution: ReturnType<typeof resolvePiModel>;
+  }): Record<string, unknown> {
+    return {
+      cwd: input.cwd,
+      sessionManager: input.sessionManager,
+      ...(input.sdk.getAgentDir ? { agentDir: input.sdk.getAgentDir() } : {}),
+      ...(input.modelResolution.authStorage ? { authStorage: input.modelResolution.authStorage } : {}),
+      ...(input.modelResolution.modelRegistry ? { modelRegistry: input.modelResolution.modelRegistry } : {}),
+      ...(input.modelResolution.model ? { model: input.modelResolution.model } : {}),
+    };
+  }
 }
 
 interface PiSdkAdapter {
   SessionManager: {
-    create(cwd: string): unknown;
+    create(cwd: string): PiSessionManagerAdapter;
+    forkFrom(sourcePath: string, targetCwd: string, sessionDir?: string, options?: { parentSession?: string }): PiSessionManagerAdapter;
   };
   AuthStorage?: {
     create(): unknown;
@@ -119,6 +165,11 @@ interface PiSdkAdapter {
   createAgentSession(options: Record<string, unknown>): Promise<unknown>;
 }
 
+interface PiSessionManagerAdapter {
+  getSessionId(): string;
+  getSessionFile(): string | undefined;
+}
+
 interface PiSessionAdapter {
   sessionId: string;
   subscribe(next: (event: unknown) => void): () => void;
@@ -128,10 +179,75 @@ interface PiSessionAdapter {
 
 function adaptPiSdk(raw: unknown): PiSdkAdapter {
   const sdk = raw as Partial<PiSdkAdapter>;
-  if (typeof sdk.SessionManager?.create !== "function" || typeof sdk.createAgentSession !== "function") {
-    throw new Error("HOST_SDK_CONFIG_INVALID: Pi SDK missing SessionManager.create or createAgentSession");
+  if (
+    typeof sdk.SessionManager?.create !== "function"
+    || typeof sdk.SessionManager?.forkFrom !== "function"
+    || typeof sdk.createAgentSession !== "function"
+  ) {
+    throw new Error("HOST_SDK_CONFIG_INVALID: Pi SDK missing SessionManager.create, SessionManager.forkFrom, or createAgentSession");
   }
   return sdk as PiSdkAdapter;
+}
+
+function requireSessionFile(sessionManager: PiSessionManagerAdapter): string {
+  const sessionFile = sessionManager.getSessionFile();
+  if (!sessionFile) {
+    throw new Error("HOST_SDK_CONFIG_INVALID: Pi SDK root session manager did not provide a persisted session file");
+  }
+  return sessionFile;
+}
+
+async function ensurePersistedSessionHeader(sessionFile: string, sessionId: string, cwd: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + Math.max(1, timeoutMs);
+  let lastState: "missing" | "empty" | "invalid" = "missing";
+  let lastError = "session file was not readable";
+  do {
+    const state = await readSessionHeaderState(sessionFile);
+    if (state.ready) return;
+    lastState = state.state;
+    lastError = state.error;
+    if (state.state === "invalid") break;
+    await delay(25);
+  } while (Date.now() < deadline);
+
+  if (lastState === "missing" || lastState === "empty") {
+    await mkdir(dirname(sessionFile), { recursive: true });
+    await writeFile(sessionFile, `${JSON.stringify({
+      type: "session",
+      version: 3,
+      id: sessionId,
+      timestamp: new Date().toISOString(),
+      cwd,
+    })}\n`);
+    const state = await readSessionHeaderState(sessionFile);
+    if (state.ready) return;
+    lastError = state.error;
+  }
+
+  throw new Error(`HOST_SDK_CONFIG_INVALID: Pi SDK root session file was not ready for fork: ${sessionFile} (${lastError})`);
+}
+
+async function readSessionHeaderState(sessionFile: string): Promise<
+  | { ready: true }
+  | { ready: false; state: "missing" | "empty" | "invalid"; error: string }
+> {
+  try {
+    const firstLine = (await readFile(sessionFile, "utf8")).split(/\r?\n/, 1)[0]?.trim();
+    if (!firstLine) return { ready: false, state: "empty", error: "session file was empty" };
+    try {
+      const header = JSON.parse(firstLine) as { type?: unknown };
+      if (header.type === "session") return { ready: true };
+      return { ready: false, state: "invalid", error: "session header was not a session record" };
+    } catch (error) {
+      return { ready: false, state: "invalid", error: error instanceof Error ? error.message : String(error) };
+    }
+  } catch (error) {
+    const nodeError = error as { code?: unknown; message?: unknown };
+    if (nodeError.code === "ENOENT") {
+      return { ready: false, state: "missing", error: String(nodeError.message ?? "session file was missing") };
+    }
+    return { ready: false, state: "invalid", error: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 function adaptPiSession(raw: unknown): PiSessionAdapter {
@@ -184,7 +300,7 @@ function resolvePiModel(
   return { applied: [], defaulted: [], unsupported: ["model"] };
 }
 
-function startPromptForFinalAssistantText(session: PiSessionAdapter, prompt: string): {
+function startPromptForFinalAssistantText(session: PiSessionAdapter, prompt: string, onEvent?: (event: unknown) => void): {
   promise: Promise<string>;
   cleanup: () => void;
 } {
@@ -194,20 +310,28 @@ function startPromptForFinalAssistantText(session: PiSessionAdapter, prompt: str
     if (cleanedUp) return;
     cleanedUp = true;
     unsubscribe?.();
-    session.dispose();
+    safeDispose(session);
   };
   try {
     let resolveFinalText: (text: string) => void = () => {};
-    const finalText = new Promise<string>((resolve) => {
+    let rejectFinalText: (error: Error) => void = () => {};
+    const finalTextOrError = new Promise<string>((resolve, reject) => {
       resolveFinalText = resolve;
+      rejectFinalText = reject;
     });
     unsubscribe = session.subscribe((event) => {
+      onEvent?.(event);
+      const errorMessage = extractAgentErrorMessage(event);
+      if (errorMessage) {
+        rejectFinalText(new Error(`PI_AGENT_ERROR: ${errorMessage}`));
+        return;
+      }
       const text = extractFinalAssistantText(event);
       if (text !== undefined) resolveFinalText(text);
     });
     const promptSent = Promise.resolve().then(() => session.prompt(prompt));
     return {
-      promise: Promise.all([promptSent, finalText]).then(([, text]) => text),
+      promise: Promise.all([promptSent, finalTextOrError]).then(([, text]) => text),
       cleanup,
     };
   } catch (error) {
@@ -216,6 +340,77 @@ function startPromptForFinalAssistantText(session: PiSessionAdapter, prompt: str
       cleanup,
     };
   }
+}
+
+function extractTokenUsage(event: unknown): Pick<NonNullable<SoftwareDevWorkerResult["telemetry"]>, "tokenUsage" | "cost"> {
+  const value = event as { usage?: unknown; message?: unknown; messages?: unknown; cost?: unknown };
+  const candidates = [
+    value.usage,
+    value.cost !== undefined ? value : undefined,
+    usageFromMessage(value.message),
+    ...(Array.isArray(value.messages) ? value.messages.map(usageFromMessage) : []),
+  ].filter((candidate): candidate is unknown => candidate !== undefined);
+  for (const candidate of candidates) {
+    const usage = normalizeTokenUsage(candidate);
+    if (usage.tokenUsage || usage.cost) return usage;
+  }
+  return {};
+}
+
+function usageFromMessage(message: unknown): unknown {
+  const value = message as { usage?: unknown; cost?: unknown } | undefined;
+  if (!value) return undefined;
+  return value.usage ?? (value.cost !== undefined ? value : undefined);
+}
+
+function normalizeTokenUsage(value: unknown): Pick<NonNullable<SoftwareDevWorkerResult["telemetry"]>, "tokenUsage" | "cost"> {
+  const usage = objectValue(value);
+  if (!usage) return {};
+  const input = nonNegativeNumber(usage.input) ?? nonNegativeNumber(usage.inputTokens) ?? nonNegativeNumber(usage.input_tokens);
+  const output = nonNegativeNumber(usage.output) ?? nonNegativeNumber(usage.outputTokens) ?? nonNegativeNumber(usage.output_tokens);
+  const cache = objectValue(usage.cache);
+  const cacheRead = nonNegativeNumber(usage.cacheRead) ?? nonNegativeNumber(usage.cache_read) ?? nonNegativeNumber(cache?.read);
+  const cacheWrite = nonNegativeNumber(usage.cacheWrite) ?? nonNegativeNumber(usage.cache_write) ?? nonNegativeNumber(cache?.write);
+  const explicitTotal = nonNegativeNumber(usage.total) ?? nonNegativeNumber(usage.totalTokens) ?? nonNegativeNumber(usage.total_tokens);
+  const tokenUsage = input !== undefined || output !== undefined || cacheRead !== undefined || cacheWrite !== undefined || explicitTotal !== undefined
+    ? {
+        input: input ?? 0,
+        output: output ?? 0,
+        cacheRead: cacheRead ?? 0,
+        cacheWrite: cacheWrite ?? 0,
+        total: explicitTotal ?? (input ?? 0) + (output ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0),
+      }
+    : undefined;
+  const costRecord = objectValue(usage.cost);
+  const estimatedUsd = nonNegativeNumber(costRecord?.total) ?? nonNegativeNumber(usage.cost) ?? nonNegativeNumber(usage.estimatedUsd) ?? nonNegativeNumber(usage.estimated_usd);
+  return {
+    ...(tokenUsage ? { tokenUsage } : {}),
+    ...(estimatedUsd !== undefined ? { cost: { estimatedUsd, known: true } } : {}),
+  };
+}
+
+function extractAgentErrorMessage(event: unknown): string | undefined {
+  const value = event as { type?: unknown; message?: unknown; messages?: unknown; errorMessage?: unknown };
+  const directMessageError = extractAssistantStopError(value.message);
+  if (directMessageError) return directMessageError;
+
+  if (Array.isArray(value.messages)) {
+    for (let index = value.messages.length - 1; index >= 0; index -= 1) {
+      const error = extractAssistantStopError(value.messages[index]);
+      if (error) return error;
+    }
+  }
+
+  if (typeof value.errorMessage === "string" && value.errorMessage.trim()) return value.errorMessage.trim();
+  return undefined;
+}
+
+function extractAssistantStopError(message: unknown): string | undefined {
+  const value = message as { stopReason?: unknown; errorMessage?: unknown } | undefined;
+  if (value?.stopReason === "error" && typeof value.errorMessage === "string" && value.errorMessage.trim()) {
+    return value.errorMessage.trim();
+  }
+  return undefined;
 }
 
 function extractFinalAssistantText(event: unknown): string | undefined {
@@ -230,6 +425,14 @@ function extractFinalAssistantText(event: unknown): string | undefined {
   return extractMessageContentText(lastAssistant?.content).trim();
 }
 
+function objectValue(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function nonNegativeNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
 function extractMessageContentText(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -240,6 +443,14 @@ function extractMessageContentText(content: unknown): string {
     })
     .filter(Boolean)
     .join("\n");
+}
+
+function safeDispose(session: Pick<PiSessionAdapter, "dispose">): void {
+  try {
+    session.dispose();
+  } catch {
+    // Cleanup must not mask worker timeout, auth, or SDK errors.
+  }
 }
 
 async function withTimeout<T>(

@@ -113,7 +113,7 @@ async function writeDaemonConfig(dir: string): Promise<string> {
     "  release_capacity: 1",
     "  heartbeat_interval_seconds: 30",
     "  lease_timeout_seconds: 180",
-    "  child_timeout_seconds: 7200",
+    "  child_timeout_seconds: 1800",
     "  watch_lock_stale_seconds: 120",
     "  max_recovery_attempts: 2",
     "  auto_release: false",

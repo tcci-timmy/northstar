@@ -141,6 +141,94 @@ test("board selects the active stage stream session instead of the latest comple
   assert.equal(card?.latestRootSessionId, "planned-root-release");
 });
 
+test("board aggregates issue and project telemetry for management summary", () => {
+  const completed = newIssueSnapshot("github:telemetry-1", {
+    lifecycle_state: "completed",
+  });
+  completed.runtime_context_json.issue_packet = {
+    issue_number: "11",
+    title: "Telemetry done",
+    source_url: "https://github.com/owner/repo/issues/11",
+    dependencies: [],
+  };
+  completed.runtime_context_json.child_runs = [{
+    child_run_id: "child-telemetry-1",
+    lease_id: "lease-telemetry-1",
+    root_session_id: "root-telemetry-1",
+    role: "implementation_agent",
+    status: "succeeded",
+    session_id: "session-telemetry-1",
+    started_at: "2026-06-02T01:00:00.000Z",
+    last_seen_at: "2026-06-02T01:10:00.000Z",
+    telemetry: {
+      tokenUsage: { input: 1_000, output: 500, cacheRead: 250, cacheWrite: 50, total: 1_800 },
+      cost: { estimatedUsd: 0.42, known: true },
+    },
+  }];
+
+  const running = newIssueSnapshot("github:telemetry-2", {
+    lifecycle_state: "running",
+  });
+  running.runtime_context_json.issue_packet = {
+    issue_number: "12",
+    title: "Telemetry running",
+    source_url: "https://github.com/owner/repo/issues/12",
+    dependencies: ["github:telemetry-1"],
+  };
+  running.runtime_context_json.child_runs = [{
+    child_run_id: "child-telemetry-2",
+    lease_id: "lease-telemetry-2",
+    root_session_id: "root-telemetry-2",
+    role: "verifier_agent",
+    status: "running",
+    session_id: "session-telemetry-2",
+    started_at: "2026-06-02T01:20:00.000Z",
+    last_seen_at: "2026-06-02T01:25:00.000Z",
+    telemetry: {
+      durationMs: 240_000,
+      errorCount: 1,
+      tokenUsage: { input: 600, output: 300, cacheRead: 100, cacheWrite: 0, total: 1_000 },
+      cost: { estimatedUsd: 0.20, known: true },
+    },
+  }];
+  const runningHistory: HistoryEntry[] = [{
+    id: 11,
+    sequence: 1,
+    event_type: "artifact_rejected",
+    created_at: "2026-06-02T01:24:00.000Z",
+    payload: { summary: "invalid artifact" },
+  }];
+
+  const board = buildNorthstarBoard({
+    project,
+    issues: [completed, running],
+    historiesByIssueId: new Map([[running.issue_id, runningHistory]]),
+    now: "2026-06-02T01:30:00.000Z",
+  });
+
+  const completedCard = board.groups.find((group) => group.lifecycle === "completed")?.cards[0];
+  const runningCard = board.groups.find((group) => group.lifecycle === "running")?.cards[0];
+
+  assert.equal(completedCard?.telemetry.durationMs, 600_000);
+  assert.equal(completedCard?.telemetry.errorCount, 0);
+  assert.equal(completedCard?.telemetry.tokenUsage.total, 1_800);
+  assert.equal(completedCard?.telemetry.cost.estimatedUsd, 0.42);
+  assert.equal(runningCard?.telemetry.durationMs, 240_000);
+  assert.equal(runningCard?.telemetry.errorCount, 2);
+  assert.equal(runningCard?.telemetry.tokenUsage.total, 1_000);
+  assert.equal(board.project.telemetry.completion.completed, 1);
+  assert.equal(board.project.telemetry.completion.total, 2);
+  assert.equal(board.project.telemetry.completion.percent, 50);
+  assert.equal(board.project.telemetry.activeCount, 1);
+  assert.equal(board.project.telemetry.attentionCount, 0);
+  assert.equal(board.project.telemetry.errorCount, 2);
+  assert.equal(board.project.telemetry.durationMs, 840_000);
+  assert.equal(board.project.telemetry.tokenUsage.total, 2_800);
+  assert.equal(board.project.telemetry.cost.estimatedUsd, 0.62);
+  assert.equal(board.project.telemetry.knownTokenSessionCount, 2);
+  assert.equal(board.project.telemetry.sessionCount, 2);
+});
+
 test("issue detail includes compact timeline, redacted payload preview, and Pi session link", () => {
   const snapshot = newIssueSnapshot("github:7", { lifecycle_state: "running" });
   snapshot.runtime_context_json.issue_packet = {

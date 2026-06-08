@@ -201,6 +201,11 @@ function humanizeEvent(event: Record<string, unknown>): string {
   if (type === "completed") return message ?? "completed";
   if (type === "watch_skipped") return `watch skipped ${stringField(event.reason) ?? ""}`.trim();
   if (type === "watch_stopped") return `watch stopped cycles=${numberField(event.cycles) ?? 0}`;
+  if (type === "watch_cycle_started") return `watch cycle ${numberField(event.cycle) ?? "?"} started`;
+  if (type === "watch_cycle_running") return [
+    `watch cycle ${numberField(event.cycle) ?? "?"} running`,
+    durationFromMs(numberField(event.elapsed_ms)),
+  ].filter(Boolean).join(" ");
   return [type.replaceAll("_", " "), status].filter(Boolean).join(" ");
 }
 
@@ -272,6 +277,16 @@ function durationLabel(from: string | undefined, to: string): string {
   const days = Math.floor(hours / 24);
   const remainingHours = hours % 24;
   return remainingHours > 0 ? `${days}d${remainingHours}h` : `${days}d`;
+}
+
+function durationFromMs(value: number | undefined): string | undefined {
+  if (value === undefined || !Number.isFinite(value) || value < 0) return undefined;
+  const seconds = Math.floor(value / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m${seconds % 60}s`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h${minutes % 60}m`;
 }
 
 function timeLabel(value: string): string {

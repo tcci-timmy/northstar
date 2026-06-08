@@ -165,6 +165,41 @@ test("watch loop keeps heartbeating writer lease while a long cycle is still run
   ]);
 });
 
+test("watch loop emits visible progress while a long cycle is still running", async () => {
+  const progressEvents: string[] = [];
+  let resolveCycle: (() => void) | undefined;
+  const cycleContinues = new Promise<void>((resolve) => {
+    resolveCycle = resolve;
+  });
+  const loop = createWatchLoop({
+    intervalMs: 1,
+    heartbeatIntervalMs: 1,
+    maxCycles: 1,
+    acquireWriter: async () => ({
+      heartbeat: async () => {
+        if (progressEvents.includes("watch_cycle_running")) {
+          resolveCycle?.();
+        }
+      },
+      release: async () => undefined,
+    }),
+    runCycle: async () => {
+      await cycleContinues;
+      return { activeIssues: 1, effectsStarted: 0 };
+    },
+    onCycleProgress: async (event) => {
+      progressEvents.push(event.event);
+    },
+    sleep: async () => undefined,
+    shouldStop: () => false,
+  });
+
+  const result = await loop.run();
+
+  assert.equal(result.cycles, 1);
+  assert.deepEqual(progressEvents.slice(0, 2), ["watch_cycle_started", "watch_cycle_running"]);
+});
+
 test("watch loop stops before a cycle when writer ownership is lost", async () => {
   let ownerChecks = 0;
   let cycles = 0;
@@ -224,6 +259,46 @@ test("watch loop reports ownership loss when heartbeat fails after a completed c
 
   assert.equal(cycles, 1);
   assert.equal(result.cycles, 1);
+  assert.equal(result.skipped_reason, "writer_lock_lost");
+});
+
+test("watch loop stops promptly when writer ownership is lost mid-cycle", async () => {
+  let heartbeats = 0;
+  let cycleStarted = false;
+  const loop = createWatchLoop({
+    intervalMs: 1,
+    heartbeatIntervalMs: 1,
+    maxCycles: 1,
+    acquireWriter: async () => ({
+      assertCurrentOwner: async () => undefined,
+      heartbeat: async () => {
+        heartbeats += 1;
+        if (heartbeats > 1) {
+          throw new Error("stale watch lock owner");
+        }
+      },
+      release: async () => undefined,
+    }),
+    runCycle: async () => {
+      cycleStarted = true;
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 200);
+      });
+      return { activeIssues: 1, effectsStarted: 0 };
+    },
+    sleep: async () => undefined,
+    shouldStop: () => false,
+  });
+
+  const result = await Promise.race([
+    loop.run(),
+    new Promise<never>((_, reject) => {
+      setTimeout(() => reject(new Error("watch loop did not stop after writer ownership loss")), 100);
+    }),
+  ]);
+
+  assert.equal(cycleStarted, true);
+  assert.equal(result.cycles, 0);
   assert.equal(result.skipped_reason, "writer_lock_lost");
 });
 

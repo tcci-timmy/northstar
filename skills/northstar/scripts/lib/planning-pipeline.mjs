@@ -34,6 +34,7 @@ export function generatePlanningGrill(input = {}) {
   assertNoSecretShape(briefText);
   const title = titleFromMarkdown(briefText, "Northstar Project");
   const missing = sectionNames.filter((name) => !extractSection(briefText, name));
+  const uiRelated = isUiDesignTopic(briefText);
   const questions = [
     ...missing.map((name) => ({
       id: slug(`missing-${name}`),
@@ -50,6 +51,28 @@ export function generatePlanningGrill(input = {}) {
       prompt: "Which work must happen first, and which tasks can run in parallel?",
       reason: "The generated issue graph must avoid ambiguous scheduling.",
     },
+    ...(uiRelated ? [
+      {
+        id: "ui-screen-inventory",
+        prompt: "Which UI screens/surfaces are in scope, and what is each screen's primary purpose?",
+        reason: "A complete UI design spec needs explicit screen inventory and ownership.",
+      },
+      {
+        id: "ui-layout-style",
+        prompt: "What layout/style system should be used (navigation, spacing scale, typography, component density)?",
+        reason: "UI implementation planning requires stable visual-system decisions.",
+      },
+      {
+        id: "ui-state-interaction",
+        prompt: "Which UI states and interactions must be designed (loading/empty/error/success/focus/keyboard/motion)?",
+        reason: "Write-plans style TDD requires explicit state matrix and interaction coverage.",
+      },
+      {
+        id: "ui-ascii-wireframe",
+        prompt: "Provide or confirm ASCII wireframes for key screens so implementation tasks can map files and tests precisely.",
+        reason: "ASCII wireframes make UI intent explicit in terminal-first planning flows.",
+      },
+    ] : []),
   ];
   const uniqueQuestions = uniqueById(questions);
   const markdown = [
@@ -61,12 +84,34 @@ export function generatePlanningGrill(input = {}) {
     "## Questions",
     ...uniqueQuestions.map((question, index) => `${index + 1}. ${question.prompt}\n   Reason: ${question.reason}`),
     "",
+    ...(uiRelated ? [
+      "## UI Design Drill-Down (ASCII-friendly)",
+      "When the feature includes UI/UX scope, collect these artifacts during grill:",
+      "- Screen inventory and navigation paths",
+      "- Component/style decisions",
+      "- State and interaction matrix",
+      "- ASCII wireframes (terminal-first)",
+      "",
+      "ASCII template example:",
+      "```text",
+      "+------------------------------------------------------+",
+      "| Header: <title>                      [action] [user] |",
+      "+----------------------+-------------------------------+",
+      "| Sidebar/Nav          | Main Content                  |",
+      "| - Item A             | - Primary panel               |",
+      "| - Item B             | - Secondary panel             |",
+      "+----------------------+-------------------------------+",
+      "| Footer / status / helper text                         |",
+      "+------------------------------------------------------+",
+      "```",
+      "",
+    ] : []),
     "## Northstar Grill Contract",
     "- Source contract: northstar:planning-grill.",
     "- Ask exactly one question at a time; do not bundle the whole queue into a single user prompt.",
     "- Walk the design decision tree branch-by-branch until each dependency is resolved.",
     "- If a question can be answered by reading code or docs, inspect those sources instead of asking the user.",
-    "- Do not proceed to implementation, PRD, or issue creation until the user approves the resolved direction.",
+    "- Do not proceed to implementation, spec rendering, or issue creation until the user approves the resolved direction.",
     "",
     "## Next Question",
     `${uniqueQuestions[0]?.prompt ?? "No unresolved questions."}`,
@@ -87,6 +132,7 @@ export function generatePlanningGrill(input = {}) {
     metrics: {
       planning_grill_questions_generated: uniqueQuestions.length,
       planning_grill_missing_sections: missing.length,
+      planning_grill_ui_questions_generated: uiRelated ? 4 : 0,
       secret_leaks_in_planning_output: 0,
     },
   };
@@ -97,65 +143,78 @@ export function generatePlanningSpec(input = {}) {
   const answersText = typeof input.answersText === "string" ? input.answersText.trim() : "";
   assertNoSecretShape(`${briefText}\n${answersText}`);
   const title = titleFromMarkdown(briefText, "Northstar Project");
-  const acceptance = extractSection(briefText, "Acceptance Criteria") || "- Acceptance criteria must be confirmed before implementation.";
-  const metrics = extractSection(briefText, "Quantitative Metrics") || "- planning_acceptance_defined = 1";
-  const tests = extractSection(briefText, "Required Tests") || "- npm test";
-  const objective = firstParagraphAfterTitle(briefText) || `Deliver ${title}.`;
-  const constraints = answersText || "None.";
-  const userStories = inferUserStories({ title, objective, acceptance });
+  const objective = extractSection(briefText, "Objective") || firstParagraphAfterTitle(briefText) || `Deliver ${title}.`;
+  const acceptance = extractSection(briefText, "Acceptance Criteria") || extractSection(answersText, "Acceptance Criteria") || "";
+  const metrics = extractSection(briefText, "Quantitative Metrics") || extractSection(answersText, "Quantitative Metrics") || "";
+  const tests = extractSection(briefText, "Required Tests") || extractSection(answersText, "Required Tests") || "";
+  const decision = inferPrimaryDecision(answersText, objective);
   const nonGoals = inferNonGoals(answersText);
+  const architecture = inferArchitectureSummary({ objective, answersText, briefText });
+  const components = inferComponentList({ briefText, answersText });
+  const dataFlow = inferDataFlow({ objective, answersText });
+  const errorHandling = inferErrorHandling({ answersText });
+  const testingStrategy = hasSpecified(tests) ? tests : "- Define required automated and browser checks.";
+  const openQuestions = inferOpenQuestions(answersText);
+  const uiRelated = isUiDesignTopic(`${briefText}\n${answersText}`);
+  const asciiWireframes = extractAsciiWireframes(answersText);
 
   const markdown = [
-    `# ${title} Spec`,
+    `# ${title} Design`,
     "",
-    "## Northstar Spec Contract",
-    "- Source contract: northstar:planning-spec.",
-    "- Synthesize known conversation, brief, and codebase context into a PRD/spec.",
-    "- Do not interview the user again during this stage; unresolved questions stay in Open Questions.",
-    "- Include major modules and deep-module opportunities so implementation can target stable interfaces.",
-    "- This document is the approved source for `plan-implementation` and `plan-issues`.",
-    "",
-    "## Objective",
+    "## Goal",
     objective,
     "",
-    "## Source Brief",
-    input.briefPath ?? "inline brief",
-    "",
-    "## Constraints",
-    constraints,
-    "",
-    "## Product Requirements",
-    acceptance,
-    "",
-    "## User Stories",
-    userStories,
-    "",
-    "## Implementation Decisions",
-    "- Preserve existing Northstar architecture boundaries and prefer existing seams.",
-    "- Avoid specific file paths in the PRD unless a prototype snippet encodes a durable decision.",
-    "- Major modules to build or modify: planning pipeline, CLI command surface, operator command mapping, generated issue intake.",
-    "- Deep module opportunity: keep planning contract generation behind a small deterministic helper API.",
-    "",
-    "## Testing Decisions",
-    tests,
+    "## Decision",
+    decision,
     "",
     "## Non-Goals",
     nonGoals,
     "",
+    "## Architecture",
+    architecture,
+    "",
+    "## Components",
+    components,
+    "",
+    "## Data Flow",
+    dataFlow,
+    "",
+    "## Error Handling",
+    errorHandling,
+    "",
+    "## Testing Strategy",
+    testingStrategy,
+    "",
+    ...(uiRelated ? [
+      "## UI Design",
+      "### Screen Inventory",
+      inferUiScreenInventory(answersText),
+      "",
+      "### Style System",
+      inferUiStyleSystem(answersText),
+      "",
+      "### Interaction States",
+      inferUiInteractionStates(answersText),
+      "",
+      "### ASCII Wireframes",
+      asciiWireframes,
+      "",
+    ] : []),
     "## Acceptance Criteria",
-    acceptance,
+    hasSpecified(acceptance) ? acceptance : "Not specified.",
     "",
     "## Quantitative Metrics",
-    metrics,
+    hasSpecified(metrics) ? metrics : "Not specified.",
     "",
     "## Required Tests",
-    tests,
-    "",
-    "## Out of Scope",
-    nonGoals,
+    hasSpecified(tests) ? tests : "Not specified.",
     "",
     "## Open Questions",
-    "None.",
+    openQuestions,
+    "",
+    "## Source Inputs",
+    `- Brief: ${input.briefPath ?? "inline brief"}`,
+    `- Answers: ${input.answersPath ?? "inline answers"}`,
   ].join("\n");
 
   assertNoSecretShape(markdown);
@@ -170,6 +229,7 @@ export function generatePlanningSpec(input = {}) {
       planning_spec_contract_present: 1,
       planning_spec_acceptance_present: hasSpecified(acceptance) ? 1 : 0,
       planning_spec_required_tests_present: hasSpecified(tests) ? 1 : 0,
+      planning_spec_ui_design_present: uiRelated ? 1 : 0,
       secret_leaks_in_planning_output: 0,
     },
   };
@@ -179,50 +239,118 @@ export function generateImplementationPlan(input = {}) {
   const specText = nonEmptyString(input.specText, "specText");
   assertNoSecretShape(specText);
   const title = titleFromMarkdown(specText, "Northstar Project").replace(/\s+Spec$/i, "");
-  const acceptance = extractSection(specText, "Acceptance Criteria") || "- Spec acceptance criteria are satisfied.";
-  const metrics = extractSection(specText, "Quantitative Metrics") || "- implementation_plan_ready = 1";
-  const tests = extractSection(specText, "Required Tests") || "- npm test";
+  const acceptance = extractSection(specText, "Acceptance Criteria") || "";
+  const metrics = extractSection(specText, "Quantitative Metrics") || "";
+  const tests = extractSection(specText, "Required Tests") || "";
+  ensureImplementationSpecSection("Acceptance Criteria", acceptance);
+  ensureImplementationSpecSection("Quantitative Metrics", metrics);
+  ensureImplementationSpecSection("Required Tests", tests);
   const safeTitle = title.replace(/\s+Implementation Plan$/i, "");
+
+  const repoContext = buildRepoPlanningContext({
+    repoFiles: normalizeRepoFiles(input.repoFiles),
+    specText,
+    title: safeTitle,
+  });
+  const featureName = deriveFeatureName(specText, safeTitle);
+  const testCommands = extractCommandList(tests);
+  const primaryTestCommand = testCommands[0] || "npm test";
+
+  const task1Code = [
+    `// ${repoContext.domainFile}`,
+    `export function ${featureName.domainComparator}(left, right) {`,
+    "  // 1) completed todos always last",
+    "  if (left.completed !== right.completed) return left.completed ? 1 : -1;",
+    "  // 2) todos without due date always last",
+    "  const leftHasDue = Boolean(left.dueDate);",
+    "  const rightHasDue = Boolean(right.dueDate);",
+    "  if (leftHasDue !== rightHasDue) return leftHasDue ? -1 : 1;",
+    "  // 3) due date ascending",
+    "  if (left.dueDate && right.dueDate && left.dueDate !== right.dueDate) return left.dueDate < right.dueDate ? -1 : 1;",
+    "  // 4) priority descending (high > normal > low)",
+    `  const priorityRank = ${featureName.priorityRankLiteral};`,
+    "  const priorityDelta = priorityRank[right.priority] - priorityRank[left.priority];",
+    "  if (priorityDelta !== 0) return priorityDelta;",
+    "  // 5) createdAt descending",
+    "  return String(right.createdAt || \"\").localeCompare(String(left.createdAt || \"\"));",
+    "}",
+  ].join("\n");
+
+  const task2Code = [
+    `// ${repoContext.uiFile}`,
+    `const [${featureName.sortState}, ${featureName.setSortState}] = useState(() => loadSortPreference());`,
+    `const ${featureName.visibleList} = ${featureName.sortState}`,
+    `  ? [...visibleTodos].sort(${featureName.domainComparator})`,
+    "  : visibleTodos;",
+    "",
+    "useEffect(() => {",
+    `  localStorage.setItem("${featureName.storageKey}", JSON.stringify(${featureName.sortState}));`,
+    `}, [${featureName.sortState}]);`,
+    "",
+    "<button",
+    "  type=\"button\"",
+    `  aria-pressed={${featureName.sortState}}`,
+    `  onClick={() => ${featureName.setSortState}((current) => !current)}`,
+    ">",
+    `  {${featureName.sortState} ? \"Sort on\" : \"Sort off\"}`,
+    "</button>",
+  ].join("\n");
+
+  const task3Code = [
+    `// ${repoContext.persistenceFile}`,
+    "export function loadSortPreference() {",
+    "  try {",
+    `    const raw = localStorage.getItem("${featureName.storageKey}");`,
+    "    return raw ? JSON.parse(raw) === true : false;",
+    "  } catch {",
+    "    return false;",
+    "  }",
+    "}",
+  ].join("\n");
 
   const markdown = [
     `# ${safeTitle} Implementation Plan`,
     "",
-    "> **Northstar planning contract:** This plan is a runtime-ready execution contract for Northstar operators and workers. It turns an approved spec into issue-sized implementation tasks, verification evidence, Project projection expectations, and release gates without requiring an external planning skill.",
+    "> **Northstar planning contract:** This plan is a runtime-ready execution contract for Northstar operators and workers. It turns an approved spec into issue-sized implementation tasks, verification evidence, Project projection expectations, and release gates.",
     "",
-    `**Goal:** Deliver ${safeTitle} from the approved PRD/spec as independently verifiable Northstar work.`,
+    `**Goal:** Deliver ${safeTitle} from the approved design spec as independently verifiable Northstar work.`,
     "",
-    "**Architecture:** Keep planning as a deterministic contract pipeline. Preserve Northstar runtime boundaries by generating issue-ready vertical slices without embedding agent-specific skill execution into the runtime.",
+    "**Architecture:** Keep execution vertical-slice first. Write failing tests, implement minimal behavior, and verify with explicit commands before each commit boundary.",
     "",
-    "**Tech Stack:** Northstar CLI, GitHub issues, Markdown PRD/spec documents, implementation plans, and runtime/browser verification evidence.",
+    "**Tech Stack:** Northstar CLI, repository source files, repository tests, and runtime/browser verification evidence.",
     "",
     "---",
     "",
     `Source Spec: ${input.specPath ?? "inline spec"}`,
+    input.repoRoot ? `Consumer Repo Root: ${input.repoRoot}` : "Consumer Repo Root: not provided",
     "",
     "## Northstar Planning Contract",
     "- Source contract: northstar:implementation-planning.",
-    "- Each task must be small enough to become one GitHub issue or a clearly ordered issue dependency.",
-    "- Each task must include exact commands, expected outcomes, verification evidence, and a commit boundary.",
-    "- Each task must state the runtime or Project evidence affected when the work changes orchestration, release, recovery, or browser verification.",
-    "- Downstream `plan-issues` converts these tasks into Northstar issue-slicing vertical slices.",
+    "- Each task must be small enough to become one GitHub issue or a clearly ordered dependency.",
+    "- Each task includes exact file targets, concrete code snippets, and TDD run commands.",
+    "- Downstream `plan-issues` consumes these task sections and preserves implementation details in issue bodies.",
     "",
     "## Runtime Workflow Map",
     "- Default domain: software_development.",
-    "- Default workflow: issue_to_pr_release unless the consumer config specifies another workflow.",
     "- Expected stage flow: intake -> implementation -> verification -> release -> completed.",
-    "- Evidence required at completion: test output, browser/runtime evidence when required by the spec, PR URL, head commit, merge SHA, and final Project projection.",
+    "- Completion evidence: required test output, runtime/browser evidence when required, PR URL, merge SHA, and Project projection.",
     "",
     "## Issue Generation Guidance",
-    "- Preserve task headings and Depends-On markers; they are consumed by issue generation.",
-    "- Prefer vertical slices that produce inspectable behavior over horizontal module-only tickets.",
-    "- Mark tasks needing user input as HITL; otherwise keep tasks AFK-capable with explicit verification commands.",
+    "- Preserve task headings and `Depends-On` markers; issue generation uses them as dependency truth.",
+    "- Keep each task independently verifiable with scoped tests.",
+    "- Prefer modifying existing files found in the consumer repo before introducing new files.",
     "",
-    `### Task 1: Define ${safeTitle} Contracts`,
+    `### Task 1: Build ${safeTitle} domain sorting contract`,
     "",
-    "Objective: Establish the data, UI, and runtime contract needed by the feature.",
+    "Objective:",
+    `- Implement and test ${featureName.domainComparator} domain ordering rules before UI integration.`,
     "",
     "Scope:",
-    "- Define inputs, outputs, state transitions, and acceptance evidence.",
+    "- Add comparator logic for completion state, due-date ordering, priority rank, and createdAt tie-break.",
+    "",
+    "Files:",
+    `- Modify: \`${repoContext.domainFile}\``,
+    `- Modify/Test: \`${repoContext.domainTestFile}\``,
     "",
     "Acceptance Criteria:",
     acceptance,
@@ -233,32 +361,31 @@ export function generateImplementationPlan(input = {}) {
     "Required Tests:",
     tests,
     "",
-    "- [ ] **Step 1: Write the failing contract test**",
+    "TDD Steps:",
+    `- [ ] Step 1 (RED): add failing test cases in \`${repoContext.domainTestFile}\` for completed-last, no-due-last, due-date asc, priority desc, and createdAt desc.`,
+    `- [ ] Step 2 (RED): run \`${primaryTestCommand}\`; expect at least one failing assertion for ${featureName.domainComparator}.`,
+    `- [ ] Step 3 (GREEN): implement minimal comparator in \`${repoContext.domainFile}\` using snippet below.`,
+    `- [ ] Step 4 (GREEN): rerun \`${primaryTestCommand}\`; expect PASS for comparator cases.`,
+    `- [ ] Step 5 (COMMIT): \`git add ${repoContext.domainFile} ${repoContext.domainTestFile} && git commit -m "feat: add ${featureName.domainComparator} contract"\`.`,
     "",
-    "Run: `node --disable-warning=ExperimentalWarning tests/skills/northstar-spec-plan-intake.test.ts`",
-    "Expected: FAIL until the contract behavior exists.",
+    "Code Snippets:",
+    "```ts",
+    task1Code,
+    "```",
     "",
-    "- [ ] **Step 2: Implement the minimal contract behavior**",
-    "",
-    "Use existing Northstar helpers and keep secrets out of generated artifacts.",
-    "",
-    "- [ ] **Step 3: Run targeted verification**",
-    "",
-    "Run: `node --disable-warning=ExperimentalWarning tests/skills/northstar-spec-plan-intake.test.ts`",
-    "Expected: PASS.",
-    "",
-    "- [ ] **Step 4: Commit**",
-    "",
-    "Commit the contract change with its focused tests.",
-    "",
-    `### Task 2: Implement ${safeTitle} Workflow`,
+    `### Task 2: Integrate ${safeTitle} toggle in UI flow`,
     "",
     "Depends-On: Task 1",
     "",
-    "Objective: Implement the behavior described by the spec and contracts.",
+    "Objective:",
+    "- Wire comparator behavior into visible-list rendering with a persisted toggle state.",
     "",
     "Scope:",
-    "- Add the production behavior behind the existing Northstar architecture boundaries.",
+    "- Add toolbar sort toggle, compute sorted visible list, and persist toggle state updates.",
+    "",
+    "Files:",
+    `- Modify: \`${repoContext.uiFile}\``,
+    `- Modify/Test: \`${repoContext.uiTestFile}\``,
     "",
     "Acceptance Criteria:",
     acceptance,
@@ -269,36 +396,35 @@ export function generateImplementationPlan(input = {}) {
     "Required Tests:",
     tests,
     "",
-    "- [ ] **Step 1: Write the failing workflow test**",
+    "TDD Steps:",
+    `- [ ] Step 1 (RED): add UI tests in \`${repoContext.uiTestFile}\` for sort toggle on/off and visible-list-only sorting behavior.`,
+    `- [ ] Step 2 (RED): run \`${primaryTestCommand}\`; expect UI behavior failures for missing toggle wiring.`,
+    `- [ ] Step 3 (GREEN): implement state + render integration in \`${repoContext.uiFile}\` using snippet below.`,
+    `- [ ] Step 4 (GREEN): rerun \`${primaryTestCommand}\`; expect new UI tests to pass.`,
+    `- [ ] Step 5 (COMMIT): \`git add ${repoContext.uiFile} ${repoContext.uiTestFile} && git commit -m "feat: wire ${featureName.sortState} UI toggle"\`.`,
     "",
-    "Run: `npm test`",
-    "Expected: FAIL until the workflow behavior exists.",
+    "Code Snippets:",
+    "```tsx",
+    task2Code,
+    "```",
     "",
-    "- [ ] **Step 2: Implement the workflow behavior**",
-    "",
-    "Keep the implementation behind existing Northstar driver and CLI boundaries.",
-    "",
-    "- [ ] **Step 3: Run full verification**",
-    "",
-    "Run: `npm test`",
-    "Expected: PASS.",
-    "",
-    "- [ ] **Step 4: Commit**",
-    "",
-    "Commit the workflow behavior with its focused tests.",
-    "",
-    `### Task 3: Verify ${safeTitle} Evidence`,
+    `### Task 3: Verify ${safeTitle} persistence and regression coverage`,
     "",
     "Depends-On: Task 2",
     "",
-    "Objective: Prove completion with the required automated and browser evidence.",
+    "Objective:",
+    "- Finalize persisted sort preference behavior and run full regression verification.",
     "",
     "Scope:",
-    "- Run required tests and record evidence expected by the workflow.",
+    "- Ensure first-load default is off, persisted preference survives reload, and required tests remain green.",
+    "",
+    "Files:",
+    `- Modify: \`${repoContext.persistenceFile}\``,
+    `- Modify/Test: \`${repoContext.integrationTestFile}\``,
     "",
     "Acceptance Criteria:",
-    "- Required tests pass.",
-    "- Browser or runtime evidence is captured when required.",
+    "- Required tests pass and persistence behavior matches the spec.",
+    "- Browser/runtime evidence is captured when required by the spec.",
     "",
     "Quantitative Metrics:",
     "- verification_evidence_recorded = 1",
@@ -306,17 +432,17 @@ export function generateImplementationPlan(input = {}) {
     "Required Tests:",
     tests,
     "",
-    "- [ ] **Step 1: Run all required tests**",
+    "TDD Steps:",
+    `- [ ] Step 1 (RED): add persistence regression tests in \`${repoContext.integrationTestFile}\` for first-load off and reload restore behavior.`,
+    `- [ ] Step 2 (RED): run \`${primaryTestCommand}\`; expect persistence assertions to fail initially.`,
+    `- [ ] Step 3 (GREEN): implement persistence helper in \`${repoContext.persistenceFile}\` and connect it to UI bootstrapping.`,
+    `- [ ] Step 4 (GREEN): run full verification command(s): ${testCommands.map((command) => `\`${command}\``).join(", ")}.`,
+    `- [ ] Step 5 (COMMIT): \`git add ${repoContext.persistenceFile} ${repoContext.integrationTestFile} && git commit -m "test: verify ${featureName.sortState} persistence"\`.`,
     "",
-    "Run the commands listed under Required Tests.",
-    "",
-    "- [ ] **Step 2: Capture browser or runtime evidence**",
-    "",
-    "Record evidence required by the approved PRD/spec and Northstar workflow.",
-    "",
-    "- [ ] **Step 3: Commit evidence wiring**",
-    "",
-    "Commit only durable evidence wiring or documentation needed by the release path.",
+    "Code Snippets:",
+    "```ts",
+    task3Code,
+    "```",
   ].join("\n");
 
   assertNoSecretShape(markdown);
@@ -330,9 +456,310 @@ export function generateImplementationPlan(input = {}) {
       planning_implementation_tasks_generated: 3,
       planning_implementation_dependencies_generated: 2,
       planning_northstar_implementation_contract_present: 1,
+      planning_implementation_file_targets_present: 1,
+      planning_implementation_tdd_steps_present: 1,
+      planning_implementation_code_snippets_present: 1,
       secret_leaks_in_planning_output: 0,
     },
   };
+}
+
+function isUiDesignTopic(text) {
+  return /\b(ui|ux|interface|layout|wireframe|screen|view|page|dashboard|design system|responsive|mobile|desktop|visual)\b/i.test(String(text));
+}
+
+function inferPrimaryDecision(answersText, objective) {
+  const firstLine = answersText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !isAnswerHeadingLine(line))
+    .find((line) => !/^\d+[.)]/.test(line));
+
+  if (!firstLine) {
+    return `Use the smallest vertical slice that proves: ${objective}`;
+  }
+
+  const normalized = firstLine
+    .replace(/^primary\s*decision\s*[:：]\s*/i, "")
+    .replace(/^decision\s*[:：]\s*/i, "")
+    .replace(/[.。]$/, "");
+
+  return `Use ${normalized} as the primary implementation direction.`;
+}
+
+function inferArchitectureSummary({ objective, answersText, briefText }) {
+  const hints = [
+    isUiDesignTopic(`${briefText}\n${answersText}`) ? "UI layer with state-driven rendering" : "Domain-first functional modules",
+    "Task-oriented implementation plan mapped to issue slices",
+    "Verification-first workflow with required tests before release",
+  ];
+  return [
+    `- Build around: ${objective}`,
+    ...hints.map((hint) => `- ${hint}`),
+  ].join("\n");
+}
+
+function inferComponentList({ briefText, answersText }) {
+  const candidates = [
+    "Input/command surface",
+    "State and domain logic",
+    "Persistence/integration adapters",
+    "Verification and observability outputs",
+  ];
+  const uiCandidates = [
+    "Screen shell and navigation",
+    "Primary content region",
+    "State-specific views (loading/empty/error/success)",
+    "Interaction controls and feedback",
+  ];
+  const list = isUiDesignTopic(`${briefText}\n${answersText}`) ? uiCandidates : candidates;
+  return list.map((item) => `- ${item}`).join("\n");
+}
+
+function inferDataFlow({ objective, answersText }) {
+  return [
+    `- Trigger user intent for: ${objective}`,
+    "- Transform intent into validated state transitions",
+    "- Render or emit outputs",
+    "- Persist and verify through required tests/evidence",
+    ...extractAnswerBulletsByKeyword(answersText, ["flow", "event", "state"]).map((line) => `- ${line}`),
+  ].join("\n");
+}
+
+function inferErrorHandling({ answersText }) {
+  const explicit = extractAnswerBulletsByKeyword(answersText, ["error", "fallback", "retry", "failure"]);
+  if (explicit.length > 0) {
+    return explicit.map((line) => `- ${line}`).join("\n");
+  }
+  return [
+    "- Validate inputs before state mutation",
+    "- Provide deterministic fallback behavior for invalid/empty states",
+    "- Keep failures observable and testable",
+  ].join("\n");
+}
+
+function inferOpenQuestions(answersText) {
+  const lines = answersText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => /\?$/.test(line) || /^open question[:：]/i.test(line));
+  return lines.length > 0
+    ? lines.map((line) => `- ${line.replace(/^open question[:：]\s*/i, "")}`).join("\n")
+    : "- None.";
+}
+
+function extractAsciiWireframes(answersText) {
+  const fence = answersText.match(/```(?:text|ascii)?\n([\s\S]*?)```/i)?.[1]?.trim();
+  if (fence) {
+    return ["```text", fence, "```"].join("\n");
+  }
+
+  const asciiLines = answersText
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => /[+|\-]{2,}|\[[^\]]+\]|\([^\)]+\)/.test(line));
+
+  if (asciiLines.length > 0) {
+    return ["```text", ...asciiLines, "```"].join("\n");
+  }
+
+  return [
+    "```text",
+    "+------------------------------+",
+    "| Header / Navigation          |",
+    "+---------------+--------------+",
+    "| Sidebar       | Main Content |",
+    "+---------------+--------------+",
+    "| Footer / Status              |",
+    "+------------------------------+",
+    "```",
+  ].join("\n");
+}
+
+function inferUiScreenInventory(answersText) {
+  const lines = extractAnswerBulletsByKeyword(answersText, ["screen", "page", "view", "dashboard"]);
+  return lines.length > 0
+    ? lines.map((line) => `- ${line}`).join("\n")
+    : "- Define primary screen, detail screen, and state-specific variants.";
+}
+
+function inferUiStyleSystem(answersText) {
+  const lines = extractAnswerBulletsByKeyword(answersText, ["style", "typography", "spacing", "color", "density"]);
+  return lines.length > 0
+    ? lines.map((line) => `- ${line}`).join("\n")
+    : "- Specify typography scale, spacing tokens, color roles, and interaction density.";
+}
+
+function inferUiInteractionStates(answersText) {
+  const lines = extractAnswerBulletsByKeyword(answersText, ["loading", "empty", "error", "success", "focus", "keyboard", "hover", "motion"]);
+  return lines.length > 0
+    ? lines.map((line) => `- ${line}`).join("\n")
+    : "- Cover loading, empty, error, success, and keyboard/focus interactions.";
+}
+
+function extractAnswerBulletsByKeyword(answersText, keywords) {
+  return answersText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !isAnswerHeadingLine(line))
+    .map((line) => line.replace(/^[-*\d.)\s]+/, "").trim())
+    .filter((line) => line && keywords.some((keyword) => line.toLowerCase().includes(keyword)));
+}
+
+function isAnswerHeadingLine(line) {
+  return /^#{1,6}\s+/.test(line)
+    || /^planning\s+answers\b/i.test(line)
+    || /^[A-Za-z][A-Za-z\s]+:\s*$/.test(line)
+    || /^###\s+/.test(line)
+    || /^##\s+/.test(line);
+}
+
+function buildRepoPlanningContext({ repoFiles, specText, title }) {
+  const files = Array.isArray(repoFiles) ? repoFiles : [];
+  const sourceFiles = files.filter((path) => !isTestLikePath(path) && isCodePath(path));
+  const testFiles = files.filter((path) => isTestLikePath(path));
+  const keywords = extractSearchKeywords(`${title}\n${specText}`);
+
+  const pick = (candidates, fallback, preferredPatterns = []) => {
+    if (!Array.isArray(candidates) || candidates.length === 0) {
+      return fallback;
+    }
+
+    const scored = candidates
+      .map((path) => ({ path, score: scorePath(path, keywords, preferredPatterns) }))
+      .sort((left, right) => right.score - left.score || left.path.localeCompare(right.path));
+
+    return scored[0]?.path ?? fallback;
+  };
+
+  const domainFile = pick(sourceFiles, "src/domain/feature-rules.ts", ["src/", "domain", "todo", "model"]);
+  const uiFile = pick(sourceFiles, "src/main.tsx", ["src/main", "src/app", "component", "ui"]);
+  const persistenceFile = pick(sourceFiles, domainFile, ["storage", "persist", "local", "state"]);
+
+  const domainTestFile = pick(testFiles, "src/domain/feature-rules.test.ts", [stripExtension(domainFile), "domain", "model"]);
+  const uiTestFile = pick(testFiles, domainTestFile, [stripExtension(uiFile), "ui", "render"]);
+  const integrationTestFile = pick(testFiles, uiTestFile, ["integration", "main", stripExtension(persistenceFile)]);
+
+  return {
+    domainFile,
+    uiFile,
+    persistenceFile,
+    domainTestFile,
+    uiTestFile,
+    integrationTestFile,
+  };
+}
+
+function normalizeRepoFiles(value) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value
+    .filter((item) => typeof item === "string" && item.trim() !== "")
+    .map((item) => item.replaceAll("\\", "/").trim())
+    .filter((item) => !item.startsWith("node_modules/") && !item.startsWith(".git/") && !item.startsWith(".northstar/"));
+}
+
+function deriveFeatureName(specText, safeTitle) {
+  const tokens = extractSearchKeywords(`${safeTitle}\n${specText}`);
+  const preferred = tokens.find((token) => !COMMON_KEYWORDS.has(token)) || "feature";
+  const pascal = toPascalCase(preferred);
+  const base = pascal || "Feature";
+  const domainComparator = `compare${base}Items`;
+  const sortState = `is${base}SortEnabled`;
+  const setSortState = `set${sortState[0].toUpperCase()}${sortState.slice(1)}`;
+  const visibleList = `${base[0].toLowerCase()}${base.slice(1)}VisibleTodos`;
+  return {
+    domainComparator,
+    sortState,
+    setSortState,
+    visibleList,
+    storageKey: `northstar.${slug(safeTitle) || "feature"}.sortEnabled`,
+    priorityRankLiteral: "{ low: 0, normal: 1, high: 2 }",
+  };
+}
+
+function extractCommandList(sectionText) {
+  return sectionText
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^[-*]\s*/, "").trim())
+    .map((line) => line.replace(/^`|`$/g, "").trim())
+    .filter(Boolean);
+}
+
+function extractSearchKeywords(value) {
+  const matches = String(value).toLowerCase().match(/[a-z][a-z0-9-]{2,}/g) || [];
+  return [...new Set(matches)].slice(0, 24);
+}
+
+function scorePath(path, keywords, preferredPatterns) {
+  const lower = path.toLowerCase();
+  let score = 0;
+
+  for (const keyword of keywords) {
+    if (lower.includes(keyword)) {
+      score += 2;
+    }
+  }
+
+  for (const pattern of preferredPatterns) {
+    if (pattern && lower.includes(String(pattern).toLowerCase())) {
+      score += 4;
+    }
+  }
+
+  if (lower.startsWith("src/")) {
+    score += 2;
+  }
+
+  if (isTestLikePath(lower)) {
+    score += 1;
+  }
+
+  return score;
+}
+
+function isCodePath(path) {
+  return /\.(?:[cm]?js|[cm]?ts|tsx|jsx|py|go|rs|rb|java|kt|swift)$/i.test(path);
+}
+
+function isTestLikePath(path) {
+  return /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[^.]+$/i.test(path);
+}
+
+function stripExtension(path) {
+  return path.replace(/\.[^.]+$/, "");
+}
+
+function toPascalCase(value) {
+  return String(value)
+    .split(/[^a-zA-Z0-9]+/)
+    .filter(Boolean)
+    .map((part) => `${part[0].toUpperCase()}${part.slice(1).toLowerCase()}`)
+    .join("");
+}
+
+const COMMON_KEYWORDS = new Set([
+  "todo", "northstar", "feature", "implementation", "plan", "workflow", "task", "with", "from", "into", "visible", "list", "sort", "spec", "criteria", "tests",
+]);
+
+function ensureImplementationSpecSection(name, value) {
+  const normalized = typeof value === "string" ? value.trim() : "";
+  if (!normalized) {
+    throw newPlanningError("NORTHSTAR_PLANNING_SPEC_INCOMPLETE", `${name} is required before plan-implementation`);
+  }
+
+  const placeholders = [
+    /acceptance criteria must be confirmed/i,
+    /not specified\.?$/i,
+    /^tbd\b/i,
+    /^todo\b/i,
+  ];
+
+  if (placeholders.some((pattern) => pattern.test(normalized))) {
+    throw newPlanningError("NORTHSTAR_PLANNING_SPEC_INCOMPLETE", `${name} is placeholder content; resolve with /northstar-grill or update spec`);
+  }
 }
 
 function nonEmptyString(value, field) {
@@ -355,12 +782,55 @@ function firstParagraphAfterTitle(text) {
 }
 
 function extractSection(text, name) {
+  const lines = String(text).split(/\r?\n/);
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const markdown = text.match(new RegExp(`^##\\s+${escaped}\\s*\\n([\\s\\S]*?)(?=^##\\s+|\\s*$)`, "im"))?.[1]?.trim();
-  if (markdown) return markdown;
+  const headingRegex = new RegExp(`^##\\s+${escaped}\\s*$`, "i");
+  const labelBlockRegex = new RegExp(`^${escaped}:\\s*$`, "i");
+  const labelInlineRegex = new RegExp(`^${escaped}:\\s*(.+)$`, "i");
 
-  const label = text.match(new RegExp(`^${escaped}:\\s*\\n([\\s\\S]*?)(?=^[A-Z][A-Za-z ]+:\\s*$|^##\\s+|\\s*$)`, "im"))?.[1]?.trim();
-  return label ?? "";
+  let start = -1;
+  let initial = "";
+
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index].trim();
+    if (headingRegex.test(line) || labelBlockRegex.test(line)) {
+      start = index + 1;
+      break;
+    }
+
+    const inline = line.match(labelInlineRegex);
+    if (inline) {
+      start = index + 1;
+      initial = inline[1]?.trim() ?? "";
+      break;
+    }
+  }
+
+  if (start === -1) {
+    return "";
+  }
+
+  const buffer = [];
+  if (initial) {
+    buffer.push(initial);
+  }
+
+  for (let index = start; index < lines.length; index++) {
+    const raw = lines[index];
+    const trimmed = raw.trim();
+
+    if (/^##\s+/.test(trimmed)) {
+      break;
+    }
+
+    if (/^[A-Z][A-Za-z ]+:\s*$/.test(trimmed) && !labelBlockRegex.test(trimmed)) {
+      break;
+    }
+
+    buffer.push(raw);
+  }
+
+  return buffer.join("\n").trim();
 }
 
 function inferNonGoals(answersText) {

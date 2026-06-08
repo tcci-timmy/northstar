@@ -11,6 +11,23 @@ const doctorWrapper = resolve("skills/northstar/scripts/doctor.mjs");
 const execFileAsync = promisify(execFile);
 
 type CommandSpec = { command: string; args?: string[] };
+const projectWithRequiredViews = JSON.stringify({
+  data: {
+    node: {
+      id: "PROJECT_NODE_ID",
+      title: "Northstar",
+      views: {
+        nodes: [
+          { name: "Northstar Board", layout: "BOARD_LAYOUT" },
+          { name: "Active Runs", layout: "TABLE_LAYOUT" },
+          { name: "Blocked Recovery", layout: "TABLE_LAYOUT" },
+          { name: "Release Evidence", layout: "TABLE_LAYOUT" },
+          { name: "Completed", layout: "TABLE_LAYOUT" },
+        ],
+      },
+    },
+  },
+});
 const validConsumerConfig = [
   'schema_version: "1.1"',
   "project:",
@@ -23,7 +40,7 @@ const validConsumerConfig = [
   "  release_capacity: 1",
   "  heartbeat_interval_seconds: 30",
   "  lease_timeout_seconds: 600",
-  "  child_timeout_seconds: 7200",
+  "  child_timeout_seconds: 1800",
   "  watch_lock_stale_seconds: 120",
   "  max_recovery_attempts: 2",
   "  auto_release: true",
@@ -60,6 +77,10 @@ const projectConsumerConfig = validConsumerConfig.replace(
   "  project:\n    enabled: false",
   "  project:\n    enabled: true\n    project_id: PROJECT_NODE_ID",
 );
+const projectViewsRequiredConsumerConfig = projectConsumerConfig.replace(
+  "  quarantine_requires_operator: true",
+  "  quarantine_requires_operator: true\n  github_project_views_required: true",
+);
 
 const consumerConfigMissingHardeningFields = [
   'schema_version: "1.1"',
@@ -73,7 +94,7 @@ const consumerConfigMissingHardeningFields = [
   "  release_capacity: 1",
   "  heartbeat_interval_seconds: 30",
   "  lease_timeout_seconds: 600",
-  "  child_timeout_seconds: 7200",
+  "  child_timeout_seconds: 1800",
   "  auto_release: true",
   "  session_scope: stage_root",
   "workflow:",
@@ -375,7 +396,7 @@ test("northstar skill doctor verifies configured GitHub Project access", async (
         return { exitCode: 0, stdout: '[{"name":"northstar:ready"},{"name":"northstar:blocked"},{"name":"northstar:quarantined"}]', stderr: "" };
       }
       if (spec.command === "gh" && spec.args?.join(" ").includes("PROJECT_NODE_ID")) {
-        return { exitCode: 0, stdout: '{"data":{"node":{"id":"PROJECT_NODE_ID","title":"Northstar"}}}', stderr: "" };
+        return { exitCode: 0, stdout: projectWithRequiredViews, stderr: "" };
       }
       return { exitCode: 0, stdout: "ok", stderr: "" };
     },
@@ -384,6 +405,85 @@ test("northstar skill doctor verifies configured GitHub Project access", async (
   assert.equal(byId(result, "github_project").status, "ok");
   assert.ok(commands.some((spec) => spec.command === "gh" && spec.args?.[0] === "api" && spec.args?.includes("graphql")));
   assert.equal(result.ready, true);
+});
+
+test("northstar skill doctor treats missing GitHub Project views as optional by default", async () => {
+  const { runDoctor } = await import(doctorLib);
+
+  const result = await runDoctor({
+    cwd: "/consumer",
+    env: { GITHUB_TOKEN: "ghp_secret-token", NORTHSTAR_ROOT: "/northstar" },
+    importModule: async () => ({}),
+    fileExists: async (path: string) => path === "/northstar/package.json" || path === "/consumer/.northstar.yaml",
+    readFile: async () => projectConsumerConfig,
+    runCommand: async (spec: CommandSpec) => {
+      if (spec.command === "gh" && spec.args?.[0] === "repo") {
+        return { exitCode: 0, stdout: '{"nameWithOwner":"owner/repo"}', stderr: "" };
+      }
+      if (spec.command === "gh" && spec.args?.[0] === "label") {
+        return { exitCode: 0, stdout: '[{"name":"northstar:ready"},{"name":"northstar:blocked"},{"name":"northstar:quarantined"}]', stderr: "" };
+      }
+      if (spec.command === "gh" && spec.args?.[0] === "api") {
+        return {
+          exitCode: 0,
+          stdout: '{"data":{"node":{"id":"PROJECT_NODE_ID","title":"Northstar","views":{"nodes":[{"name":"View 1","layout":"TABLE_LAYOUT"}]}}}}',
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: "ok", stderr: "" };
+    },
+  });
+
+  const project = byId(result, "github_project");
+  assert.equal(project.status, "ok");
+  assert.deepEqual(project.optionalMissingViews, [
+    "Northstar Board",
+    "Active Runs",
+    "Blocked Recovery",
+    "Release Evidence",
+    "Completed",
+  ]);
+  assert.equal(result.ready, true);
+});
+
+test("northstar skill doctor rejects missing GitHub Project views when policy requires them", async () => {
+  const { runDoctor } = await import(doctorLib);
+
+  const result = await runDoctor({
+    cwd: "/consumer",
+    env: { GITHUB_TOKEN: "ghp_secret-token", NORTHSTAR_ROOT: "/northstar" },
+    importModule: async () => ({}),
+    fileExists: async (path: string) => path === "/northstar/package.json" || path === "/consumer/.northstar.yaml",
+    readFile: async () => projectViewsRequiredConsumerConfig,
+    runCommand: async (spec: CommandSpec) => {
+      if (spec.command === "gh" && spec.args?.[0] === "repo") {
+        return { exitCode: 0, stdout: '{"nameWithOwner":"owner/repo"}', stderr: "" };
+      }
+      if (spec.command === "gh" && spec.args?.[0] === "label") {
+        return { exitCode: 0, stdout: '[{"name":"northstar:ready"},{"name":"northstar:blocked"},{"name":"northstar:quarantined"}]', stderr: "" };
+      }
+      if (spec.command === "gh" && spec.args?.[0] === "api") {
+        return {
+          exitCode: 0,
+          stdout: '{"data":{"node":{"id":"PROJECT_NODE_ID","title":"Northstar","views":{"nodes":[{"name":"View 1","layout":"TABLE_LAYOUT"}]}}}}',
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: "ok", stderr: "" };
+    },
+  });
+
+  const project = byId(result, "github_project");
+  assert.equal(project.status, "missing");
+  assert.equal(project.code, "NORTHSTAR_GITHUB_PROJECT_VIEWS_MISSING");
+  assert.deepEqual(project.missingViews, [
+    "Northstar Board",
+    "Active Runs",
+    "Blocked Recovery",
+    "Release Evidence",
+    "Completed",
+  ]);
+  assert.equal(result.ready, false);
 });
 
 test("northstar skill doctor rejects GitHub Project GraphQL responses without a project node", async () => {

@@ -42,6 +42,8 @@ Northstar uses phase workflow first. Prefer these phase commands over low-level 
 Common aliases: `/northstar-init`, `/northstar-watch`, `/northstar-status`, and `/northstar-recovery`.
 
 Planning aliases: `/northstar-grill`, `/northstar-to-spec`, `/northstar-to-plan`, and `/northstar-to-issues`.
+- `/northstar-grill` uses one-question-at-a-time decision tree prompts; when the brief is UI-related, include UI style/state questions and collect ASCII wireframes.
+- `/northstar-to-spec` renders a Superpowers-style design markdown document (`# ... Design` with Goal/Decision/Architecture/Testing/etc.) from approved grill context.
 
 `/northstar-execute` must use Guided auto by default: show the issue queue, dependency order, workflow, role, host adapter, release mode, and expected effects before starting watch. See `references/operations.md`.
 

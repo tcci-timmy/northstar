@@ -122,6 +122,17 @@ const workflow: WorkflowDefinition = {
         on_exhausted: { type: "quarantine" },
       },
       {
+        name: "release_artifact_rejected_retries_release",
+        match: {
+          category: "runtime_invariant",
+          summary: "release_artifact_rejected_retryable",
+        },
+        action: {
+          type: "retry_same_stage",
+        },
+        on_exhausted: { type: "quarantine" },
+      },
+      {
         name: "verifier_artifact_rejected_returns_to_implementation",
         match: {
           category: "runtime_invariant",
@@ -461,6 +472,40 @@ test("exception resolver returns verifier artifact rejection to implementation w
     error: "agent result artifact_kind must be verification_result",
   });
   assert.equal(result.history.at(-1)?.payload.rule, "verifier_artifact_rejected_returns_to_implementation");
+});
+
+test("exception resolver retries release artifact rejection from release", () => {
+  const snapshot = newIssueSnapshot("github:8r", {
+    lifecycle_state: "exception",
+    runtime_context_json: {
+      last_error: "release.repo_root_sync.matches_remote must be a boolean",
+      exception: {
+        id: "exc-release-reject-1",
+        source_stage: "release",
+        source_lifecycle: "releasing",
+        source_role: "release_agent",
+        category: "runtime_invariant",
+        severity: "retryable",
+        retryable: true,
+        summary: "release_artifact_rejected_retryable",
+        attempt_count: 1,
+        payload: {
+          error: "release.repo_root_sync.matches_remote must be a boolean",
+        },
+      },
+    },
+  });
+
+  const result = resolveExceptionPolicy(snapshot, workflow, {
+    maxRecoveryAttempts: 2,
+    now: "2026-06-03T00:00:00.000Z",
+  });
+
+  assert.equal(result.snapshot.lifecycle_state, "ready");
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "release");
+  assert.equal(result.snapshot.runtime_context_json.child_runs?.length ?? 0, 0);
+  assert.equal(result.snapshot.runtime_context_json.last_error, "release.repo_root_sync.matches_remote must be a boolean");
+  assert.equal(result.history.at(-1)?.payload.rule, "release_artifact_rejected_retries_release");
 });
 
 test("exception resolver quarantines missing child-run invariant when retries exhausted", () => {

@@ -111,6 +111,84 @@ test("stale lock with live pid is reclaimed when heartbeat is stale", async () =
   }
 });
 
+test("heartbeat-stale reclaim signals prior same-host writer to terminate", async () => {
+  const root = await tmpRoot("stale-heartbeat-terminate");
+  const lockPath = join(root, "watch.lock");
+  const configPath = join(root, ".northstar.yaml");
+  const signals: string[] = [];
+  try {
+    await writeFile(lockPath, JSON.stringify({
+      pid: 111,
+      started_at: "2026-05-31T00:00:00.000Z",
+      heartbeat_at: "2026-05-31T00:57:59.000Z",
+      project_root: root,
+      config_path: configPath,
+      host: "same-host",
+      lease_id: "old-lease",
+    }));
+
+    const result = await acquireFileWatchWriter({
+      path: lockPath,
+      projectRoot: root,
+      configPath,
+      staleAfterSeconds: 120,
+      now: () => "2026-05-31T01:00:00.000Z",
+      host: "same-host",
+      isPidAlive: () => true,
+      terminatePid: (pid, signal) => {
+        signals.push(`${pid}:${signal}`);
+      },
+    });
+
+    assert.equal(result.acquired, true);
+    assert.equal(result.reclaimed, true);
+    assert.equal(result.reason, "heartbeat_stale");
+    assert.deepEqual(signals, ["111:SIGTERM"]);
+    await result.lease!.release();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("heartbeat-stale reclaim does not signal previous writer across hosts", async () => {
+  const root = await tmpRoot("stale-heartbeat-cross-host");
+  const lockPath = join(root, "watch.lock");
+  const configPath = join(root, ".northstar.yaml");
+  const signals: string[] = [];
+  try {
+    await writeFile(lockPath, JSON.stringify({
+      pid: 111,
+      started_at: "2026-05-31T00:00:00.000Z",
+      heartbeat_at: "2026-05-31T00:57:59.000Z",
+      project_root: root,
+      config_path: configPath,
+      host: "other-host",
+      lease_id: "old-lease",
+    }));
+
+    const result = await acquireFileWatchWriter({
+      path: lockPath,
+      projectRoot: root,
+      configPath,
+      staleAfterSeconds: 120,
+      now: () => "2026-05-31T01:00:00.000Z",
+      host: "same-host",
+      isPidAlive: () => true,
+      terminatePid: (pid, signal) => {
+        signals.push(`${pid}:${signal}`);
+      },
+    });
+
+    assert.equal(result.acquired, true);
+    assert.equal(result.reclaimed, true);
+    assert.equal(result.reason, "heartbeat_stale");
+    assert.deepEqual(signals, []);
+    await result.lease!.release();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("fresh lock is rejected without creating duplicate writer", async () => {
   const root = await tmpRoot("fresh");
   const lockPath = join(root, "watch.lock");

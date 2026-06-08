@@ -3,8 +3,20 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "exports": {
+    "./operator-dashboard/board-only-local-api": "./src/operator-dashboard/board-only-local-api.ts",
+    "./operator-dashboard/models": "./src/operator-dashboard/models.ts"
+  },
+  "files": [
+    "bin",
+    "src",
+    "scripts",
+    "skills",
+    "integrations",
+    "CLAUDE.md"
+  ],
   "bin": {
-    "northstar": "src/cli/entrypoint.ts",
+    "northstar": "bin/northstar.mjs",
     "northstar-watch-here": "scripts/northstar-watch-here.mjs"
   },
   "engines": {
@@ -70,8 +82,10 @@
     "@openai/codex-sdk": "^0.135.0",
     "@opencode-ai/sdk": "^1.15.12"
   },
-  "devDependencies": {
-    "c8": "^11.0.0",
+  "dependencies": {
     "tsx": "^4.22.4"
+  },
+  "devDependencies": {
+    "c8": "^11.0.0"
   }
 }

@@ -637,6 +637,43 @@ test("production orchestrator records post-release sync worktree refresh failure
   }
 });
 
+test("production orchestrator classifies release artifact validation failures as release retryable", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-watch-release-artifact-validation-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+
+  try {
+    store.createIssue(verifiedIssueSnapshot(40));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new ReleaseArtifactValidationFailureDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-31T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    const result = await orchestrator.releaseIssue({ issueId: "github:40", autoRelease: true });
+    const snapshot = store.getIssue("github:40");
+    const history = store.listHistory("github:40");
+
+    assert.equal("next_action" in result ? result.next_action : undefined, "release_artifact_rejected");
+    assert.equal(snapshot.lifecycle_state, "exception");
+    assert.equal(snapshot.runtime_context_json.runtime_recovery?.reason_code, "release_artifact_rejected_retryable");
+    assert.equal(snapshot.runtime_context_json.exception?.source_stage, "release");
+    assert.equal(snapshot.runtime_context_json.exception?.summary, "release_artifact_rejected_retryable");
+    assert.equal(
+      snapshot.runtime_context_json.last_error,
+      "ARTIFACT_MISSING_FIELD at release.repo_root_sync.matches_remote: release.repo_root_sync.matches_remote must be a boolean",
+    );
+    assert.equal(history.some((entry) => entry.event_type === "release_artifact_rejected"), true);
+    assert.equal(history.some((entry) => entry.event_type === "verifier_artifact_rejected"), false);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("production run cycle retries completed sync worktree refresh and repairs Project status", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-watch-completed-sync-retry-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
@@ -954,7 +991,7 @@ test("reconcile recovers external merge after verifier artifact ingestion failur
   }
 });
 
-test("reconcile treats verifier artifact ingestion failure as retryable without hard exit", async () => {
+test("reconcile treats implementation artifact ingestion failure as retryable without hard exit", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-verifier-fail-retryable-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
   const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
@@ -990,8 +1027,9 @@ test("reconcile treats verifier artifact ingestion failure as retryable without 
     assert.equal(snapshot.lifecycle_state, "exception");
     assert.equal(snapshot.runtime_context_json.last_error, "browser acceptance requires a structured verifier evidence artifact");
     assert.equal(snapshot.runtime_context_json.blocked_by, undefined);
-    assert.equal(snapshot.runtime_context_json.runtime_recovery?.reason_code, "artifact_rejected_retryable");
-    assert.equal(history.some((entry) => entry.event_type === "verifier_artifact_rejected"), true);
+    assert.equal(snapshot.runtime_context_json.runtime_recovery?.reason_code, "worker_artifact_rejected_retryable");
+    assert.equal(history.some((entry) => entry.event_type === "worker_artifact_rejected"), true);
+    assert.equal(history.some((entry) => entry.event_type === "verifier_artifact_rejected"), false);
     assert.equal(projectSyncs.at(-1)?.lifecycleState, "exception");
     assert.equal(projectSyncs.at(-1)?.fields?.Status, "Blocked");
   } finally {
@@ -1074,15 +1112,16 @@ test("reconcile treats typed artifact validation failures as retryable issue rec
     assert.equal(result.issue.lifecycle_state, "exception");
     assert.equal(snapshot.lifecycle_state, "exception");
     assert.equal(snapshot.runtime_context_json.blocked_by, undefined);
-    assert.equal(snapshot.runtime_context_json.runtime_recovery?.reason_code, "artifact_rejected_retryable");
-    assert.equal(store.listHistory("github:60").some((entry) => entry.event_type === "verifier_artifact_rejected"), true);
+    assert.equal(snapshot.runtime_context_json.runtime_recovery?.reason_code, "worker_artifact_rejected_retryable");
+    assert.equal(store.listHistory("github:60").some((entry) => entry.event_type === "worker_artifact_rejected"), true);
+    assert.equal(store.listHistory("github:60").some((entry) => entry.event_type === "verifier_artifact_rejected"), false);
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("reconcile preserves PR metadata when verifier artifact validation fails after PR creation", async () => {
+test("reconcile preserves PR metadata when implementation artifact validation fails after PR creation", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-artifact-validation-pr-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
   const projectSyncs: Array<{ lifecycleState: string; fields?: Record<string, unknown> }> = [];
@@ -1120,7 +1159,8 @@ test("reconcile preserves PR metadata when verifier artifact validation fails af
     assert.equal((snapshot.runtime_context_json.pr as { prUrl?: string }).prUrl, "https://github.test/owner/repo/pull/41");
     assert.equal((snapshot.runtime_context_json.pr as { commitSha?: string }).commitSha, "head-41");
     assert.equal(history.some((entry) => entry.event_type === "pull_request_recorded"), true);
-    assert.equal(history.some((entry) => entry.event_type === "verifier_artifact_rejected"), true);
+    assert.equal(history.some((entry) => entry.event_type === "worker_artifact_rejected"), true);
+    assert.equal(history.some((entry) => entry.event_type === "verifier_artifact_rejected"), false);
     assert.equal(projectSyncs.at(-1)?.lifecycleState, "exception");
     assert.equal(projectSyncs.at(-1)?.fields?.["PR URL"], "https://github.test/owner/repo/pull/41");
     assert.equal(projectSyncs.at(-1)?.fields?.Status, "Blocked");
@@ -2751,6 +2791,16 @@ class ReleaseSyncWorktreeRetryDomainDriver extends FakeDomainDriver {
   }
 }
 
+class ReleaseArtifactValidationFailureDomainDriver extends FakeDomainDriver {
+  override async releaseVerifiedItem(): Promise<never> {
+    throw new ArtifactValidationError(
+      "ARTIFACT_MISSING_FIELD",
+      "release.repo_root_sync.matches_remote",
+      "release.repo_root_sync.matches_remote must be a boolean",
+    );
+  }
+}
+
 class VerifierArtifactFailureDomainDriver extends FakeDomainDriver {
   override async finalizeWorkerArtifact(): Promise<never> {
     throw new Error("browser acceptance requires a structured verifier evidence artifact");
@@ -3031,6 +3081,29 @@ function runningIssueSnapshot(issueNumber: number) {
         source_url: `https://github.test/owner/repo/issues/${issueNumber}`,
       },
       branch: `northstar/issue-${issueNumber}`,
+    },
+    worktree_path: `/repo/.northstar/runtime/worktrees/issue-${issueNumber}`,
+  });
+}
+
+function verifiedIssueSnapshot(issueNumber: number) {
+  return newIssueSnapshot(`github:${issueNumber}`, {
+    lifecycle_state: "verified",
+    stage_cursor: "verification",
+    runtime_context_json: {
+      issue_packet: {
+        issue_number: String(issueNumber),
+        title: `Release artifact issue ${issueNumber}`,
+        raw_text: "Release artifact validation must retry release, not implementation",
+        source_url: `https://github.test/owner/repo/issues/${issueNumber}`,
+      },
+      branch: `northstar/${issueNumber}`,
+      pr: {
+        prNumber: issueNumber + 6,
+        prUrl: `https://github.test/owner/repo/pull/${issueNumber + 6}`,
+        branch: `northstar/${issueNumber}`,
+        commitSha: `head-${issueNumber}`,
+      },
     },
     worktree_path: `/repo/.northstar/runtime/worktrees/issue-${issueNumber}`,
   });

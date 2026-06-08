@@ -1,4 +1,4 @@
-import type { IssueSnapshot, StateMachineResult } from "../types/control-plane.ts";
+import type { ChildRunTelemetry, IssueSnapshot, StateMachineResult } from "../types/control-plane.ts";
 import type { WorkflowDefinition } from "../types/workflow.ts";
 import { applyRuntimeEvents, createOwnerLease, type RuntimeEvent } from "../runtime/state-machine.ts";
 import type { ReleaseSyncWorktreeResult } from "./domain-driver.ts";
@@ -60,6 +60,7 @@ export function submitWorkerArtifact(input: {
   commitSha: string;
   changedFiles: string[];
   now: string;
+  telemetry?: ChildRunTelemetry;
 }): StateMachineResult {
   return applyRuntimeEvents(input.snapshot, input.workflow, [{
     type: "child_artifact",
@@ -72,6 +73,7 @@ export function submitWorkerArtifact(input: {
     role: input.roleName,
     summary: "worker completed",
     retryable: false,
+    telemetry: input.telemetry,
     payload: {
       branch: input.branch,
       base_branch: "main",
@@ -91,6 +93,7 @@ export function submitChildArtifactPayload(input: {
   artifactHistoryId: number;
   artifact: Record<string, unknown>;
   now: string;
+  telemetry?: ChildRunTelemetry;
 }): StateMachineResult {
   const status = artifactEventStatus(input.artifact.status);
   return applyRuntimeEvents(input.snapshot, input.workflow, [{
@@ -105,6 +108,7 @@ export function submitChildArtifactPayload(input: {
     observed_at: stringField(input.artifact.observed_at),
     summary: stringField(input.artifact.summary),
     retryable: typeof input.artifact.retryable === "boolean" ? input.artifact.retryable : undefined,
+    telemetry: input.telemetry,
     payload: input.artifact,
   }]);
 }

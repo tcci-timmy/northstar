@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import { CodexSdkSoftwareDevWorker } from "../../src/adapters/host/codex-worker.ts";
@@ -608,14 +611,35 @@ test("opencode sdk worker passes role agent and reports unsupported skills", asy
 
 test("pi sdk worker starts session, prompts, extracts final assistant text, and reports capabilities", async () => {
   const sessionManagers: Array<{ cwd: string }> = [];
+  const forkedSessions: Array<{ sourcePath: string; targetCwd: string; parentSession?: string }> = [];
   const createOptions: Record<string, unknown>[] = [];
+  const prompts: Array<{ sessionId: string; prompt: string }> = [];
+  const rootSessionFile = createPiSessionFile("pi-root-session");
   const worker = new PiSdkSoftwareDevWorker({
     workingDirectory: "/repo",
     loader: async () => fakePiSdk({
       sessionManagers,
+      forkedSessions,
       createOptions,
+      prompts,
       finalText: "pi completed",
+      event: {
+        type: "agent_end",
+        willRetry: false,
+        usage: {
+          input: 1_000,
+          output: 500,
+          cacheRead: 250,
+          cacheWrite: 50,
+          cost: { total: 0.42 },
+        },
+        messages: [{
+          role: "assistant",
+          content: [{ type: "text", text: "pi completed" }],
+        }],
+      },
       model: { id: "gpt-5", provider: "openai" },
+      rootSessionFile,
     }),
   });
 
@@ -640,24 +664,108 @@ test("pi sdk worker starts session, prompts, extracts final assistant text, and 
   });
 
   assert.deepEqual(sessionManagers, [{ cwd: "/repo/.northstar/runtime/worktrees/issue-1" }]);
+  assert.deepEqual(forkedSessions, [{
+    sourcePath: rootSessionFile,
+    targetCwd: "/repo/.northstar/runtime/worktrees/issue-1",
+    parentSession: rootSessionFile,
+  }]);
+  assert.equal(createOptions.length, 2);
   assert.equal(createOptions[0].cwd, "/repo/.northstar/runtime/worktrees/issue-1");
-  assert.equal(typeof createOptions[0].authStorage, "object");
-  assert.equal(typeof createOptions[0].modelRegistry, "object");
+  assert.equal("thinkingLevel" in createOptions[0], false);
+  assert.equal((createOptions[0].sessionManager as { id?: string }).id, "pi-root-session");
+  assert.equal(createOptions[1].cwd, "/repo/.northstar/runtime/worktrees/issue-1");
+  assert.equal("thinkingLevel" in createOptions[1], false);
+  assert.equal((createOptions[1].sessionManager as { id?: string }).id, "pi-child-session");
+  assert.equal((createOptions[1].sessionManager as { parentSession?: string }).parentSession, rootSessionFile);
+  assert.equal(typeof createOptions[1].authStorage, "object");
+  assert.equal(typeof createOptions[1].modelRegistry, "object");
   assert.equal(
-    (createOptions[0].modelRegistry as { authStorage?: unknown }).authStorage,
-    createOptions[0].authStorage,
+    (createOptions[1].modelRegistry as { authStorage?: unknown }).authStorage,
+    createOptions[1].authStorage,
   );
-  assert.equal((createOptions[0].model as { id: string }).id, "gpt-5");
-  assert.equal(result.root_session_id, "pi-session-1");
-  assert.equal(result.child_run_id, "pi-session-1:implement");
-  assert.equal(result.session_id, "pi-session-1");
+  assert.equal((createOptions[1].model as { id: string }).id, "gpt-5");
+  assert.equal(result.root_session_id, "pi-root-session");
+  assert.equal(result.child_run_id, "pi-child-session");
+  assert.equal(result.session_id, "pi-child-session");
   assert.equal(result.final_response, "pi completed");
+  assert.equal(typeof result.telemetry?.durationMs, "number");
+  assert.equal(result.telemetry?.errorCount, 0);
+  assert.equal(result.telemetry?.tokenUsage?.total, 1_800);
+  assert.equal(result.telemetry?.cost?.estimatedUsd, 0.42);
+  assert.deepEqual(prompts, [{ sessionId: "pi-child-session", prompt: "implement" }]);
   assert.deepEqual(result.capability_report, {
     host: "pi",
     applied: ["model"],
     defaulted: ["agent"],
     unsupported: ["load_skills"],
   });
+});
+
+test("pi sdk worker waits for root session file header before forking child session", async () => {
+  const rootSessionFile = createPiSessionFile("pi-root-session", "");
+  const forkedSessions: Array<{ sourcePath: string; targetCwd: string; parentSession?: string }> = [];
+  const worker = new PiSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => fakePiSdk({
+      sessionManagers: [],
+      forkedSessions,
+      createOptions: [],
+      finalText: "pi completed after delayed root header",
+      rootSessionFile,
+      onRootSessionCreated() {
+        setTimeout(() => {
+          writeFileSync(rootSessionFile, piSessionHeader("pi-root-session"));
+        }, 75);
+      },
+    }),
+  });
+
+  const result = await worker.runImplementation({
+    issue_number: 1,
+    issue_url: "https://github.test/issues/1",
+    repo: "owner/repo",
+    branch: "northstar/1",
+    prompt: "implement",
+    timeout_ms: 5_000,
+  });
+
+  assert.equal(result.session_id, "pi-child-session");
+  assert.deepEqual(forkedSessions, [{
+    sourcePath: rootSessionFile,
+    targetCwd: "/repo",
+    parentSession: rootSessionFile,
+  }]);
+});
+
+test("pi sdk worker creates missing root session header before forking child session", async () => {
+  const rootSessionFile = missingPiSessionFile("pi-root-session");
+  const forkedSessions: Array<{ sourcePath: string; targetCwd: string; parentSession?: string }> = [];
+  const worker = new PiSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => fakePiSdk({
+      sessionManagers: [],
+      forkedSessions,
+      createOptions: [],
+      finalText: "pi completed with synthesized root header",
+      rootSessionFile,
+    }),
+  });
+
+  const result = await worker.runImplementation({
+    issue_number: 1,
+    issue_url: "https://github.test/issues/1",
+    repo: "owner/repo",
+    branch: "northstar/1",
+    prompt: "implement",
+    timeout_ms: 5_000,
+  });
+
+  assert.equal(result.session_id, "pi-child-session");
+  assert.deepEqual(forkedSessions, [{
+    sourcePath: rootSessionFile,
+    targetCwd: "/repo",
+    parentSession: rootSessionFile,
+  }]);
 });
 
 test("pi sdk worker defaults unqualified model without passing model option", async () => {
@@ -688,6 +796,7 @@ test("pi sdk worker defaults unqualified model without passing model option", as
   });
 
   assert.equal("model" in createOptions[0], false);
+  assert.equal("model" in createOptions[1], false);
   assert.equal(result.final_response, "verified");
   assert.deepEqual(result.capability_report, {
     host: "pi",
@@ -704,6 +813,7 @@ test("pi sdk worker uses issue worktree as verification working directory", asyn
     workingDirectory: "/repo",
     loader: async () => fakePiSdk({
       sessionManagers,
+      forkedSessions: [],
       createOptions,
       finalText: "verified",
     }),
@@ -728,6 +838,8 @@ test("pi sdk worker uses issue worktree as verification working directory", asyn
 
   assert.deepEqual(sessionManagers, [{ cwd: "/repo/.northstar/runtime/worktrees/issue-1" }]);
   assert.equal(createOptions[0].cwd, "/repo/.northstar/runtime/worktrees/issue-1");
+  assert.equal(createOptions[1].cwd, "/repo/.northstar/runtime/worktrees/issue-1");
+  assert.equal((createOptions[1].sessionManager as { id?: string }).id, "pi-child-session");
 });
 
 test("pi sdk worker isolates agent-owned verification sessions in issue stage roots", async () => {
@@ -737,6 +849,7 @@ test("pi sdk worker isolates agent-owned verification sessions in issue stage ro
     workingDirectory: "/repo",
     loader: async () => fakePiSdk({
       sessionManagers,
+      forkedSessions: [],
       createOptions,
       finalText: "verified",
     }),
@@ -761,6 +874,8 @@ test("pi sdk worker isolates agent-owned verification sessions in issue stage ro
 
   assert.deepEqual(sessionManagers, [{ cwd: "/repo/.northstar/runtime/stage-roots/issue-1" }]);
   assert.equal(createOptions[0].cwd, "/repo/.northstar/runtime/stage-roots/issue-1");
+  assert.equal(createOptions[1].cwd, "/repo/.northstar/runtime/stage-roots/issue-1");
+  assert.equal((createOptions[1].sessionManager as { id?: string }).id, "pi-child-session");
 });
 
 test("pi sdk worker rejects missing final assistant text", async () => {
@@ -790,16 +905,82 @@ test("pi sdk worker rejects missing final assistant text", async () => {
   }), /PI_EMPTY_FINAL_RESPONSE/);
 });
 
+test("pi sdk worker reports provider errors from final agent_end events", async () => {
+  const worker = new PiSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => ({
+      SessionManager: fakePiSessionManagers(),
+      async createAgentSession(options: Record<string, unknown>) {
+        const sessionId = (options.sessionManager as { getSessionId?: () => string })?.getSessionId?.() ?? "pi-session-error";
+        return {
+          session: {
+            sessionId,
+            subscribe(next: (event: unknown) => void) {
+              this.listener = next;
+              return () => {
+                this.listener = undefined;
+              };
+            },
+            async prompt() {
+              this.listener?.({
+                type: "agent_end",
+                willRetry: false,
+                messages: [{
+                  role: "assistant",
+                  content: [],
+                  stopReason: "error",
+                  errorMessage: "OpenAI API error (400): invalid_request_body",
+                }],
+              });
+            },
+            dispose() {},
+            listener: undefined as ((event: unknown) => void) | undefined,
+          },
+        };
+      },
+    }),
+  });
+
+  await assert.rejects(() => worker.runVerification({
+    pr_number: 1,
+    pr_url: "https://github.test/pull/1",
+    expected_fixture_path: "fixture.json",
+    prompt: "verify",
+    timeout_ms: 1_000,
+  }), /PI_AGENT_ERROR: OpenAI API error \(400\): invalid_request_body/);
+});
+
+test("pi sdk worker reports provider errors from message events", async () => {
+  const worker = new PiSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => fakePiSdk({
+      sessionManagers: [],
+      createOptions: [],
+      finalText: "",
+      event: {
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [],
+          stopReason: "error",
+          errorMessage: "Request timed out.",
+        },
+      },
+    }),
+  });
+
+  await assert.rejects(() => worker.runRelease({
+    prompt: "release",
+    timeout_ms: 5_000,
+  }), /PI_AGENT_ERROR: Request timed out\./);
+});
+
 test("pi sdk worker rejects empty session id before reporting stream session", async () => {
   let streamReported = false;
   const worker = new PiSdkSoftwareDevWorker({
     workingDirectory: "/repo",
     loader: async () => ({
-      SessionManager: {
-        create() {
-          return {};
-        },
-      },
+      SessionManager: fakePiSessionManagers(),
       async createAgentSession() {
         return {
           session: {
@@ -832,11 +1013,7 @@ test("pi sdk worker ignores retrying agent_end events before final assistant tex
   const worker = new PiSdkSoftwareDevWorker({
     workingDirectory: "/repo",
     loader: async () => ({
-      SessionManager: {
-        create() {
-          return {};
-        },
-      },
+      SessionManager: fakePiSessionManagers(),
       async createAgentSession() {
         return {
           session: {
@@ -895,11 +1072,7 @@ test("pi sdk worker cleans up subscription and session on timeout", async () => 
   const worker = new PiSdkSoftwareDevWorker({
     workingDirectory: "/repo",
     loader: async () => ({
-      SessionManager: {
-        create() {
-          return {};
-        },
-      },
+      SessionManager: fakePiSessionManagers(),
       async createAgentSession() {
         return {
           session: {
@@ -935,18 +1108,14 @@ test("pi sdk worker cleans up subscription and session on timeout", async () => 
     timeout_ms: 1,
   }), /PI_CREDENTIAL_MISSING/);
   assert.equal(unsubscribeCalls, 1);
-  assert.equal(disposeCalls, 1);
+  assert.equal(disposeCalls, 2);
 });
 
 test("pi sdk worker preserves timeout error when timeout cleanup throws", async () => {
   const worker = new PiSdkSoftwareDevWorker({
     workingDirectory: "/repo",
     loader: async () => ({
-      SessionManager: {
-        create() {
-          return {};
-        },
-      },
+      SessionManager: fakePiSessionManagers(),
       async createAgentSession() {
         return {
           session: {
@@ -986,11 +1155,7 @@ test("pi sdk worker does not prompt when subscribe throws", async () => {
   const worker = new PiSdkSoftwareDevWorker({
     workingDirectory: "/repo",
     loader: async () => ({
-      SessionManager: {
-        create() {
-          return {};
-        },
-      },
+      SessionManager: fakePiSessionManagers(),
       async createAgentSession() {
         return {
           session: {
@@ -1030,11 +1195,7 @@ test("pi sdk worker rejects malformed model registry for qualified model", async
   const worker = new PiSdkSoftwareDevWorker({
     workingDirectory: "/repo",
     loader: async () => ({
-      SessionManager: {
-        create() {
-          return {};
-        },
-      },
+      SessionManager: fakePiSessionManagers(),
       ModelRegistry: {
         create() {
           return {};
@@ -1091,12 +1252,14 @@ test("pi sdk worker rejects invalid sdk shape", async () => {
   }), /HOST_SDK_CONFIG_INVALID/);
 });
 
-test("codex sdk worker supports release execution", async () => {
+test("codex sdk worker supports release execution from repo root", async () => {
+  let workingDirectory = "";
   const worker = new CodexSdkSoftwareDevWorker({
     workingDirectory: "/repo",
     loader: async () => ({
       Codex: class {
-        startThread() {
+        startThread(options: Record<string, unknown>) {
+          workingDirectory = String(options.workingDirectory);
           return {
             id: "codex-root",
             async run() {
@@ -1110,24 +1273,156 @@ test("codex sdk worker supports release execution", async () => {
 
   const result = await worker.runRelease({
     prompt: "release",
+    worktree_path: "/repo/.northstar/runtime/worktrees/issue-1",
   });
 
+  assert.equal(workingDirectory, "/repo");
   assert.equal(result.root_session_id, "codex-root");
   assert.equal(result.child_run_id, "codex-root:release");
   assert.equal(result.final_response, "released");
 });
 
+test("opencode sdk worker supports release execution from repo root", async () => {
+  let createDirectory = "";
+  let promptDirectory = "";
+  const worker = new OpenCodeSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => ({
+      createOpencode: async () => ({
+        client: {
+          session: {
+            create: async (options: { query?: { directory?: string } }) => {
+              createDirectory = options.query?.directory ?? "";
+              return { data: { id: "opencode-root" } };
+            },
+            prompt: async (options: { query?: { directory?: string } }) => {
+              promptDirectory = options.query?.directory ?? "";
+              return { data: { info: { id: "opencode-message" }, parts: [{ text: "released" }] } };
+            },
+          },
+        },
+      }),
+    }),
+  });
+
+  const result = await worker.runRelease({
+    prompt: "release",
+    worktree_path: "/repo/.northstar/runtime/worktrees/issue-1",
+  });
+
+  assert.equal(createDirectory, "/repo");
+  assert.equal(promptDirectory, "/repo");
+  assert.equal(result.root_session_id, "opencode-root");
+  assert.equal(result.child_run_id, "opencode-message");
+  assert.equal(result.final_response, "released");
+});
+
+test("pi sdk worker supports release execution from repo root", async () => {
+  const sessionManagers: Array<{ cwd: string }> = [];
+  const forkedSessions: Array<{ sourcePath: string; targetCwd: string; parentSession?: string }> = [];
+  const createOptions: Record<string, unknown>[] = [];
+  const rootSessionFile = createPiSessionFile("pi-root-session");
+  const worker = new PiSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => fakePiSdk({
+      sessionManagers,
+      forkedSessions,
+      createOptions,
+      finalText: "released",
+      rootSessionFile,
+    }),
+  });
+
+  const result = await worker.runRelease({
+    prompt: "release",
+    worktree_path: "/repo/.northstar/runtime/worktrees/issue-1",
+  });
+
+  assert.deepEqual(sessionManagers, [{ cwd: "/repo" }]);
+  assert.deepEqual(forkedSessions, [{
+    sourcePath: rootSessionFile,
+    targetCwd: "/repo",
+    parentSession: rootSessionFile,
+  }]);
+  assert.equal(createOptions[0].cwd, "/repo");
+  assert.equal("thinkingLevel" in createOptions[0], false);
+  assert.equal(createOptions[1].cwd, "/repo");
+  assert.equal("thinkingLevel" in createOptions[1], false);
+  assert.equal(result.root_session_id, "pi-root-session");
+  assert.equal(result.child_run_id, "pi-child-session");
+  assert.equal(result.final_response, "released");
+});
+
+function fakePiSessionManagers(rootSessionFile = createPiSessionFile("pi-root-session")) {
+  return {
+    create() {
+      return {
+        id: "pi-root-session",
+        getSessionId() {
+          return "pi-root-session";
+        },
+        getSessionFile() {
+          return rootSessionFile;
+        },
+      };
+    },
+    forkFrom() {
+      return {
+        id: "pi-child-session",
+        getSessionId() {
+          return "pi-child-session";
+        },
+        getSessionFile() {
+          return "/home/test/.pi/agent/sessions/pi-child-session.jsonl";
+        },
+      };
+    },
+  };
+}
+
 function fakePiSdk(input: {
   sessionManagers: Array<{ cwd: string }>;
+  forkedSessions?: Array<{ sourcePath: string; targetCwd: string; parentSession?: string }>;
   createOptions: Record<string, unknown>[];
+  prompts?: Array<{ sessionId: string; prompt: string }>;
   finalText: string;
   model?: { id: string; provider: string };
+  rootSessionFile?: string;
+  onRootSessionCreated?: () => void;
+  event?: unknown;
 }) {
+  const rootSessionFile = input.rootSessionFile ?? createPiSessionFile("pi-root-session");
   return {
     SessionManager: {
       create(cwd: string) {
         input.sessionManagers.push({ cwd });
-        return { cwd };
+        input.onRootSessionCreated?.();
+        return {
+          cwd,
+          id: "pi-root-session",
+          sessionFile: rootSessionFile,
+          getSessionId() {
+            return "pi-root-session";
+          },
+          getSessionFile() {
+            return rootSessionFile;
+          },
+        };
+      },
+      forkFrom(sourcePath: string, targetCwd: string, _sessionDir?: string, options?: { parentSession?: string }) {
+        input.forkedSessions?.push({ sourcePath, targetCwd, parentSession: options?.parentSession });
+        return {
+          cwd: targetCwd,
+          id: "pi-child-session",
+          sessionFile: "/home/test/.pi/agent/sessions/pi-child-session.jsonl",
+          parentSession: options?.parentSession,
+          getSessionId() {
+            return "pi-child-session";
+          },
+          getSessionFile() {
+            return "/home/test/.pi/agent/sessions/pi-child-session.jsonl";
+          },
+        };
       },
     },
     AuthStorage: {
@@ -1155,18 +1450,19 @@ function fakePiSdk(input: {
     async createAgentSession(options: Record<string, unknown>) {
       input.createOptions.push(options);
       let listener: ((event: unknown) => void) | undefined;
+      const sessionId = (options.sessionManager as { getSessionId?: () => string })?.getSessionId?.() ?? "pi-session-1";
       return {
         session: {
-          sessionId: "pi-session-1",
-          sessionFile: "/home/test/.pi/agent/sessions/repo/session.jsonl",
+          sessionId,
           subscribe(next: (event: unknown) => void) {
             listener = next;
             return () => {
               listener = undefined;
             };
           },
-          async prompt() {
-            listener?.({
+          async prompt(prompt: string) {
+            input.prompts?.push({ sessionId, prompt });
+            listener?.(input.event ?? {
               type: "agent_end",
               willRetry: false,
               messages: [{
@@ -1182,4 +1478,26 @@ function fakePiSdk(input: {
       };
     },
   };
+}
+
+function createPiSessionFile(sessionId: string, content = piSessionHeader(sessionId)): string {
+  const dir = mkdtempSync(join(tmpdir(), "northstar-pi-sdk-worker-"));
+  const file = join(dir, `${sessionId}.jsonl`);
+  writeFileSync(file, content);
+  return file;
+}
+
+function missingPiSessionFile(sessionId: string): string {
+  const dir = mkdtempSync(join(tmpdir(), "northstar-pi-sdk-worker-"));
+  return join(dir, `${sessionId}.jsonl`);
+}
+
+function piSessionHeader(sessionId: string): string {
+  return `${JSON.stringify({
+    type: "session",
+    version: 3,
+    id: sessionId,
+    timestamp: "2026-06-07T00:00:00.000Z",
+    cwd: "/repo",
+  })}\n`;
 }

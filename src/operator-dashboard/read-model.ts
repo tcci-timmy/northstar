@@ -7,11 +7,14 @@ import type {
   NorthstarArtifactSummary,
   NorthstarBoard,
   NorthstarBoardCard,
+  NorthstarIssueTelemetry,
   NorthstarIssueDetail,
   NorthstarOperatorActionDescriptor,
   NorthstarProjectSummary,
+  NorthstarProjectTelemetry,
   NorthstarRunEvent,
   NorthstarSessionLink,
+  NorthstarTokenUsageSummary,
 } from "./models.ts";
 
 export interface NorthstarIssueDetailReadInput {
@@ -31,9 +34,13 @@ export function buildNorthstarBoard(input: DashboardReadInput): NorthstarBoard {
       .filter((snapshot) => snapshot.lifecycle_state === lifecycle)
       .map((snapshot) => issueCardForSnapshot(snapshot, input.historiesByIssueId.get(snapshot.issue_id) ?? [])),
   }));
+  const cards = groups.flatMap((group) => group.cards);
 
   return {
-    project: input.project,
+    project: {
+      ...input.project,
+      telemetry: projectTelemetryForCards(cards),
+    },
     groups,
   };
 }
@@ -89,7 +96,124 @@ function issueCardForSnapshot(snapshot: IssueSnapshot, history: HistoryEntry[]):
     lastHeartbeatAt: latestRun?.last_seen_at ?? inspect.last_heartbeat,
     nextRecommendedAction: nextRecommendedAction(snapshot.lifecycle_state, history, snapshot.runtime_context_json.projection_sync ?? []),
     projectionFailure: projectionFailure(snapshot),
+    telemetry: issueTelemetryForSnapshot(snapshot, history),
   };
+}
+
+function issueTelemetryForSnapshot(snapshot: IssueSnapshot, history: HistoryEntry[]): NorthstarIssueTelemetry {
+  const runs = snapshot.runtime_context_json.child_runs ?? [];
+  const tokenUsage = zeroTokenUsage();
+  let durationMs = 0;
+  let sessionErrorCount = 0;
+  let estimatedUsd = 0;
+  let knownTokenSessionCount = 0;
+  let knownCostSessionCount = 0;
+
+  for (const run of runs) {
+    durationMs += childRunDurationMs(run);
+    sessionErrorCount += nonNegativeNumber(objectValue(run.telemetry)?.errorCount) ?? 0;
+
+    const telemetry = objectValue(run.telemetry);
+    const usage = objectValue(telemetry?.tokenUsage);
+    if (usage) {
+      knownTokenSessionCount += 1;
+      addTokenUsage(tokenUsage, usage);
+    }
+
+    const cost = objectValue(telemetry?.cost);
+    const costValue = nonNegativeNumber(cost?.estimatedUsd);
+    if (costValue !== undefined) {
+      knownCostSessionCount += 1;
+      estimatedUsd += costValue;
+    }
+  }
+
+  const historyErrorCount = history.filter((entry) => eventSeverity(entry.event_type) === "error").length;
+  return {
+    durationMs,
+    errorCount: sessionErrorCount + historyErrorCount,
+    tokenUsage,
+    cost: {
+      estimatedUsd,
+      known: knownCostSessionCount > 0,
+    },
+    sessionCount: runs.length,
+    knownTokenSessionCount,
+    knownCostSessionCount,
+  };
+}
+
+function projectTelemetryForCards(cards: NorthstarBoardCard[]): NorthstarProjectTelemetry {
+  const tokenUsage = zeroTokenUsage();
+  let durationMs = 0;
+  let errorCount = 0;
+  let estimatedUsd = 0;
+  let sessionCount = 0;
+  let knownTokenSessionCount = 0;
+  let knownCostSessionCount = 0;
+
+  for (const card of cards) {
+    durationMs += card.telemetry.durationMs;
+    errorCount += card.telemetry.errorCount;
+    addTokenUsage(tokenUsage, card.telemetry.tokenUsage);
+    estimatedUsd += card.telemetry.cost.estimatedUsd;
+    sessionCount += card.telemetry.sessionCount;
+    knownTokenSessionCount += card.telemetry.knownTokenSessionCount;
+    knownCostSessionCount += card.telemetry.knownCostSessionCount;
+  }
+
+  const total = cards.length;
+  const completed = cards.filter((card) => card.lifecycle === "completed").length;
+  return {
+    durationMs,
+    errorCount,
+    tokenUsage,
+    cost: {
+      estimatedUsd,
+      known: knownCostSessionCount > 0,
+    },
+    sessionCount,
+    knownTokenSessionCount,
+    knownCostSessionCount,
+    completion: {
+      completed,
+      total,
+      percent: total === 0 ? 0 : Math.round((completed / total) * 100),
+    },
+    activeCount: cards.filter((card) => activeLifecycleSet.has(card.lifecycle)).length,
+    attentionCount: cards.filter((card) => attentionCard(card)).length,
+  };
+}
+
+const activeLifecycleSet = new Set<LifecycleState>(["claimed", "running", "verifying", "releasing"]);
+
+function attentionCard(card: NorthstarBoardCard): boolean {
+  return card.blocked || card.projectionFailure || card.lifecycle === "failed" || card.lifecycle === "quarantined" || card.lifecycle === "exception";
+}
+
+function childRunDurationMs(run: NonNullable<IssueSnapshot["runtime_context_json"]["child_runs"]>[number]): number {
+  const explicit = nonNegativeNumber(objectValue(run.telemetry)?.durationMs);
+  if (explicit !== undefined) return explicit;
+  const started = Date.parse(run.started_at);
+  const lastSeen = Date.parse(run.last_seen_at);
+  if (!Number.isFinite(started) || !Number.isFinite(lastSeen) || lastSeen < started) return 0;
+  return lastSeen - started;
+}
+
+function zeroTokenUsage(): NorthstarTokenUsageSummary {
+  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+}
+
+function addTokenUsage(total: NorthstarTokenUsageSummary, usage: Record<string, unknown> | NorthstarTokenUsageSummary): void {
+  const input = nonNegativeNumber(usage.input) ?? 0;
+  const output = nonNegativeNumber(usage.output) ?? 0;
+  const cacheRead = nonNegativeNumber(usage.cacheRead) ?? nonNegativeNumber(usage.cache_read) ?? 0;
+  const cacheWrite = nonNegativeNumber(usage.cacheWrite) ?? nonNegativeNumber(usage.cache_write) ?? 0;
+  total.input += input;
+  total.output += output;
+  total.cacheRead += cacheRead;
+  total.cacheWrite += cacheWrite;
+  total.total += nonNegativeNumber(usage.total) ?? input + output + cacheRead + cacheWrite;
 }
 
 function nextRecommendedAction(lifecycle: LifecycleState, history: HistoryEntry[], projectionSync: Array<Record<string, unknown>>): string {
@@ -248,7 +372,7 @@ function artifactSummaryForReceipt(entry: HistoryEntry, artifactEntry: HistoryEn
 }
 
 function eventSeverity(eventType: string): NorthstarRunEvent["severity"] {
-  if (/failed|quarantine|violation/.test(eventType)) return "error";
+  if (/failed|quarantine|violation|rejected|exception/.test(eventType)) return "error";
   if (/retry|blocked|stale/.test(eventType)) return "warning";
   return "info";
 }
@@ -328,6 +452,10 @@ function arrayValue(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
 
+function objectValue(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
 function stringValue(value: unknown): string | null {
   if (value === undefined || value === null || value === "") return null;
   return String(value);
@@ -335,4 +463,9 @@ function stringValue(value: unknown): string | null {
 
 function numberValue(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function nonNegativeNumber(value: unknown): number | undefined {
+  const number = numberValue(value);
+  return number !== null && number >= 0 ? number : undefined;
 }

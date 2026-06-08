@@ -23,7 +23,7 @@ test("loads and validates .northstar.yaml fixture", () => {
   assert.equal(config.runtime.releaseCapacity, 1);
   assert.equal(config.runtime.heartbeatIntervalSeconds, 30);
   assert.equal(config.runtime.leaseTimeoutSeconds, 180);
-  assert.equal(config.runtime.childTimeoutSeconds, 7200);
+  assert.equal(config.runtime.childTimeoutSeconds, 1800);
   assert.equal(config.runtime.watchLockStaleSeconds, 120);
   assert.equal(config.runtime.maxRecoveryAttempts, 2);
   assert.equal(config.runtime.autoRelease, false);
@@ -65,7 +65,7 @@ test("rejects unknown runtime host adapter", () => {
         release_capacity: 1,
         heartbeat_interval_seconds: 30,
         lease_timeout_seconds: 180,
-        child_timeout_seconds: 7200,
+        child_timeout_seconds: 1800,
         watch_lock_stale_seconds: 120,
         max_recovery_attempts: 2,
         auto_release: false,
@@ -188,7 +188,7 @@ test("rejects unsupported runtime session scope", () => {
         release_capacity: 1,
         heartbeat_interval_seconds: 30,
         lease_timeout_seconds: 180,
-        child_timeout_seconds: 7200,
+        child_timeout_seconds: 1800,
         watch_lock_stale_seconds: 120,
         max_recovery_attempts: 2,
         auto_release: false,
@@ -388,7 +388,7 @@ function baseConfig(overrides: Record<string, unknown> = {}): Record<string, unk
       release_capacity: 1,
       heartbeat_interval_seconds: 30,
       lease_timeout_seconds: 180,
-      child_timeout_seconds: 7200,
+      child_timeout_seconds: 1800,
       watch_lock_stale_seconds: 120,
       max_recovery_attempts: 2,
       auto_release: false,

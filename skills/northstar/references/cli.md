@@ -23,11 +23,17 @@ For a consumer-repo-local watch, run this from the consumer repo or any child di
 NORTHSTAR_ROOT=/path/to/northstar /path/to/northstar/scripts/northstar-watch-here.mjs
 ```
 
-Windows PowerShell example:
+Cross-platform Node helper:
+
+```bash
+NORTHSTAR_ROOT=/path/to/northstar node /path/to/northstar/scripts/northstar-watch-here.mjs
+```
+
+Windows PowerShell wrapper:
 
 ```powershell
 $env:NORTHSTAR_ROOT="C:\path\to\northstar"
-node "$env:NORTHSTAR_ROOT/scripts/northstar-watch-here.mjs"
+& "C:\path\to\northstar\scripts\northstar-watch-here.ps1"
 ```
 
 The helper discovers the consumer git root, uses `$CONSUMER_ROOT/.northstar.yaml` by default, changes into `NORTHSTAR_ROOT`, and runs `node --run northstar -- watch`. Optional overrides are `NORTHSTAR_CONFIG`, `NORTHSTAR_CONSUMER_ROOT`, `NORTHSTAR_WATCH_INTERVAL_MS`, `NORTHSTAR_WATCH_LOG`, `NORTHSTAR_WATCH_SUMMARY_INTERVAL`, `NORTHSTAR_WATCH_COLOR`, and `NORTHSTAR_NODE`.
@@ -69,7 +75,7 @@ If a sandbox reports `tsx listen EPERM /tmp/tsx-...pipe`, rerun the same command
 | `retry-sync` | Retry projection/effect sync without changing lifecycle intent. |
 | `resume` | Resume an operator-gated quarantined issue after diagnosis. |
 | `plan-grill` | Ask the next planning question from a brief. |
-| `plan-spec` | Produce a PRD/spec from a brief and answers. |
+| `plan-spec` | Produce a Superpowers-style design markdown (`# ... Design`) from a brief and answers. |
 | `plan-implementation` | Produce an implementation plan from a spec. |
 | `plan-issues` | Convert spec and plan into issue slices. Dry-run before apply. |
 

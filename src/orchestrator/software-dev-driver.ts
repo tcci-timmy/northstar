@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
+import { execFile } from "node:child_process";
+import { access } from "node:fs/promises";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 
 import { commandSpec, type CommandSpec } from "../adapters/platform/process.ts";
 import {
@@ -11,6 +13,7 @@ import {
 import type { HostCapabilityReport } from "../adapters/host/capabilities.ts";
 import { ArtifactValidationError, validateArtifactPayload } from "../runtime/artifacts.ts";
 import { redactSecrets } from "../runtime/redaction.ts";
+import type { ChildRunTelemetry } from "../types/control-plane.ts";
 import type { HostAdapter, HostChildRunResult, StartBackgroundChildRequest, StartRootSessionRequest } from "../types/host.ts";
 import type { RoleDefinition } from "../types/workflow.ts";
 import type {
@@ -48,6 +51,11 @@ export interface SoftwareDevMetrics {
 export interface SoftwareDevWorkspaceHints {
   projectRoot?: string;
   syncWorktreeDir?: string;
+}
+
+export interface ReleaseCleanupVerifier {
+  pathExists(path: string): Promise<boolean>;
+  gitWorktreeListContainsPath(projectRoot: string, worktreePath: string): Promise<boolean>;
 }
 
 export interface SoftwareDevWorker {
@@ -108,9 +116,21 @@ export interface SoftwareDevWorkerResult {
   final_response: string;
   shell_fallbacks: 0;
   capability_report?: HostCapabilityReport;
+  telemetry?: ChildRunTelemetry;
 }
 
 export type VerifierArtifactErrorWithPullRequest = Error & { pullRequest?: PullRequestResult };
+
+const artifactTelemetry = new WeakMap<Record<string, unknown>, ChildRunTelemetry>();
+
+export function telemetryForSoftwareDevArtifact(artifact: Record<string, unknown> | undefined): ChildRunTelemetry | undefined {
+  return artifact ? artifactTelemetry.get(artifact) : undefined;
+}
+
+function attachTelemetry<T extends Record<string, unknown>>(artifact: T, telemetry: ChildRunTelemetry | undefined): T {
+  if (telemetry) artifactTelemetry.set(artifact, telemetry);
+  return artifact;
+}
 
 export interface SoftwareDevGitHubGateway {
   createFixtureBranch(input: {
@@ -302,6 +322,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
   private readonly metrics: SoftwareDevMetrics;
   private readonly baseBranch: string;
   private readonly workspaceHints: SoftwareDevWorkspaceHints;
+  private readonly releaseCleanupVerifier: ReleaseCleanupVerifier;
   private fixturePath = "";
   private fixtureContent = "";
 
@@ -316,6 +337,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
     baseBranch?: string;
     worktree?: SoftwareDevWorktree;
     workspaceHints?: SoftwareDevWorkspaceHints;
+    releaseCleanupVerifier?: ReleaseCleanupVerifier;
   }) {
     this.repo = input.repo;
     this.kind = input.kind;
@@ -326,6 +348,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
     initializeMergeConflictMetrics(this.metrics);
     this.baseBranch = input.baseBranch ?? "main";
     this.workspaceHints = input.workspaceHints ?? {};
+    this.releaseCleanupVerifier = input.releaseCleanupVerifier ?? defaultReleaseCleanupVerifier;
   }
 
   private workspaceFor(input: DomainDriverContext): StagePreparation {
@@ -438,10 +461,10 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       expected_artifact_kind: "implementation_result",
     });
     validateWorkerOutput(this.kind, "implementation", implementation.final_response, this.metrics);
-    const artifact = parseImplementationArtifact(implementation.final_response, {
+    const artifact = attachTelemetry(parseImplementationArtifact(implementation.final_response, {
       issueNumber: input.issue.number,
       roleName: input.role.name,
-    });
+    }), implementation.telemetry);
     try {
       validateImplementationArtifactBinding(artifact, workspace.branch);
     } catch (error) {
@@ -483,10 +506,18 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       expected_artifact_kind: "release_result",
     });
     validateWorkerOutput(this.kind, "release", release.final_response, this.metrics);
-    const artifact = parseReleaseArtifact(release.final_response, {
+    const artifact = attachTelemetry(parseReleaseArtifact(release.final_response, {
       issueNumber: input.issue.number,
       roleName: input.role.name,
-    });
+    }), release.telemetry);
+    try {
+      await this.validateReleaseCleanupSideEffects(artifact);
+    } catch (error) {
+      if (error instanceof ArtifactValidationError) {
+        this.metrics.software_dev_malformed_artifacts_rejected += 1;
+      }
+      throw error;
+    }
     this.metrics.software_dev_driver_shell_fallbacks += release.shell_fallbacks;
     const releasePayload = objectRecord(artifact.release, "release");
     const issueUpdate = objectRecord(artifact.issue_update, "issue_update");
@@ -506,7 +537,40 @@ export class SoftwareDevDomainDriver implements DomainDriver {
     return undefined;
   }
 
+  private async validateReleaseCleanupSideEffects(artifact: Record<string, unknown>): Promise<void> {
+    if (artifact.status !== "completed") return;
+    const projectRoot = this.workspaceHints.projectRoot;
+    if (!projectRoot) return;
 
+    const releasePayload = objectRecord(artifact.release, "release");
+    const cleanup = objectRecord(releasePayload.worktree_cleanup, "release.worktree_cleanup");
+    const cleanupPath = stringFieldRequired(cleanup.path, "release.worktree_cleanup.path");
+    const resolvedCleanupPath = resolve(projectRoot, cleanupPath);
+    const managedWorktreesRoot = resolve(projectRoot, ".northstar", "runtime", "worktrees");
+    if (!isPathInside(managedWorktreesRoot, resolvedCleanupPath)) {
+      throw new ArtifactValidationError(
+        "ARTIFACT_FIELD_TYPE",
+        "release.worktree_cleanup.path",
+        "release worktree cleanup path must be inside the managed worktrees directory",
+      );
+    }
+
+    if (await this.releaseCleanupVerifier.pathExists(resolvedCleanupPath)) {
+      throw new ArtifactValidationError(
+        "ARTIFACT_MERGE_NOT_CONFIRMED",
+        "release.worktree_cleanup.removed",
+        `release worktree cleanup was reported removed but path still exists: ${redactSecrets(resolvedCleanupPath)}`,
+      );
+    }
+
+    if (await this.releaseCleanupVerifier.gitWorktreeListContainsPath(projectRoot, resolvedCleanupPath)) {
+      throw new ArtifactValidationError(
+        "ARTIFACT_MERGE_NOT_CONFIRMED",
+        "release.worktree_cleanup.removed",
+        `release worktree cleanup was reported removed but git worktree metadata still contains the path: ${redactSecrets(resolvedCleanupPath)}`,
+      );
+    }
+  }
 
   private async runAndValidateVerification(
     input: DomainDriverContext,
@@ -549,10 +613,10 @@ export class SoftwareDevDomainDriver implements DomainDriver {
     });
     try {
       validateWorkerOutput(this.kind, "verification", verification.final_response, this.metrics);
-      const artifact = parseVerificationArtifact(verification.final_response, {
+      const artifact = attachTelemetry(parseVerificationArtifact(verification.final_response, {
         issueNumber: input.issue.number,
         roleName: verificationRole.name,
-      });
+      }), verification.telemetry);
       validateVerifierArtifactIfBrowserRequired(input, artifact, this.metrics);
       this.metrics.software_dev_driver_shell_fallbacks += verification.shell_fallbacks;
       return artifact;
@@ -595,6 +659,7 @@ export function buildSoftwareDevPrompt(input: {
 
   const expectedArtifactFields = canonicalArtifactFields(input.expectedArtifactFields);
   const retryContext = retryContextInstructions(input);
+  const isReleaseStage = expectedArtifactFields.includes("release") || expectedArtifactFields.includes("issue_update");
   const rendered = template
     .replaceAll("{{issue_title}}", input.context.issue.title)
     .replaceAll("{{issue_body}}", input.context.issue.body)
@@ -613,9 +678,13 @@ export function buildSoftwareDevPrompt(input: {
     "Production execution constraints:",
     "- Do not leave long-running foreground commands running. Do not run `npm run dev` as a foreground command.",
     "- Use build, unit, coverage, or Playwright commands that terminate.",
+    "- For implementation-stage edits and verification commands, work from task.workspace.worktree_path_hint after the issue worktree exists. Do not run package test commands from task.workspace.project_root_path because the project root may contain .northstar runtime worktrees from other issues.",
+    "- In implementation_result commands_run and evidence, report commands executed against task.workspace.worktree_path_hint, not broad project-root commands that scan unrelated managed worktrees.",
     "- If a dev server is required for browser tests, rely on the Playwright webServer config or start and stop it within the same command.",
-    "- Do not merge pull requests from this worker stage.",
-    "- Do not close GitHub issues from this worker stage.",
+    ...(isReleaseStage ? [] : [
+      "- Do not merge pull requests from this worker stage.",
+      "- Do not close GitHub issues from this worker stage.",
+    ]),
     "- Do not change GitHub Project terminal fields from this worker stage.",
     "- Only Northstar's release stage may merge PRs or close issues. Treat acceptance criteria mentioning merged PRs or closed issues as release-stage responsibilities.",
     "- Before final response, stop any server process you started and summarize the terminating verification commands you ran.",
@@ -1117,6 +1186,10 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
       "- For status completed, release.local_sync is the required detached managed sync workspace state. A stale or unsynced project root must not make completed fail when release.local_sync is current.",
       "- For status completed, release.repo_root_sync.status must be synced, skipped, or failed_retryable. If status is skipped or failed_retryable, release.repo_root_sync.reason must explain why the project root was not synced.",
       "- For status completed, release.worktree_cleanup.removed must be true and release.worktree_cleanup.path must identify the removed issue worktree.",
+      "- Do not cd into task.workspace.worktree_path_hint during release cleanup; the release session must not have the issue worktree as its current working directory when it removes that same worktree.",
+      "- Remove the issue worktree from task.workspace.project_root_path, not from inside the issue worktree. Run exactly this shape: git -C task.workspace.project_root_path worktree remove --force task.workspace.worktree_path_hint, then git -C task.workspace.project_root_path worktree prune.",
+      "- After cleanup, verify task.workspace.worktree_path_hint no longer exists and git -C task.workspace.project_root_path worktree list --porcelain no longer contains it.",
+      "- For status completed, release.worktree_cleanup.path_exists_after must be false and release.worktree_cleanup.git_worktree_list_contains_path_after must be false. If either check is true, return failed_retryable instead of completed.",
       "- For status completed, issue_update.labels_to_remove must include stale lifecycle labels: northstar:ready, northstar:running, northstar:verifying, northstar:exception, northstar:release-pending, and northstar:releasing.",
       "- The release worker must merge the PR into the configured base branch, sync the detached managed local base workspace to the remote base branch, attempt best-effort project root sync, remove the issue worktree, and self-check these release fields before returning.",
       "Canonical release_result JSON example:",
@@ -1146,6 +1219,13 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
           worktree_cleanup: {
             path: issueWorktreePath,
             removed: true,
+            path_exists_after: false,
+            git_worktree_list_contains_path_after: false,
+            command_results: [
+              { command: "git worktree remove --force", exit_code: 0 },
+              { command: "git worktree prune", exit_code: 0 },
+              { command: "test ! -e worktree_path", exit_code: 0 },
+            ],
           },
         },
         issue_update: {
@@ -1181,6 +1261,55 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
   ];
 }
 
+const defaultReleaseCleanupVerifier: ReleaseCleanupVerifier = {
+  async pathExists(path: string): Promise<boolean> {
+    try {
+      await access(path);
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  async gitWorktreeListContainsPath(projectRoot: string, worktreePath: string): Promise<boolean> {
+    const result = await execFileResult("git", ["-C", projectRoot, "worktree", "list", "--porcelain"]);
+    if (result.exitCode !== 0) {
+      throw new ArtifactValidationError(
+        "ARTIFACT_MERGE_NOT_CONFIRMED",
+        "release.worktree_cleanup.removed",
+        `could not verify git worktree cleanup metadata: ${redactSecrets(result.stderr || result.stdout)}`,
+      );
+    }
+    return gitWorktreePorcelainContainsPath(result.stdout, worktreePath);
+  },
+};
+
+function execFileResult(command: string, args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  return new Promise((resolveResult) => {
+    execFile(command, args, { encoding: "utf8" }, (error, stdout, stderr) => {
+      const exitCode = typeof (error as { code?: unknown } | null)?.code === "number"
+        ? (error as { code: number }).code
+        : error ? 1 : 0;
+      resolveResult({ exitCode, stdout, stderr });
+    });
+  });
+}
+
+function gitWorktreePorcelainContainsPath(stdout: string, worktreePath: string): boolean {
+  const normalizedTarget = resolve(worktreePath);
+  return String(stdout)
+    .split(/\r?\n/)
+    .some((line) => line.startsWith("worktree ") && resolve(line.slice("worktree ".length)) === normalizedTarget);
+}
+
+function isPathInside(root: string, path: string): boolean {
+  const resolvedRoot = resolve(root);
+  const resolvedPath = resolve(path);
+  const relativePath = relative(resolvedRoot, resolvedPath);
+  return relativePath !== ""
+    && relativePath !== ".."
+    && !relativePath.startsWith(`..${sep}`)
+    && !isAbsolute(relativePath);
+}
 
 function prNumberFromRuntimeContext(runtimeContext: DomainDriverContext["runtimeContext"]): number | undefined {
   const pr = runtimeContext.pr;
