@@ -349,8 +349,101 @@ export function createProductionOrchestrator(options: {
       if (snapshot.lifecycle_state === "ready") {
         return { next_action: "ready_noop", issue: snapshot };
       }
-      const implementationStageName = currentStageName(snapshot, workflow);
-      const implementationRoleName = roleNameForStage(workflow, implementationStageName);
+      const activeStageName = currentStageName(snapshot, workflow);
+      const activeRoleName = roleNameForStage(workflow, activeStageName);
+      if (activeStageName === verificationStageName(workflow)) {
+        const verifierChild = snapshot.runtime_context_json.child_runs?.find((run) => run.role === activeRoleName);
+        if (!verifierChild) throw new Error(`Issue ${input.issueId} does not have a verifier child run`);
+        const pr = pullRequestForSnapshot(snapshot);
+        if (!pr) throw new Error(`Issue ${input.issueId} does not have PR metadata`);
+
+        let verifierArtifact;
+        if (options.domain.verifyPullRequest) {
+          try {
+            verifierArtifact = await withOwnerLeaseHeartbeat({
+              store: options.store,
+              host: options.host,
+              workflow,
+              issueId: input.issueId,
+              leaseId: snapshot.runtime_context_json.owner_lease?.lease_id,
+              now: options.now,
+              ttlSeconds: options.leaseTimeoutSeconds,
+              intervalSeconds: options.heartbeatIntervalSeconds,
+            }, () => options.domain.verifyPullRequest?.({
+              ...domainContext({
+                snapshot,
+                workflow,
+                stageName: activeStageName,
+                roleName: activeRoleName,
+                recordStreamSession: streamSessionRecorder({
+                  store: options.store,
+                  workflow,
+                  issueId: input.issueId,
+                  childRunId: verifierChild.child_run_id,
+                  now: options.now,
+                }),
+              }),
+              pullRequest: pr,
+            }));
+          } catch (error) {
+            snapshot = options.store.getIssue(input.issueId);
+            const rejected = agentArtifactRejectedResultOrThrow({
+              snapshot,
+              workflow,
+              error,
+              now: options.now(),
+              eventType: "verifier_artifact_rejected",
+            });
+            options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, rejected.history, rejected.snapshot);
+            await syncIssueProgress(options.observability, rejected.snapshot, options.now(), errorMessage(error));
+            await syncProjectProjection(options.observability, manual, options.store, rejected.snapshot, workflow, options.projectId, {
+              persistSyncedMarker: true,
+              persistRetryMarker: true,
+              now: options.now(),
+              progress: options.progress,
+            });
+            return { next_action: "verifier_artifact_rejected", issue: rejected.snapshot };
+          }
+        }
+        snapshot = options.store.getIssue(input.issueId);
+
+        const result = verifierArtifact
+          ? submitChildArtifactPayload({
+              snapshot,
+              workflow,
+              childRunId: verifierChild.child_run_id,
+              artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
+              artifact: verifierArtifact,
+              telemetry: undefined,
+              now: options.now(),
+            })
+          : submitVerifierArtifact({
+              snapshot,
+              workflow,
+              childRunId: verifierChild.child_run_id,
+              artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
+              roleName: activeRoleName,
+              artifactKind: workflow.roles[activeRoleName].artifact ?? "evidence_packet",
+              prNumber: pr.prNumber,
+              now: options.now(),
+            });
+        options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
+        await syncIssueProgress(options.observability, result.snapshot, options.now(), `Verification passed for PR #${pr.prNumber}`);
+        await syncPrProgress(options.observability, {
+          prNumber: pr.prNumber,
+          body: `Northstar verifier passed for ${input.issueId}`,
+          verifierEvidence: `Verifier artifact accepted for ${input.issueId}`,
+          commandsPassed: ["worker artifact recorded", "verifier artifact accepted"],
+          releaseReadiness: "Ready for release after verifier approval",
+        });
+        await syncProjectProjection(options.observability, manual, options.store, result.snapshot, workflow, options.projectId, {
+          progress: options.progress,
+        });
+        manual.manual_cli_verified_issues += result.snapshot.lifecycle_state === "verified" ? 1 : 0;
+        return result.snapshot;
+      }
+      const implementationStageName = activeStageName;
+      const implementationRoleName = activeRoleName;
       const implementationRole = workflow.roles[implementationRoleName];
       const implementationChild = snapshot.runtime_context_json.child_runs?.find((run) => run.role === implementationRoleName);
       if (!implementationChild) throw new Error(`Issue ${input.issueId} does not have an implementation child run`);
@@ -479,21 +572,21 @@ export function createProductionOrchestrator(options: {
       manual.manual_cli_branches_pushed += 1;
       manual.manual_cli_prs_created += 1;
 
-      const verificationStageName = currentStageName(snapshot, workflow);
-      const verificationRoleName = roleNameForStage(workflow, verificationStageName);
+      const dispatchedVerificationStageName = currentStageName(snapshot, workflow);
+      const verificationRoleName = roleNameForStage(workflow, dispatchedVerificationStageName);
       const verificationRole = workflow.roles[verificationRoleName];
       const dispatch = dispatchStageRoot({
         host: options.host,
         workflow,
         issueId: input.issueId,
-        stageName: verificationStageName,
-        leaseId: `lease-${verificationStageName}-${input.issueId}`,
+        stageName: dispatchedVerificationStageName,
+        leaseId: `lease-${dispatchedVerificationStageName}-${input.issueId}`,
         roleOverrides: options.roleOverrides,
       });
       result = claimAndStartStage({
         snapshot,
         workflow,
-        stageName: verificationStageName,
+        stageName: dispatchedVerificationStageName,
         leaseId: dispatch.childRun.lease_id,
         rootSessionId: dispatch.rootSessionId,
         childRunId: dispatch.childRun.child_run_id,
@@ -527,7 +620,7 @@ export function createProductionOrchestrator(options: {
             ...domainContext({
               snapshot,
               workflow,
-              stageName: verificationStageName,
+              stageName: dispatchedVerificationStageName,
               roleName: verificationRoleName,
               recordStreamSession: streamSessionRecorder({
                 store: options.store,
