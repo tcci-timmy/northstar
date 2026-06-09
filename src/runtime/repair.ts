@@ -92,25 +92,30 @@ export function releaseActiveRuntimeOwnership(
 
   next.lifecycle_state = nextLifecycle;
   if (nextLifecycle === "exception") {
-    const previousAttemptCount = repairAttemptCount(
+    const dedupeKey = exceptionDedupeKeyFromDetails(input.details);
+    const attempt = repairAttemptContext(
       next.runtime_context_json.exception,
       input.reasonCode,
       previousStage,
+      dedupeKey,
     );
-    next.runtime_context_json.exception = {
-      id: `exc_repair_${Date.parse(input.now) || 0}`,
-      state: "pending_reconcile",
-      source_lifecycle: previousLifecycle,
-      source_stage: previousStage,
-      category: "runtime_invariant",
-      severity: "retryable",
-      retryable: true,
-      summary: input.reasonCode,
-      attempt_count: previousAttemptCount + 1,
-      payload: input.details ?? {},
-      created_at: input.now,
-      last_reconciled_at: null,
-    };
+    if (!attempt.deduped) {
+      next.runtime_context_json.exception = {
+        id: `exc_repair_${Date.parse(input.now) || 0}`,
+        state: "pending_reconcile",
+        source_lifecycle: previousLifecycle,
+        source_stage: previousStage,
+        category: "runtime_invariant",
+        severity: "retryable",
+        retryable: true,
+        summary: input.reasonCode,
+        attempt_count: attempt.attempt_count,
+        ...(dedupeKey ? { dedupe_key: dedupeKey } : {}),
+        payload: input.details ?? {},
+        created_at: input.now,
+        last_reconciled_at: null,
+      };
+    }
   }
   if (nextLifecycle === "ready") {
     delete next.runtime_context_json.stage_cursor;
@@ -135,8 +140,15 @@ export function releaseActiveRuntimeOwnership(
   };
 }
 
-function repairAttemptCount(exception: unknown, reasonCode: string, previousStage: string | undefined): number {
-  if (typeof exception !== "object" || exception === null || Array.isArray(exception)) return 0;
+function repairAttemptContext(
+  exception: unknown,
+  reasonCode: string,
+  previousStage: string | undefined,
+  dedupeKey: string | undefined,
+): { attempt_count: number; deduped: boolean } {
+  if (typeof exception !== "object" || exception === null || Array.isArray(exception)) {
+    return { attempt_count: 1, deduped: false };
+  }
   const record = exception as Record<string, unknown>;
   if (
     record.state !== "pending_reconcile" ||
@@ -144,11 +156,22 @@ function repairAttemptCount(exception: unknown, reasonCode: string, previousStag
     record.summary !== reasonCode ||
     record.source_stage !== previousStage
   ) {
-    return 0;
+    return { attempt_count: 1, deduped: false };
   }
-  return typeof record.attempt_count === "number" && Number.isFinite(record.attempt_count)
+  const currentAttemptCount = typeof record.attempt_count === "number" && Number.isFinite(record.attempt_count)
     ? record.attempt_count
     : 0;
+  const existingDedupeKey = typeof record.dedupe_key === "string" ? record.dedupe_key : undefined;
+  if (dedupeKey && existingDedupeKey === dedupeKey) {
+    return { attempt_count: currentAttemptCount, deduped: true };
+  }
+  return { attempt_count: currentAttemptCount + 1, deduped: false };
+}
+
+function exceptionDedupeKeyFromDetails(details: Record<string, unknown> | undefined): string | undefined {
+  if (!details) return undefined;
+  const value = details.dedupe_key;
+  return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
 function lifecycleAfterOwnershipRelease(previousLifecycle: LifecycleState): LifecycleState {

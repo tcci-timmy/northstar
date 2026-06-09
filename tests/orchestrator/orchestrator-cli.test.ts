@@ -735,6 +735,112 @@ test("startIssue dispatches verifier when ready issue carries verification stage
   }
 });
 
+test("reconcileIssue verifies a ready-resumed verification stage without finalizing implementation", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-reconcile-verifier-cursor-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const domain = new VerificationOnlyDomainDriver();
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain,
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 307,
+      title: "Resume verifier reconcile",
+      body: "Verifier reconcile should use existing PR metadata",
+      sourceUrl: "https://github.test/issues/307",
+      labels: ["northstar:ready"],
+    });
+    const ready = store.getIssue("github:307");
+    store.appendHistoryBatchAndUpdateSnapshot("github:307", [], verifierReadySnapshot(ready, 307));
+
+    await orchestrator.startIssue({ issueId: "github:307" });
+    await orchestrator.reconcileIssue({ issueId: "github:307" });
+
+    const snapshot = store.getIssue("github:307");
+    const history = store.listHistory("github:307");
+
+    assert.equal(domain.finalizeCalls, 0);
+    assert.equal(domain.verifyCalls, 1);
+    assert.equal(snapshot.lifecycle_state, "verified");
+    assert.equal(history.some((entry) => entry.event_type === "worker_artifact_rejected"), false);
+    assert.equal(history.some((entry) =>
+      entry.event_type === "child_artifact_received" && entry.payload.artifact_kind === "verification_result"
+    ), true);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("reconcileIssue classifies verification-stage artifact errors as verifier rejections", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-orchestrator-verifier-reject-classification-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const domain = new RejectingVerifierDomainDriver();
+  try {
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new FakeHostAdapter(),
+      domain,
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-05-30T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.intakeIssue({
+      issueNumber: 308,
+      title: "Verifier reject classification",
+      body: "Verifier contract errors should not look like implementation worker rejects",
+      sourceUrl: "https://github.test/issues/308",
+      labels: ["northstar:ready"],
+    });
+    const ready = store.getIssue("github:308");
+    store.appendHistoryBatchAndUpdateSnapshot("github:308", [], verifierReadySnapshot(ready, 308));
+
+    await orchestrator.startIssue({ issueId: "github:308" });
+    await orchestrator.reconcileIssue({ issueId: "github:308" });
+
+    const snapshot = store.getIssue("github:308");
+    const history = store.listHistory("github:308");
+    const adminAction = history.find((entry) => entry.event_type === "admin_action");
+
+    assert.equal(domain.finalizeCalls, 0);
+    assert.equal(domain.verifyCalls, 1);
+    assert.equal(snapshot.lifecycle_state, "exception");
+    assert.equal(adminAction?.payload.reason_code, "artifact_rejected_retryable");
+    assert.equal(history.some((entry) => entry.event_type === "verifier_artifact_rejected"), true);
+    assert.equal(history.some((entry) => entry.event_type === "worker_artifact_rejected"), false);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+function verifierReadySnapshot(snapshot: ReturnType<SqliteControlPlaneStore["getIssue"]>, issueNumber: number) {
+  return {
+    ...snapshot,
+    runtime_context_json: {
+      ...snapshot.runtime_context_json,
+      stage_cursor: "verification",
+      branch: `northstar/${issueNumber}`,
+      pr: {
+        prNumber: issueNumber + 1000,
+        prUrl: `https://github.test/pull/${issueNumber + 1000}`,
+        branch: `northstar/${issueNumber}`,
+        commitSha: `pr-head-${issueNumber}`,
+        headCommit: `pr-head-${issueNumber}`,
+      },
+    },
+  };
+}
+
 class CapturingDomainDriver implements DomainDriver {
   prepareInput?: Parameters<DomainDriver["prepareStage"]>[0];
 
@@ -797,6 +903,49 @@ class VerifyingDomainDriver extends FakeDomainDriver {
       },
       release_recommendation: "ready_for_release",
     };
+  }
+}
+
+class VerificationOnlyDomainDriver extends FakeDomainDriver {
+  finalizeCalls = 0;
+  verifyCalls = 0;
+
+  async finalizeWorkerArtifact(): Promise<PullRequestResult> {
+    this.finalizeCalls += 1;
+    throw new Error("implementation finalizer must not run for verification stage reconcile");
+  }
+
+  async verifyPullRequest(input: Parameters<NonNullable<DomainDriver["verifyPullRequest"]>>[0]): Promise<Record<string, unknown>> {
+    this.verifyCalls += 1;
+    return {
+      schema_version: "1.0",
+      artifact_kind: "verification_result",
+      status: "pass",
+      retryable: false,
+      issue_number: input.issue.number,
+      role: "verifier_agent",
+      observed_at: "2026-05-30T00:00:00.000Z",
+      summary: "verification passed from resumed verification stage",
+      review: { requirements_passed: true, code_review_passed: true },
+      functional_review: { required: false, status: "pass" },
+      browser_evidence: { required: false, ran: false },
+      workspace_evidence: {
+        path_checked: ".northstar/runtime/worktrees/issue-307",
+        expected_branch: input.pullRequest.branch,
+        observed_branch: input.pullRequest.branch,
+        expected_head_sha: input.pullRequest.commitSha,
+        observed_head_sha: input.pullRequest.commitSha,
+        matches_expected: true,
+      },
+      release_recommendation: "ready_for_release",
+    };
+  }
+}
+
+class RejectingVerifierDomainDriver extends VerificationOnlyDomainDriver {
+  async verifyPullRequest(): Promise<Record<string, unknown>> {
+    this.verifyCalls += 1;
+    throw new Error("agent result role must be verifier_agent");
   }
 }
 
