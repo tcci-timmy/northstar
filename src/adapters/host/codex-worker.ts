@@ -8,7 +8,7 @@ import type {
 import { buildCapabilityReport } from "./capabilities.ts";
 import { applyRoleSkillsToPrompt } from "./skill-loader.ts";
 import { codexLoader } from "./sdk-loaders.ts";
-import { resolveWorkspaceDirectory } from "./workspace-directory.ts";
+import { resolveWorkerRunContext, withExecutionTimeout } from "./worker-execution.ts";
 
 export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
   private readonly loader: () => Promise<unknown>;
@@ -29,24 +29,38 @@ export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
   }
 
   async runImplementation(input: SoftwareDevWorkerInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("implement", input, this.implementationTimeoutMs, await resolveWorkspaceDirectory(input.worktree_path, this.workingDirectory));
+    return await this.run("implement", input, await resolveWorkerRunContext({
+      input,
+      fallbackTimeoutMs: this.implementationTimeoutMs,
+      defaultWorkingDirectory: this.workingDirectory,
+      useWorktreePath: true,
+    }));
   }
 
   async runVerification(input: SoftwareDevVerificationInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("verify", input, this.verificationTimeoutMs, await resolveWorkspaceDirectory(input.worktree_path, this.workingDirectory));
+    return await this.run("verify", input, await resolveWorkerRunContext({
+      input,
+      fallbackTimeoutMs: this.verificationTimeoutMs,
+      defaultWorkingDirectory: this.workingDirectory,
+      useWorktreePath: true,
+    }));
   }
 
   async runRelease(input: SoftwareDevReleaseInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("release", input, this.verificationTimeoutMs, this.workingDirectory);
+    return await this.run("release", input, await resolveWorkerRunContext({
+      input,
+      fallbackTimeoutMs: this.verificationTimeoutMs,
+      defaultWorkingDirectory: this.workingDirectory,
+      useWorktreePath: false,
+    }));
   }
 
   private async run(
     role: "implement" | "verify" | "release",
     input: SoftwareDevWorkerInput | SoftwareDevVerificationInput | SoftwareDevReleaseInput,
-    fallbackTimeoutMs: number,
-    workingDirectory = this.workingDirectory,
+    runContext: { timeoutMs: number; workingDirectory: string },
   ): Promise<SoftwareDevWorkerResult> {
-    const timeoutMs = input.timeout_ms ?? fallbackTimeoutMs;
+    const { timeoutMs, workingDirectory } = runContext;
     const startedAt = Date.now();
     const skillLoad = applyRoleSkillsToPrompt(input.prompt, input.role?.load_skills);
     const sdk = await this.loader();
@@ -68,11 +82,11 @@ export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
       approvalPolicy: "never",
       modelReasoningEffort: "low",
     });
-    const turn = await withTimeout(
-      runCodexTurn(root, skillLoad.prompt, role, input.on_stream_session_started),
+    const turn = await withExecutionTimeout({
+      operation: runCodexTurn(root, skillLoad.prompt, role, input.on_stream_session_started),
       timeoutMs,
-      `CODEX_CREDENTIAL_MISSING: Codex ${role} worker timed out or could not authenticate`,
-    );
+      timeoutMessage: `CODEX_CREDENTIAL_MISSING: Codex ${role} worker timed out or could not authenticate`,
+    });
     return {
       root_session_id: turn.threadId,
       child_run_id: `${turn.threadId}:${role}`,
@@ -185,16 +199,3 @@ function requireNonEmptyString(value: unknown, message: string): string {
   return text;
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}

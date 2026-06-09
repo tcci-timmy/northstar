@@ -1,7 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { execFile } from "node:child_process";
-import { access } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { resolve } from "node:path";
 
 import { commandSpec, type CommandSpec } from "../adapters/platform/process.ts";
 import {
@@ -32,6 +30,11 @@ import type {
   ExternalCompletionResult,
   VerifyPullRequestInput,
 } from "./domain-driver.ts";
+import {
+  defaultReleaseCleanupVerifier,
+  validateReleaseCleanupSideEffects,
+  type ReleaseCleanupVerifier,
+} from "./software-dev-release-safety.ts";
 
 export interface SoftwareDevMetrics {
   software_dev_branch_reuse_cases: number;
@@ -52,11 +55,6 @@ export interface SoftwareDevMetrics {
 export interface SoftwareDevWorkspaceHints {
   projectRoot?: string;
   syncWorktreeDir?: string;
-}
-
-export interface ReleaseCleanupVerifier {
-  pathExists(path: string): Promise<boolean>;
-  gitWorktreeListContainsPath(projectRoot: string, worktreePath: string): Promise<boolean>;
 }
 
 export interface SoftwareDevWorker {
@@ -512,7 +510,11 @@ export class SoftwareDevDomainDriver implements DomainDriver {
       roleName: input.role.name,
     }), release.telemetry);
     try {
-      await this.validateReleaseCleanupSideEffects(artifact);
+      await validateReleaseCleanupSideEffects({
+        artifact,
+        projectRoot: this.workspaceHints.projectRoot,
+        releaseCleanupVerifier: this.releaseCleanupVerifier,
+      });
     } catch (error) {
       if (error instanceof ArtifactValidationError) {
         this.metrics.software_dev_malformed_artifacts_rejected += 1;
@@ -536,41 +538,6 @@ export class SoftwareDevDomainDriver implements DomainDriver {
   }
   async reconcileExternalCompletion(_input: DomainDriverContext): Promise<ExternalCompletionResult | undefined> {
     return undefined;
-  }
-
-  private async validateReleaseCleanupSideEffects(artifact: Record<string, unknown>): Promise<void> {
-    if (artifact.status !== "completed") return;
-    const projectRoot = this.workspaceHints.projectRoot;
-    if (!projectRoot) return;
-
-    const releasePayload = objectRecord(artifact.release, "release");
-    const cleanup = objectRecord(releasePayload.worktree_cleanup, "release.worktree_cleanup");
-    const cleanupPath = stringFieldRequired(cleanup.path, "release.worktree_cleanup.path");
-    const resolvedCleanupPath = resolve(projectRoot, cleanupPath);
-    const managedWorktreesRoot = resolve(projectRoot, ".northstar", "runtime", "worktrees");
-    if (!isPathInside(managedWorktreesRoot, resolvedCleanupPath)) {
-      throw new ArtifactValidationError(
-        "ARTIFACT_FIELD_TYPE",
-        "release.worktree_cleanup.path",
-        "release worktree cleanup path must be inside the managed worktrees directory",
-      );
-    }
-
-    if (await this.releaseCleanupVerifier.pathExists(resolvedCleanupPath)) {
-      throw new ArtifactValidationError(
-        "ARTIFACT_MERGE_NOT_CONFIRMED",
-        "release.worktree_cleanup.removed",
-        `release worktree cleanup was reported removed but path still exists: ${redactSecrets(resolvedCleanupPath)}`,
-      );
-    }
-
-    if (await this.releaseCleanupVerifier.gitWorktreeListContainsPath(projectRoot, resolvedCleanupPath)) {
-      throw new ArtifactValidationError(
-        "ARTIFACT_MERGE_NOT_CONFIRMED",
-        "release.worktree_cleanup.removed",
-        `release worktree cleanup was reported removed but git worktree metadata still contains the path: ${redactSecrets(resolvedCleanupPath)}`,
-      );
-    }
   }
 
   private async runAndValidateVerification(
@@ -1304,56 +1271,6 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
     "- Before returning, self-check that no raw logs, transcripts, browser traces, terminal logs, full logs, or secrets are included.",
     `- Required fields: ${expectedArtifactFields.join(", ")}.`,
   ];
-}
-
-const defaultReleaseCleanupVerifier: ReleaseCleanupVerifier = {
-  async pathExists(path: string): Promise<boolean> {
-    try {
-      await access(path);
-      return true;
-    } catch {
-      return false;
-    }
-  },
-  async gitWorktreeListContainsPath(projectRoot: string, worktreePath: string): Promise<boolean> {
-    const result = await execFileResult("git", ["-C", projectRoot, "worktree", "list", "--porcelain"]);
-    if (result.exitCode !== 0) {
-      throw new ArtifactValidationError(
-        "ARTIFACT_MERGE_NOT_CONFIRMED",
-        "release.worktree_cleanup.removed",
-        `could not verify git worktree cleanup metadata: ${redactSecrets(result.stderr || result.stdout)}`,
-      );
-    }
-    return gitWorktreePorcelainContainsPath(result.stdout, worktreePath);
-  },
-};
-
-function execFileResult(command: string, args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-  return new Promise((resolveResult) => {
-    execFile(command, args, { encoding: "utf8" }, (error, stdout, stderr) => {
-      const exitCode = typeof (error as { code?: unknown } | null)?.code === "number"
-        ? (error as { code: number }).code
-        : error ? 1 : 0;
-      resolveResult({ exitCode, stdout, stderr });
-    });
-  });
-}
-
-function gitWorktreePorcelainContainsPath(stdout: string, worktreePath: string): boolean {
-  const normalizedTarget = resolve(worktreePath);
-  return String(stdout)
-    .split(/\r?\n/)
-    .some((line) => line.startsWith("worktree ") && resolve(line.slice("worktree ".length)) === normalizedTarget);
-}
-
-function isPathInside(root: string, path: string): boolean {
-  const resolvedRoot = resolve(root);
-  const resolvedPath = resolve(path);
-  const relativePath = relative(resolvedRoot, resolvedPath);
-  return relativePath !== ""
-    && relativePath !== ".."
-    && !relativePath.startsWith(`..${sep}`)
-    && !isAbsolute(relativePath);
 }
 
 function prNumberFromRuntimeContext(runtimeContext: DomainDriverContext["runtimeContext"]): number | undefined {

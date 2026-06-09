@@ -1,5 +1,6 @@
 import type { HistoryEntry, IssueSnapshot, LifecycleState } from "../types/control-plane.ts";
-import { activeLifecycleStates, inspectInvariantViolations, normalizeTerminalRuntime } from "./state-machine.ts";
+import { isActiveLifecycleState } from "./lifecycle-policy.ts";
+import { inspectInvariantViolations, normalizeTerminalRuntime } from "./state-machine.ts";
 import type { WorkflowDefinition } from "../types/workflow.ts";
 
 export function repairSnapshot(
@@ -33,7 +34,7 @@ export function repairSnapshot(
   }
 
   const violations = inspectInvariantViolations(next, now);
-  if (violations.length > 0 && activeLifecycleStates.includes(next.lifecycle_state)) {
+  if (violations.length > 0 && isActiveLifecycleState(next.lifecycle_state)) {
     const released = releaseActiveRuntimeOwnership(next, workflow, {
       now,
       reasonCode: "active_issue_invalid_owner_lease",
@@ -174,7 +175,7 @@ function exceptionDedupeKeyFromDetails(details: Record<string, unknown> | undefi
 }
 
 function lifecycleAfterOwnershipRelease(previousLifecycle: LifecycleState): LifecycleState {
-  if (["claimed", "running", "verifying", "releasing"].includes(previousLifecycle)) {
+  if (isActiveLifecycleState(previousLifecycle)) {
     return "exception";
   }
   return "ready";

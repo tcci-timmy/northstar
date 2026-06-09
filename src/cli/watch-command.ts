@@ -5,6 +5,7 @@ import type { RuntimeConfig } from "../config/schema.ts";
 import type { GitHubReadyIssue } from "../adapters/github/issues.ts";
 import { createProductionOrchestratorFromDefaultFactory } from "../orchestrator/production-factory.ts";
 import type { ProductionProgressReporter } from "../orchestrator/cycle.ts";
+import { defaultNextActionForLifecycle, defaultStageForLifecycle } from "../runtime/lifecycle-policy.ts";
 import { SqliteControlPlaneStore } from "../runtime/store.ts";
 import type { HistoryEntry, IssueSnapshot } from "../types/control-plane.ts";
 import { createWatchLogFormatter, type WatchColorMode, type WatchIssueSummary, type WatchLogFormat } from "../runtime/watch-logger.ts";
@@ -329,10 +330,7 @@ function stageStartAt(history: HistoryEntry[], stage: string | undefined): strin
 
 function currentStage(snapshot: IssueSnapshot): string | undefined {
   if (typeof snapshot.runtime_context_json.stage_cursor === "string") return snapshot.runtime_context_json.stage_cursor;
-  if (snapshot.lifecycle_state === "running") return "implementation";
-  if (snapshot.lifecycle_state === "verifying" || snapshot.lifecycle_state === "verified") return "verification";
-  if (snapshot.lifecycle_state === "release_pending" || snapshot.lifecycle_state === "releasing") return "release";
-  return undefined;
+  return defaultStageForLifecycle(snapshot.lifecycle_state);
 }
 
 function latestChildRun(snapshot: IssueSnapshot) {
@@ -352,16 +350,7 @@ function issueNumberFromSnapshot(snapshot: IssueSnapshot): number {
 }
 
 function nextAction(lifecycle: string): string {
-  if (lifecycle === "ready") return "queued";
-  if (lifecycle === "running") return "wait artifact";
-  if (lifecycle === "verifying") return "wait verifier";
-  if (lifecycle === "verified") return "wait release";
-  if (lifecycle === "release_pending") return "await approval";
-  if (lifecycle === "releasing") return "wait release";
-  if (lifecycle === "exception") return "reconcile";
-  if (lifecycle === "quarantined") return "operator";
-  if (lifecycle === "completed") return "done";
-  return "inspect";
+  return defaultNextActionForLifecycle(lifecycle);
 }
 
 function durationLabel(from: string | undefined, to: string): string | undefined {

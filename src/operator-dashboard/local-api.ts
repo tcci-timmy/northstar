@@ -4,8 +4,8 @@ import type { ReconcileIssueResult } from "../orchestrator/cycle.ts";
 import { normalizeRuntimePath } from "../adapters/platform/paths.ts";
 import { CLI_COMMANDS } from "../cli/northstar.ts";
 import { createProductionOrchestratorFromDefaultFactory } from "../orchestrator/production-factory.ts";
+import { isActiveLifecycleState } from "../runtime/lifecycle-policy.ts";
 import { SqliteControlPlaneStore } from "../runtime/store.ts";
-import type { LifecycleState } from "../types/control-plane.ts";
 import type {
   NorthstarBoard,
   NorthstarIssueDetail,
@@ -47,8 +47,6 @@ const allowedOperatorActions = new Set<OperatorActionName>([
   "resume",
   "inspect",
 ]);
-
-const activeLifecycleStates = new Set<LifecycleState>(["claimed", "running", "verifying", "releasing"]);
 
 export function createNorthstarLocalApi(input: { configPath: string; now?: () => string }): NorthstarLocalApi {
   const now = input.now ?? (() => new Date().toISOString());
@@ -102,7 +100,7 @@ export function createNorthstarLocalApi(input: { configPath: string; now?: () =>
         hasConfig: true,
         hostAdapter: config.runtime.hostAdapter,
         issueCount: cards.length,
-        activeIssueCount: cards.filter((card) => activeLifecycleStates.has(card.lifecycle)).length,
+        activeIssueCount: cards.filter((card) => isActiveLifecycleState(card.lifecycle)).length,
         hasRetryableFailures: cards.some((card) => card.nextRecommendedAction === "retry-sync" || card.projectionFailure),
         planIssuesCliAvailable: CLI_COMMANDS.includes("plan-issues"),
       });

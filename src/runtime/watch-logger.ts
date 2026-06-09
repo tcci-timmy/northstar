@@ -1,3 +1,5 @@
+import { defaultNextActionForLifecycle, defaultStageForLifecycle } from "./lifecycle-policy.ts";
+
 const secretPatterns = [
   /authorization:\s*bearer/i,
   /gho_[A-Za-z0-9_]+/,
@@ -215,24 +217,11 @@ function isNoisyEvent(event: Record<string, unknown>): boolean {
 }
 
 function nextActionForLifecycle(lifecycle: string): string {
-  if (lifecycle === "ready") return "queued";
-  if (lifecycle === "running") return "wait artifact";
-  if (lifecycle === "verifying") return "wait verifier";
-  if (lifecycle === "verified") return "wait release";
-  if (lifecycle === "release_pending") return "await approval";
-  if (lifecycle === "releasing") return "wait release";
-  if (lifecycle === "exception") return "reconcile";
-  if (lifecycle === "quarantined") return "operator";
-  if (lifecycle === "completed") return "done";
-  if (lifecycle === "failed" || lifecycle === "cancelled") return "terminal";
-  return "inspect";
+  return defaultNextActionForLifecycle(lifecycle);
 }
 
 function stageForLifecycle(lifecycle: string): string {
-  if (lifecycle === "running") return "implementation";
-  if (lifecycle === "verifying" || lifecycle === "verified") return "verification";
-  if (lifecycle === "release_pending" || lifecycle === "releasing") return "release";
-  return "-";
+  return defaultStageForLifecycle(lifecycle) ?? "-";
 }
 
 function colorizeState(state: string, enabled: boolean): string {

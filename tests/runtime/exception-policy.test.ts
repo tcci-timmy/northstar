@@ -148,15 +148,14 @@ const workflow: WorkflowDefinition = {
         on_exhausted: { type: "quarantine" },
       },
       {
-        name: "verifier_artifact_rejected_returns_to_implementation",
+        name: "verifier_artifact_rejected_retries_verifier",
         match: {
           category: "runtime_invariant",
           summary: "artifact_rejected_retryable",
+          source_stage: "verification",
         },
         action: {
-          type: "return_to_stage",
-          target_stage: "implementation",
-          carry_forward: ["error"],
+          type: "retry_same_stage",
         },
         on_exhausted: { type: "quarantine" },
       },
@@ -454,7 +453,7 @@ test("exception resolver retries worker artifact rejection from implementation a
   assert.equal(result.history.at(-1)?.payload.rule, "worker_artifact_rejected_retries_implementation");
 });
 
-test("exception resolver returns verifier artifact rejection to implementation with carry-forward", () => {
+test("exception resolver retries verifier artifact rejection on verification stage", () => {
   const snapshot = newIssueSnapshot("github:8f", {
     lifecycle_state: "exception",
     runtime_context_json: {
@@ -481,12 +480,10 @@ test("exception resolver returns verifier artifact rejection to implementation w
   });
 
   assert.equal(result.snapshot.lifecycle_state, "ready");
-  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "verification");
   assert.equal(result.snapshot.runtime_context_json.child_runs?.length ?? 0, 0);
-  assert.deepEqual(result.snapshot.runtime_context_json.exception_carry_forward, {
-    error: "agent result artifact_kind must be verification_result",
-  });
-  assert.equal(result.history.at(-1)?.payload.rule, "verifier_artifact_rejected_returns_to_implementation");
+  assert.equal(result.snapshot.runtime_context_json.exception_carry_forward, undefined);
+  assert.equal(result.history.at(-1)?.payload.rule, "verifier_artifact_rejected_retries_verifier");
 });
 
 test("exception resolver retries release artifact rejection from release", () => {
