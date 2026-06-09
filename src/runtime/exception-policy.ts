@@ -26,8 +26,7 @@ export function resolveExceptionPolicy(
   }
 
   const exception = exceptionRecord(next);
-  const rule = verifierReleaseOwnedFailureRule(exception, workflow)
-    ?? firstMatchingRule(workflow.exception_policy?.rules ?? [], exception);
+  const rule = firstMatchingRule(workflow.exception_policy?.rules ?? [], exception);
   const baseAction = rule?.action ?? workflow.exception_policy?.default.action ?? { type: "quarantine" as const };
   const attemptCount = numberValue(exception.attempt_count);
   const exhausted = attemptCount >= options.maxRecoveryAttempts;
@@ -67,7 +66,14 @@ function firstMatchingRule(
   exception: Record<string, unknown>,
 ): ExceptionPolicyRuleDefinition | undefined {
   return rules.find((rule) =>
-    Object.entries(rule.match).every(([field, expected]) => exception[field] === expected));
+    Object.entries(rule.match).every(([field, expected]) => exceptionMatchFieldValue(exception, field) === expected));
+}
+
+function exceptionMatchFieldValue(exception: Record<string, unknown>, field: string): unknown {
+  if (field === "failure_owner") {
+    return objectValue(exception.payload).failure_owner;
+  }
+  return exception[field];
 }
 
 function applyAction(
@@ -123,34 +129,6 @@ function applyAction(
     }
     snapshot.runtime_context_json.exception_carry_forward = carry;
   }
-}
-
-function verifierReleaseOwnedFailureRule(
-  exception: Record<string, unknown>,
-  workflow: WorkflowDefinition,
-): ExceptionPolicyRuleDefinition | undefined {
-  const payload = objectValue(exception.payload);
-  const releaseStage = Object.entries(workflow.stages)
-    .find(([, stage]) => stage.lifecycle_state === "releasing" || stage.lifecycle_state === "release_pending")?.[0];
-  if (
-    releaseStage &&
-    exception.source_stage === "verification" &&
-    exception.artifact_kind === "verification_result" &&
-    exception.status === "failed_retryable" &&
-    payload.failure_owner === "release"
-  ) {
-    return {
-      name: "verification_release_owned_failure_routes_to_release",
-      match: {},
-      action: {
-        type: "return_to_stage",
-        target_stage: releaseStage,
-        carry_forward: ["feedback_for_release"],
-      },
-      on_exhausted: { type: "quarantine" },
-    };
-  }
-  return undefined;
 }
 
 function isRuntimeInvariantRetry(

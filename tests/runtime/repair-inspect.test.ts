@@ -74,6 +74,42 @@ test("runtime ownership release removes empty blocked list", () => {
   assert.equal(released.snapshot.runtime_context_json.blocked_by, undefined);
 });
 
+test("runtime ownership release keeps exception attempt count stable for duplicate dedupe key", () => {
+  const released = releaseActiveRuntimeOwnership(newIssueSnapshot("repair-dedupe-1", {
+    lifecycle_state: "releasing",
+    current_session_id: "root-release",
+    owner_lease: {
+      ...lease,
+      lease_id: "lease-release",
+      root_session_id: "root-release",
+      role: "release_worker",
+    },
+    stage_cursor: "release",
+    runtime_context_json: {
+      exception: {
+        id: "exc-existing",
+        state: "pending_reconcile",
+        category: "runtime_invariant",
+        summary: "worker_artifact_rejected_retryable",
+        source_stage: "release",
+        attempt_count: 3,
+        dedupe_key: "github:1:release:worker_artifact_rejected:oops",
+      },
+    },
+  }), workflow, {
+    now,
+    reasonCode: "worker_artifact_rejected_retryable",
+    details: {
+      error: "oops",
+      dedupe_key: "github:1:release:worker_artifact_rejected:oops",
+    },
+  });
+
+  assert.equal(released.snapshot.lifecycle_state, "exception");
+  assert.equal(released.snapshot.runtime_context_json.exception?.attempt_count, 3);
+  assert.equal(released.snapshot.runtime_context_json.exception?.id, "exc-existing");
+});
+
 test("repair clears terminal stale session projections", () => {
   const repaired = repairSnapshot(newIssueSnapshot("repair-2", {
     lifecycle_state: "completed",

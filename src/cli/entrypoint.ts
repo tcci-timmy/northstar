@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { createProductionOrchestratorFromDefaultFactory } from "../orchestrator/production-factory.ts";
+import type { ReconcileIssueResult } from "../orchestrator/cycle.ts";
 import type { GitHubReadyIssue } from "../adapters/github/issues.ts";
 import type { BuiltCliCommand } from "./northstar.ts";
 import { buildCliCommand, formatNorthstarHelp, formatNorthstarVersion, formatNorthstarWatchHelp, optionValue, requireOption } from "./northstar.ts";
@@ -9,7 +10,7 @@ import { runWatchCommand } from "./watch-command.ts";
 export interface ManualOrchestratorCommandTarget {
   intakeIssue(input: { issueNumber: number; title: string; body: string; sourceUrl: string; labels: string[] }): Promise<unknown>;
   startIssue(input: { issueId: string }): Promise<unknown>;
-  reconcileIssue(input: { issueId: string }): Promise<unknown>;
+  reconcileIssue(input: { issueId: string }): Promise<ReconcileIssueResult>;
   releaseIssue(input: { issueId: string; autoRelease: boolean }): Promise<unknown>;
   repairRuntime(input: { issueId?: string }): Promise<unknown>;
   quarantineIssue(input: { issueId: string; reason: string }): Promise<unknown>;

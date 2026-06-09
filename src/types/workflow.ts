@@ -23,6 +23,7 @@ const exceptionMatchFields = new Set([
   "severity",
   "retryable",
   "summary",
+  "failure_owner",
 ]);
 
 const exceptionActionTypes = new Set([
@@ -93,7 +94,8 @@ export type ExceptionMatchField =
   | "category"
   | "severity"
   | "retryable"
-  | "summary";
+  | "summary"
+  | "failure_owner";
 
 export type ExceptionActionType =
   | "retry_same_stage"

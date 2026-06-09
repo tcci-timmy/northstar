@@ -9,6 +9,7 @@ import {
   buildSoftwareDevAgentTask,
   parseSoftwareDevAgentResult,
   type SoftwareDevAgentTaskInput,
+  type SoftwareDevArtifactKind,
 } from "./software-dev-contract.ts";
 import type { HostCapabilityReport } from "../adapters/host/capabilities.ts";
 import { ArtifactValidationError, validateArtifactPayload } from "../runtime/artifacts.ts";
@@ -755,13 +756,57 @@ function buildSoftwareDevAgentStagePrompt(task: SoftwareDevAgentTaskInput["task_
   };
 }): string {
   const retryContext = retryContextInstructions(input);
+  const artifactKind = task.expected_output.artifact_kind;
+  const executionGuardrails = stageExecutionGuardrails(artifactKind);
+  const requiredSkills = roleSkillRequirements(input.context.role.definition);
   return [
     buildSoftwareDevAgentPrompt(task),
     "",
     ...retryContext,
     ...(retryContext.length > 0 ? [""] : []),
-    ...artifactContractInstructions(input.expectedArtifactFields, input),
+    "Host skill loading contract:",
+    "- Host adapter should load and apply workflow role.load_skills before executing this task prompt.",
+    `- Required skill names for this role: ${requiredSkills.length > 0 ? requiredSkills.join(", ") : "(none)"}.`,
+    "- Host capability report must mark load_skills unsupported when a required skill cannot be loaded.",
+    "",
+    "Execution guardrails:",
+    ...executionGuardrails.map((line) => `- ${line}`),
   ].join("\n");
+}
+
+function stageExecutionGuardrails(artifactKind: SoftwareDevArtifactKind): string[] {
+  const shared = [
+    "Do not leave long-running foreground commands running (for example npm run dev).",
+    "Use terminating build/test/coverage/browser checks.",
+    "No raw logs, transcripts, browser traces, terminal logs, full logs, or secrets in the final artifact.",
+  ];
+
+  if (artifactKind === "release_result") {
+    return [
+      ...shared,
+      "Only release stage may merge PRs or close issues.",
+      "Do not change GitHub Project terminal fields from this worker stage.",
+    ];
+  }
+
+  return [
+    ...shared,
+    "Run implementation/verification commands from task.workspace.worktree_path_hint, not task.workspace.project_root_path.",
+    "Do not merge pull requests from this worker stage.",
+    "Do not close GitHub issues from this worker stage.",
+    "Do not change GitHub Project terminal fields from this worker stage.",
+  ];
+}
+
+function roleSkillRequirements(role: RoleDefinition): string[] {
+  const unique = new Set<string>();
+  for (const value of role.load_skills) {
+    if (typeof value !== "string") continue;
+    const name = value.trim();
+    if (!name) continue;
+    unique.add(name);
+  }
+  return [...unique];
 }
 
 function releaseArtifactMetadata(input: ReleaseVerifiedItemInput): {

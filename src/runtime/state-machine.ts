@@ -122,6 +122,7 @@ export type RuntimeEvent =
       source_child_run_id?: string;
       artifact_kind?: string;
       status?: string;
+      dedupe_key?: string;
       payload?: Record<string, unknown>;
     }
   | { type: "resume_quarantined"; lease?: OwnerLease; host_liveness?: "live" | "missing" | "unknown" }
@@ -489,16 +490,24 @@ function applyChildArtifact(
           reason: error.code,
           path: error.path,
         }));
+        const artifactKind = event.artifact_kind ?? stringValueForException(event.payload?.artifact_kind);
+        const exceptionStatus = stringValueForException(event.payload?.status) ?? event.status;
+        const exceptionSummary = `${error.code} at ${error.path}`;
         raiseException(result, workflow, {
           type: "exception_raised",
           at: event.at,
           category: "artifact_validation",
           severity: "retryable",
           retryable: true,
-          summary: `${error.code} at ${error.path}`,
+          summary: exceptionSummary,
           source_child_run_id: event.child_run_id,
-          artifact_kind: event.artifact_kind ?? stringValueForException(event.payload?.artifact_kind),
-          status: stringValueForException(event.payload?.status) ?? event.status,
+          artifact_kind: artifactKind,
+          status: exceptionStatus,
+          dedupe_key: childArtifactExceptionDedupeKey(event, {
+            status: exceptionStatus,
+            summary: exceptionSummary,
+            artifact_kind: artifactKind,
+          }),
           payload: {
             reason: error.code,
             path: error.path,
@@ -523,16 +532,24 @@ function applyChildArtifact(
   }
 
   if (event.status === "blocked" || event.status === "failed_retryable" || event.status === "failed_terminal") {
+    const artifactKind = event.artifact_kind ?? stringValueForException(event.payload?.artifact_kind);
+    const exceptionStatus = stringValueForException(event.payload?.status) ?? event.status;
+    const exceptionSummary = event.summary ?? `${event.status} child artifact`;
     raiseException(result, workflow, {
       type: "exception_raised",
       at: event.at,
       category: "agent_reported_failure",
       severity: event.status === "blocked" ? "blocked" : event.status === "failed_terminal" ? "terminal" : "retryable",
       retryable: event.status !== "failed_terminal",
-      summary: event.summary ?? `${event.status} child artifact`,
+      summary: exceptionSummary,
       source_child_run_id: event.child_run_id,
-      artifact_kind: event.artifact_kind ?? stringValueForException(event.payload?.artifact_kind),
-      status: stringValueForException(event.payload?.status) ?? event.status,
+      artifact_kind: artifactKind,
+      status: exceptionStatus,
+      dedupe_key: childArtifactExceptionDedupeKey(event, {
+        status: exceptionStatus,
+        summary: exceptionSummary,
+        artifact_kind: artifactKind,
+      }),
       payload: event.payload,
     });
     appendHistory(result, "child_artifact_received", {
@@ -567,6 +584,11 @@ function applyChildArtifact(
     };
     result.snapshot.lifecycle_state = "completed";
     normalizeTerminalRuntime(result.snapshot);
+    appendHistory(result, "release_completed", {
+      pr_merged: true,
+      ...(mergeCommit ? { merge_sha: mergeCommit } : {}),
+      source: "release_artifact",
+    });
     appendHistory(result, "child_artifact_received", {
       ...(event.payload ?? {}),
       child_run_id: event.child_run_id,
@@ -965,12 +987,24 @@ function raiseException(
   const sourceRole = workflow.stages[sourceStage]?.role;
   const previousException = objectLike(snapshot.runtime_context_json.exception);
   const previousAttempt = typeof previousException.attempt_count === "number" ? previousException.attempt_count : 0;
+  const dedupeKey = exceptionDedupeKey(event, sourceStage);
+  const deduped = isDuplicatePendingException(previousException, {
+    dedupeKey,
+    category: event.category,
+    summary: event.summary,
+    sourceStage,
+    sourceChildRunId: event.source_child_run_id,
+    artifactKind: event.artifact_kind,
+    status: event.status,
+  });
 
   delete snapshot.current_session_id;
   delete snapshot.runtime_context_json.owner_lease;
   snapshot.lifecycle_state = "exception";
   snapshot.runtime_context_json.exception = {
-    id: `exc_${Date.parse(event.at) || Date.now()}_${result.history.length + 1}`,
+    id: deduped && typeof previousException.id === "string"
+      ? previousException.id
+      : `exc_${Date.parse(event.at) || Date.now()}_${result.history.length + 1}`,
     state: "pending_reconcile",
     source_lifecycle: sourceLifecycle,
     source_stage: sourceStage,
@@ -982,9 +1016,10 @@ function raiseException(
     severity: event.severity,
     retryable: event.retryable,
     summary: event.summary,
-    attempt_count: previousAttempt + 1,
+    attempt_count: deduped ? previousAttempt : previousAttempt + 1,
+    ...(dedupeKey ? { dedupe_key: dedupeKey } : {}),
     payload: event.payload ?? {},
-    created_at: event.at,
+    created_at: deduped && typeof previousException.created_at === "string" ? previousException.created_at : event.at,
     last_reconciled_at: null,
   };
 
@@ -995,7 +1030,10 @@ function raiseException(
     }
   }
 
-  appendHistory(result, "exception_raised", snapshot.runtime_context_json.exception as Record<string, unknown>);
+  appendHistory(result, "exception_raised", {
+    ...(snapshot.runtime_context_json.exception as Record<string, unknown>),
+    ...(deduped ? { deduped: true } : {}),
+  });
 }
 
 function resumeQuarantined(
@@ -1299,6 +1337,19 @@ function artifactStatusFromChildEvent(event: Extract<RuntimeEvent, { type: "chil
   return "success";
 }
 
+function childArtifactExceptionDedupeKey(
+  event: Extract<RuntimeEvent, { type: "child_artifact" }>,
+  exception: { status?: string; summary: string; artifact_kind?: string },
+): string {
+  return [
+    event.child_run_id,
+    String(event.artifact_history_id),
+    exception.artifact_kind ?? "",
+    exception.status ?? "",
+    exception.summary,
+  ].join(":");
+}
+
 function shouldValidateChildArtifact(event: Extract<RuntimeEvent, { type: "child_artifact" }>): boolean {
   return event.artifact_kind !== undefined || event.payload !== undefined;
 }
@@ -1316,6 +1367,51 @@ function artifactIssueNumber(snapshot: IssueSnapshot): number {
 
 function stringValueForException(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function exceptionDedupeKey(
+  event: Extract<RuntimeEvent, { type: "exception_raised" }>,
+  sourceStage: string,
+): string | undefined {
+  if (typeof event.dedupe_key === "string" && event.dedupe_key.length > 0) {
+    return event.dedupe_key;
+  }
+  if (!event.source_child_run_id) {
+    return undefined;
+  }
+  return [
+    sourceStage,
+    event.source_child_run_id,
+    event.artifact_kind ?? "",
+    event.status ?? "",
+    event.summary,
+  ].join(":");
+}
+
+function isDuplicatePendingException(
+  previousException: Record<string, unknown>,
+  current: {
+    dedupeKey?: string;
+    category: string;
+    summary: string;
+    sourceStage: string;
+    sourceChildRunId?: string;
+    artifactKind?: string;
+    status?: string;
+  },
+): boolean {
+  if (previousException.state !== "pending_reconcile") {
+    return false;
+  }
+  if (current.dedupeKey) {
+    return previousException.dedupe_key === current.dedupeKey;
+  }
+  return previousException.category === current.category &&
+    previousException.summary === current.summary &&
+    previousException.source_stage === current.sourceStage &&
+    previousException.source_child_run_id === current.sourceChildRunId &&
+    previousException.artifact_kind === current.artifactKind &&
+    previousException.status === current.status;
 }
 
 function objectLike(value: unknown): Record<string, unknown> {

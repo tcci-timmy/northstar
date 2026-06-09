@@ -9,6 +9,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { buildCapabilityReport, parseHostModelReference, type HostCapabilityName } from "./capabilities.ts";
+import { applyRoleSkillsToPrompt } from "./skill-loader.ts";
 import { piLoader } from "./sdk-loaders.ts";
 import { resolveWorkspaceDirectory } from "./workspace-directory.ts";
 
@@ -49,6 +50,7 @@ export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
     workingDirectory = this.workingDirectory,
   ): Promise<SoftwareDevWorkerResult> {
     const timeoutMs = input.timeout_ms ?? fallbackTimeoutMs;
+    const skillLoad = applyRoleSkillsToPrompt(input.prompt, input.role?.load_skills);
     const sdk = adaptPiSdk(await this.loader());
     const modelResolution = resolvePiModel(sdk, input.role?.model);
     const startedAt = Date.now();
@@ -83,7 +85,7 @@ export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
       stream_root_session_id: rootSession.sessionId,
       stream_child_run_id: session.sessionId,
     });
-    const promptRun = startPromptForFinalAssistantText(session, input.prompt, (event) => {
+    const promptRun = startPromptForFinalAssistantText(session, skillLoad.prompt, (event) => {
       const usage = extractTokenUsage(event);
       if (usage.tokenUsage) tokenUsage = usage.tokenUsage;
       if (usage.cost) cost = usage.cost;
@@ -118,14 +120,17 @@ export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
       },
       capability_report: buildCapabilityReport({
         host: "pi",
-        applied: modelResolution.applied,
         defaulted: [
           ...modelResolution.defaulted,
           ...(input.role?.agent ? ["agent" as const] : []),
         ],
+        applied: [
+          ...modelResolution.applied,
+          ...(skillLoad.loaded.length > 0 ? ["load_skills" as const] : []),
+        ],
         unsupported: [
           ...modelResolution.unsupported,
-          ...((input.role?.load_skills.length ?? 0) > 0 ? ["load_skills" as const] : []),
+          ...(skillLoad.missing.length > 0 ? ["load_skills" as const] : []),
         ],
       }),
     };

@@ -235,11 +235,9 @@ test("software-dev verifier recovery prompt includes prior rejection reason and 
 
   assert.match(worker.verificationPrompt, /Retry\/recovery context:/);
   assert.match(worker.verificationPrompt, /Existing PR: #41 https:\/\/github\.test\/pull\/41/);
-  assert.match(worker.verificationPrompt, /Canonical verification_result JSON example:/);
+  assert.match(worker.verificationPrompt, /Host skill loading contract:/);
+  assert.match(worker.verificationPrompt, /Required skill names for this role: tdd/);
   assert.match(worker.verificationPrompt, /Return a schema-valid verification_result artifact/);
-  assert.match(worker.verificationPrompt, /failure_owner/);
-  assert.match(worker.verificationPrompt, /feedback_for_release/);
-  assert.match(worker.verificationPrompt, /PR mergeability, branch drift, GitHub merge status, or release readiness/i);
 });
 
 test("software-dev implementation retry prompt includes prior artifact rejection", async () => {
@@ -269,8 +267,8 @@ test("software-dev implementation retry prompt includes prior artifact rejection
   assert.match(worker.implementationPrompt, /Retry\/recovery context:/);
   assert.match(worker.implementationPrompt, /Previous failure: agent result issue_number must be 7/);
   assert.match(worker.implementationPrompt, /Retry count: 2/);
-  assert.match(worker.implementationPrompt, /self-check that artifact_kind, issue_number, and role exactly match/);
-  assert.match(worker.implementationPrompt, /Canonical implementation_result JSON example:/);
+  assert.match(worker.implementationPrompt, /Host skill loading contract:/);
+  assert.match(worker.implementationPrompt, /Required skill names for this role: tdd/);
 });
 
 test("software-dev implementation retry prompt includes verifier feedback carry-forward", async () => {
@@ -392,8 +390,8 @@ test("software-dev driver delegates git operations to implementation and release
   assert.match(worker.implementationPrompt, /workspace_evidence\.base_source/);
   assert.match(worker.implementationPrompt, /workspace_evidence\.base_commit/);
   assert.match(worker.implementationPrompt, /If the issue worktree already exists for a retry, inspect it and continue from it/);
-  assert.match(worker.implementationPrompt, /self-check that artifact_kind, issue_number, and role exactly match/);
-  assert.match(worker.implementationPrompt, /Canonical implementation_result JSON example:/);
+  assert.match(worker.implementationPrompt, /Host skill loading contract:/);
+  assert.match(worker.implementationPrompt, /Required skill names for this role: tdd/);
   assert.equal(pr.workerArtifact?.artifact_kind, "implementation_result");
   assert.equal(pr.verifierArtifact, undefined);
   assert.equal(worker.verificationPrompt, "");
@@ -417,7 +415,7 @@ test("software-dev driver delegates git operations to implementation and release
     pullRequest: pr,
   });
   assert.equal(verifierArtifact?.artifact_kind, "verification_result");
-  assert.match(worker.verificationPrompt, /Canonical verification_result JSON example:/);
+  assert.match(worker.verificationPrompt, /Host skill loading contract:/);
   assert.equal(worker.verificationRoleName, "verifier_agent");
   assert.equal(pr.prNumber, 17);
   assert.equal(pr.prUrl, "https://github.test/pull/17");
@@ -429,7 +427,7 @@ test("software-dev driver delegates git operations to implementation and release
     releaseMetadata: { prNumber: pr.prNumber },
   });
   assert.match(worker.releasePrompt, /release worker subagent owns release git operations/i);
-  assert.match(worker.releasePrompt, /merge the PR/);
+  assert.match(worker.releasePrompt, /merging the pull request/);
   assert.match(worker.releasePrompt, /detached managed base workspace/i);
   assert.match(worker.releasePrompt, /best-effort sync/i);
   assert.match(worker.releasePrompt, /release\.repo_root_sync/);
@@ -441,16 +439,8 @@ test("software-dev driver delegates git operations to implementation and release
   assert.doesNotMatch(worker.releasePrompt, /Do not merge pull requests from this worker stage/);
   assert.match(worker.releasePrompt, /"release_worker_owns_local_base_branch_sync": true/);
   assert.match(worker.releasePrompt, /"release_worker_owns_worktree_cleanup": true/);
-  assert.match(worker.releasePrompt, /release\.local_sync\.synced must be true/);
-  assert.match(worker.releasePrompt, /release\.repo_root_sync\.status must be synced, skipped, or failed_retryable/);
-  assert.match(worker.releasePrompt, /release\.worktree_cleanup\.removed must be true/);
-  assert.match(worker.releasePrompt, /git -C task\.workspace\.project_root_path worktree remove --force task\.workspace\.worktree_path_hint/);
-  assert.match(worker.releasePrompt, /git -C task\.workspace\.project_root_path worktree prune/);
-  assert.match(worker.releasePrompt, /release\.worktree_cleanup\.path_exists_after must be false/);
-  assert.match(worker.releasePrompt, /release\.worktree_cleanup\.git_worktree_list_contains_path_after must be false/);
-  assert.match(worker.releasePrompt, /labels_to_remove.*northstar:ready.*northstar:running.*northstar:verifying.*northstar:exception.*northstar:release-pending.*northstar:releasing/s);
-  assert.match(worker.releasePrompt, /self-check that artifact_kind, issue_number, and role exactly match/);
-  assert.match(worker.releasePrompt, /Canonical release_result JSON example:/);
+  assert.match(worker.releasePrompt, /Host skill loading contract:/);
+  assert.match(worker.releasePrompt, /Required skill names for this role: tdd/);
   assert.equal(release.confirmed, true);
   assert.equal(release.mergeSha, "merge-sha-17");
   assert.equal(release.releaseArtifact?.artifact_kind, "release_result");

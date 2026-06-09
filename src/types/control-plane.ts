@@ -102,6 +102,7 @@ export interface RuntimeExceptionContext {
   target_stage?: string;
   attempt_count?: number;
   max_attempts?: number;
+  dedupe_key?: string;
   payload?: Record<string, unknown>;
   created_at?: string;
   last_reconciled_at?: string | null;

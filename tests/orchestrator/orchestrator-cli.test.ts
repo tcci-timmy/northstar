@@ -853,16 +853,87 @@ class CapturingDomainDriver implements DomainDriver {
   }
 
   async finalizeWorkerArtifact(input: Parameters<DomainDriver["finalizeWorkerArtifact"]>[0]): Promise<PullRequestResult> {
+    const prNumber = 1;
+    const prUrl = `https://github.test/${input.issue.id}/pull/1`;
+    const commitSha = "capture-commit-sha";
     return {
-      prNumber: 1,
-      prUrl: `https://github.test/${input.issue.id}/pull/1`,
+      prNumber,
+      prUrl,
       branch: input.branch,
-      commitSha: "capture-commit-sha",
+      commitSha,
+      workerArtifact: {
+        schema_version: "1.0",
+        artifact_kind: "implementation_result",
+        issue_number: input.issue.number,
+        role: input.role.name,
+        status: "ready_for_verification",
+        observed_at: "2026-05-30T00:00:00.000Z",
+        summary: "capture implementation",
+        retryable: false,
+        pr: {
+          number: prNumber,
+          url: prUrl,
+          head_ref: input.branch,
+          head_sha: commitSha,
+        },
+        changed_files: ["src/capture.ts"],
+        commands_run: [{ command: "npm test", exit_code: 0 }],
+        self_check_summary: "capture checks",
+        evidence: [],
+        workspace_evidence: {
+          path_checked: input.runtimeContext.worktree_path ?? "/tmp/northstar/capture",
+          expected_branch: input.branch,
+          observed_branch: input.branch,
+          expected_head_sha: commitSha,
+          observed_head_sha: commitSha,
+          matches_expected: true,
+          base_source: "origin/main",
+          base_commit: "capture-base",
+        },
+      },
     };
   }
 
-  async releaseVerifiedItem(): Promise<ReleaseResult> {
-    return { confirmed: true, mergeSha: "capture-merge-sha" };
+  async releaseVerifiedItem(input: Parameters<DomainDriver["releaseVerifiedItem"]>[0]): Promise<ReleaseResult> {
+    return {
+      confirmed: true,
+      mergeSha: "capture-merge-sha",
+      releaseArtifact: {
+        schema_version: "1.0",
+        artifact_kind: "release_result",
+        issue_number: input.issue.number,
+        role: input.role.name,
+        status: "completed",
+        observed_at: "2026-05-30T00:00:00.000Z",
+        summary: "capture release",
+        retryable: false,
+        release: {
+          confirmed: true,
+          merge_commit: "capture-merge-sha",
+          local_sync: {
+            base_branch: "main",
+            synced: true,
+            local_head: "capture-merge-sha",
+            remote_head: "capture-merge-sha",
+            matches_remote: true,
+          },
+          repo_root_sync: {
+            status: "skipped",
+            reason: "repo_root_dirty",
+          },
+          worktree_cleanup: {
+            path: `.northstar/runtime/worktrees/issue-${input.issue.number}`,
+            removed: true,
+            path_exists_after: false,
+            git_worktree_list_contains_path_after: false,
+          },
+        },
+        issue_update: {
+          comment_summary: "capture release complete",
+        },
+        evidence: [],
+      },
+    };
   }
 }
 
