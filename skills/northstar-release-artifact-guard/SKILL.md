@@ -24,6 +24,60 @@ description: Use when producing release_result artifacts in Northstar issue_to_p
 4. If any completed check fails, output `failed_retryable` (not optimistic completed).
 5. Run final self-check.
 
+## Self-recovery SOP (merge failure / conflict)
+Use this flow whenever PR merge fails, `mergeable=CONFLICTING`, or `mergeStateStatus=DIRTY`.
+
+1. **Preflight mergeability snapshot** (store in evidence):
+   ```bash
+   gh pr view "$PR_NUMBER" --repo "$REPO" --json number,state,isDraft,mergeable,mergeStateStatus,headRefName,baseRefName,headRefOid,url
+   ```
+2. **Decision gate**:
+   - If `state!=OPEN` or `isDraft=true`: stop and return `blocked`.
+   - If `mergeable=CONFLICTING` or `mergeStateStatus=DIRTY`: enter recovery branch flow (step 3).
+   - Otherwise go to normal merge (step 4).
+3. **Recovery branch flow (single pass, deterministic)**:
+   ```bash
+   git fetch origin "$BASE_REF" "$HEAD_REF"
+   git checkout -B "$HEAD_REF" "origin/$HEAD_REF"
+   git merge --no-ff --no-edit "origin/$BASE_REF"
+   ```
+   - Resolve conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) completely.
+   - Keep both valid behaviors when hunks are additive (especially imports/tests/assertions).
+   - Re-run required verification (at least `npm test` in the correct workspace).
+   - Commit conflict resolution and push back to PR head:
+     ```bash
+     git add -A
+     git commit -m "chore: resolve merge conflicts for release #$ISSUE_NUMBER"
+     git push origin "$HEAD_REF"
+     ```
+   - Re-check mergeability with the same `gh pr view` command.
+4. **Normal merge + confirmation**:
+   ```bash
+   gh pr merge "$PR_NUMBER" --repo "$REPO" --merge --delete-branch=false
+   gh pr view "$PR_NUMBER" --repo "$REPO" --json state,mergedAt,mergeCommit
+   ```
+   - Only continue when `state=MERGED` and `mergeCommit.oid` is present.
+5. **If recovery does not converge in one pass**:
+   - Return `status=blocked` (or `failed_retryable` when appropriate), include concrete conflict evidence.
+   - Do **not** emit optimistic `completed`.
+
+## Conflict fallback template (`status=blocked`)
+```json
+{
+  "schema_version": "1.0",
+  "artifact_kind": "release_result",
+  "issue_number": 0,
+  "role": "release_agent",
+  "status": "blocked",
+  "observed_at": "2026-01-01T00:00:00.000Z",
+  "summary": "PR is not mergeable (conflict/dirty); recovery attempted and requires follow-up",
+  "retryable": true,
+  "evidence": [
+    { "type": "pr_mergeability", "value": "mergeable=CONFLICTING, mergeStateStatus=DIRTY" }
+  ]
+}
+```
+
 ## Success template (`status=completed`)
 ```json
 {
@@ -94,4 +148,5 @@ description: Use when producing release_result artifacts in Northstar issue_to_p
 - `ARTIFACT_MISSING_FIELD at release.repo_root_sync.local_head` -> never mark repo root sync as `synced` without heads.
 - `ARTIFACT_MISSING_FIELD at release.repo_root_sync.matches_remote` -> include explicit boolean `matches_remote=true` when synced.
 - cleanup reported removed but path still exists -> require both cleanup booleans false before completed.
+- PR mergeability is `CONFLICTING`/`DIRTY` -> run recovery SOP first; if still unresolved, return `blocked` with mergeability evidence.
 - `agent result role must be release_agent` -> never modify locked `role`.
