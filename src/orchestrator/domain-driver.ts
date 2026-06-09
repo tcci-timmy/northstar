@@ -138,20 +138,128 @@ export class FakeDomainDriver implements DomainDriver {
 
   async finalizeWorkerArtifact(input: FinalizeWorkerArtifactInput): Promise<PullRequestResult> {
     this.metrics.domain_driver_dispatches += 1;
+    const prNumber = 1;
+    const prUrl = `https://github.test/${input.issue.id}/pull/${prNumber}`;
+    const commitSha = "fake-commit-sha";
     return {
-      prNumber: 1,
-      prUrl: `https://github.test/${input.issue.id}/pull/1`,
+      prNumber,
+      prUrl,
       branch: input.branch,
-      commitSha: "fake-commit-sha",
+      commitSha,
+      workerArtifact: {
+        schema_version: "1.0",
+        artifact_kind: "implementation_result",
+        issue_number: input.issue.number,
+        role: input.role.name,
+        status: "ready_for_verification",
+        observed_at: new Date().toISOString(),
+        summary: "implementation complete",
+        retryable: false,
+        pr: {
+          number: prNumber,
+          url: prUrl,
+          head_ref: input.branch,
+          head_sha: commitSha,
+        },
+        changed_files: input.changedFiles,
+        commands_run: [{ command: "fake implementation", exit_code: 0 }],
+        self_check_summary: "fake implementation verified",
+        evidence: [],
+        workspace_evidence: {
+          path_checked: input.runtimeContext.worktree_path ?? `agent-owned://${input.issue.id}`,
+          expected_branch: input.branch,
+          observed_branch: input.branch,
+          expected_head_sha: commitSha,
+          observed_head_sha: commitSha,
+          matches_expected: true,
+          base_source: `origin/${input.runtimeContext.base_branch ?? "main"}`,
+          base_commit: "fake-base-commit",
+        },
+      },
+    };
+  }
+
+  async verifyPullRequest(input: VerifyPullRequestInput): Promise<Record<string, unknown>> {
+    this.metrics.domain_driver_dispatches += 1;
+    return {
+      schema_version: "1.0",
+      artifact_kind: "verification_result",
+      issue_number: input.issue.number,
+      role: input.role.name,
+      status: "pass",
+      observed_at: new Date().toISOString(),
+      summary: "verification passed",
+      retryable: false,
+      review: {
+        requirements_passed: true,
+        code_review_passed: true,
+      },
+      functional_review: {
+        required: false,
+        status: "pass",
+      },
+      browser_evidence: {
+        required: false,
+        ran: false,
+      },
+      workspace_evidence: {
+        path_checked: input.runtimeContext.worktree_path ?? `agent-owned://${input.issue.id}`,
+        expected_branch: String(input.runtimeContext.branch ?? `northstar/${input.issue.number}`),
+        observed_branch: String(input.runtimeContext.branch ?? `northstar/${input.issue.number}`),
+        expected_head_sha: input.pullRequest.commitSha,
+        observed_head_sha: input.pullRequest.commitSha,
+        matches_expected: true,
+      },
+      release_recommendation: "ready_for_release",
     };
   }
 
   async releaseVerifiedItem(input: ReleaseVerifiedItemInput): Promise<ReleaseResult> {
     this.metrics.domain_driver_dispatches += 1;
     const prNumber = Number(input.releaseMetadata?.prNumber ?? 1);
+    const mergeSha = `merge-${prNumber}`;
+    const issueWorktreePath = input.runtimeContext.worktree_path;
+    const relativeWorktreePath = typeof issueWorktreePath === "string" && issueWorktreePath.length > 0
+      ? issueWorktreePath
+      : `.northstar/runtime/worktrees/issue-${input.issue.number}`;
     return {
       confirmed: true,
-      mergeSha: `merge-${prNumber}`,
+      mergeSha,
+      releaseArtifact: {
+        schema_version: "1.0",
+        artifact_kind: "release_result",
+        issue_number: input.issue.number,
+        role: input.role.name,
+        status: "completed",
+        observed_at: new Date().toISOString(),
+        summary: "release completed",
+        retryable: false,
+        release: {
+          confirmed: true,
+          merge_commit: mergeSha,
+          local_sync: {
+            base_branch: String(input.runtimeContext.base_branch ?? "main"),
+            synced: true,
+            local_head: mergeSha,
+            remote_head: mergeSha,
+            matches_remote: true,
+          },
+          repo_root_sync: {
+            status: "skipped",
+            reason: "repo_root_dirty",
+          },
+          worktree_cleanup: {
+            path: relativeWorktreePath,
+            removed: true,
+            path_exists_after: false,
+            git_worktree_list_contains_path_after: false,
+          },
+        },
+        issue_update: {
+          comment_summary: `Released via PR #${prNumber}.`,
+        },
+        evidence: [],
+      },
     };
   }
 }

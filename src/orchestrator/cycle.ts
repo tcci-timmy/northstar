@@ -17,7 +17,7 @@ import type { DomainDriver } from "./domain-driver.ts";
 import { telemetryForSoftwareDevArtifact } from "./software-dev-driver.ts";
 import { parseIssueDependencyMetadata } from "./dependencies.ts";
 import { dispatchStageRoot } from "./host-dispatch.ts";
-import { claimAndStartRelease, claimAndStartStage, submitChildArtifactPayload, submitConfirmedRelease, submitExternalMerge, submitPullRequestRecorded, submitSyncWorktreeRefreshResult, submitVerifierArtifact, submitWorkerArtifact } from "./issue-flow.ts";
+import { claimAndStartRelease, claimAndStartStage, submitChildArtifactPayload, submitExternalMerge, submitPullRequestRecorded, submitSyncWorktreeRefreshResult } from "./issue-flow.ts";
 import { inspectIssueSnapshot } from "./inspect.ts";
 import { emptyManualCliMetrics } from "./metrics.ts";
 import { resolveProductionWorkflowPath } from "./workflow-path.ts";
@@ -28,6 +28,40 @@ import {
   type CompletedWorktreeCleanupPolicy,
   type ManagedWorktreeCleanup,
 } from "./worktree-cleanup.ts";
+
+export const reconcileNextActionValues = [
+  "projection_repaired",
+  "none",
+  "verifier_artifact_recovered",
+  "external_completion_reconciled",
+  "dispatch_recovery_succeeded",
+  "dispatch_recovery_failed_retryable",
+  "exception_noop",
+  "exception_resolved",
+  "verifier_artifact_rejected",
+  "verification_reconciled",
+  "release_reconciled",
+  "ready_noop",
+  "worker_artifact_rejected",
+  "release_artifact_rejected",
+  "implementation_reconciled",
+] as const;
+
+export type ReconcileNextAction = (typeof reconcileNextActionValues)[number];
+
+export interface ReconcileIssueResult {
+  next_action: ReconcileNextAction;
+  issue: IssueSnapshot;
+}
+
+export const reconcileIssueResultSchema = {
+  type: "object",
+  required: ["next_action", "issue"],
+  properties: {
+    next_action: { enum: [...reconcileNextActionValues] },
+    issue: { type: "object" },
+  },
+} as const;
 
 export function createProductionOrchestrator(options: {
   store: SqliteControlPlaneStore;
@@ -257,7 +291,7 @@ export function createProductionOrchestrator(options: {
       return result.snapshot;
     },
 
-    async reconcileIssue(input: { issueId: string }) {
+    async reconcileIssue(input: { issueId: string }): Promise<ReconcileIssueResult> {
       let snapshot = options.store.getIssue(input.issueId);
       if (snapshot.lifecycle_state === "completed") {
         const refreshedPullRequest = await refreshCompletedPullRequestMetadataIfAvailable({
@@ -286,7 +320,7 @@ export function createProductionOrchestrator(options: {
           now: options.now(),
           progress: options.progress,
         });
-        return { next_action: status === "success" || status === "skipped" ? "projection_repaired" : "none", issue: snapshot };
+        return reconcileResult(status === "success" || status === "skipped" ? "projection_repaired" : "none", snapshot);
       }
       const verifierRecovery = await recoverQuarantinedVerifierArtifactIfAvailable({
         snapshot,
@@ -304,7 +338,7 @@ export function createProductionOrchestrator(options: {
           now: options.now(),
           progress: options.progress,
         });
-        return { next_action: verifierRecovery.nextAction, issue: verifierRecovery.snapshot };
+        return reconcileResult(verifierRecovery.nextAction, verifierRecovery.snapshot);
       }
       const externallyCompleted = options.externalCompletionEnabled === false
         ? undefined
@@ -328,7 +362,7 @@ export function createProductionOrchestrator(options: {
           now: options.now(),
           progress: options.progress,
         });
-        return { next_action: "external_completion_reconciled", issue: externallyCompleted.snapshot };
+        return reconcileResult("external_completion_reconciled", externallyCompleted.snapshot);
       }
       const readyRecovery = await recoverReadyRecoverableDispatchBlockIfAvailable({
         snapshot,
@@ -345,14 +379,130 @@ export function createProductionOrchestrator(options: {
           now: options.now(),
           progress: options.progress,
         });
-        return { next_action: readyRecovery.nextAction, issue: readyRecovery.snapshot };
+        return reconcileResult(readyRecovery.nextAction, readyRecovery.snapshot);
       }
+
+      if (snapshot.lifecycle_state === "exception") {
+        const resolved = resolveExceptionPolicy(snapshot, workflow, {
+          maxRecoveryAttempts: options.maxRecoveryAttempts ?? 2,
+          now: options.now(),
+        });
+        if (resolved.history.length === 0) {
+          return reconcileResult("exception_noop", snapshot);
+        }
+        options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, resolved.history, resolved.snapshot);
+        await syncIssueProgress(options.observability, resolved.snapshot, options.now(), "Runtime exception recovered");
+        await syncProjectProjection(options.observability, manual, options.store, resolved.snapshot, workflow, options.projectId, {
+          persistSyncedMarker: true,
+          persistRetryMarker: true,
+          now: options.now(),
+          progress: options.progress,
+        });
+        return reconcileResult("exception_resolved", resolved.snapshot);
+      }
+
+      if (snapshot.lifecycle_state === "verifying") {
+        const verificationStageName = currentStageName(snapshot, workflow);
+        const verificationRoleName = roleNameForStage(workflow, verificationStageName);
+        const verificationChild = snapshot.runtime_context_json.child_runs?.find((run) => run.role === verificationRoleName);
+        if (!verificationChild) throw new Error(`Issue ${input.issueId} does not have a verification child run`);
+
+        const pullRequest = pullRequestForSnapshot(snapshot);
+        if (!pullRequest) throw new Error(`Issue ${input.issueId} does not have PR metadata`);
+
+        let verifierArtifact: Record<string, unknown>;
+        try {
+          if (!options.domain.verifyPullRequest) {
+            throw domainArtifactRequiredError("verification_result", "domain.verifyPullRequest must be configured for verifying reconcile");
+          }
+          const returned = await withOwnerLeaseHeartbeat({
+            store: options.store,
+            host: options.host,
+            workflow,
+            issueId: input.issueId,
+            leaseId: snapshot.runtime_context_json.owner_lease?.lease_id,
+            now: options.now,
+            ttlSeconds: options.leaseTimeoutSeconds,
+            intervalSeconds: options.heartbeatIntervalSeconds,
+          }, () => options.domain.verifyPullRequest?.({
+            ...domainContext({
+              snapshot,
+              workflow,
+              stageName: verificationStageName,
+              roleName: verificationRoleName,
+              recordStreamSession: streamSessionRecorder({
+                store: options.store,
+                workflow,
+                issueId: input.issueId,
+                childRunId: verificationChild.child_run_id,
+                now: options.now,
+              }),
+            }),
+            pullRequest,
+          }));
+          if (!returned) {
+            throw domainArtifactRequiredError("verification_result", "verifyPullRequest must return a verification_result artifact");
+          }
+          verifierArtifact = returned;
+        } catch (error) {
+          snapshot = options.store.getIssue(input.issueId);
+          const rejected = agentArtifactRejectedResultOrThrow({
+            snapshot,
+            workflow,
+            error,
+            now: options.now(),
+            eventType: "verifier_artifact_rejected",
+          });
+          options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, rejected.history, rejected.snapshot);
+          await syncIssueProgress(options.observability, rejected.snapshot, options.now(), errorMessage(error));
+          await syncProjectProjection(options.observability, manual, options.store, rejected.snapshot, workflow, options.projectId, {
+            persistSyncedMarker: true,
+            persistRetryMarker: true,
+            now: options.now(),
+            progress: options.progress,
+          });
+          return reconcileResult("verifier_artifact_rejected", rejected.snapshot);
+        }
+        snapshot = options.store.getIssue(input.issueId);
+
+        const verificationResult = submitChildArtifactPayload({
+          snapshot,
+          workflow,
+          childRunId: verificationChild.child_run_id,
+          artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
+          artifact: verifierArtifact,
+          telemetry: telemetryForSoftwareDevArtifact(verifierArtifact),
+          now: options.now(),
+        });
+        options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, verificationResult.history, verificationResult.snapshot);
+        await syncIssueProgress(options.observability, verificationResult.snapshot, options.now(), `Verification passed for PR #${pullRequest.prNumber}`);
+        await syncPrProgress(options.observability, {
+          prNumber: pullRequest.prNumber,
+          body: `Northstar verifier passed for ${input.issueId}`,
+          verifierEvidence: `Verifier artifact accepted for ${input.issueId}`,
+          commandsPassed: ["verifier artifact accepted"],
+          releaseReadiness: "Ready for release after verifier approval",
+        });
+        await syncProjectProjection(options.observability, manual, options.store, verificationResult.snapshot, workflow, options.projectId, {
+          progress: options.progress,
+        });
+        manual.manual_cli_verified_issues += verificationResult.snapshot.lifecycle_state === "verified" ? 1 : 0;
+        return reconcileResult("verification_reconciled", verificationResult.snapshot);
+      }
+
+      if (["verified", "release_pending", "releasing"].includes(snapshot.lifecycle_state)) {
+        const released = await this.releaseIssue({ issueId: input.issueId, autoRelease: true });
+        if (isReconcileIssueResult(released)) {
+          return released;
+        }
+        return reconcileResult("release_reconciled", released);
+      }
+
       if (snapshot.lifecycle_state === "ready") {
-        return { next_action: "ready_noop", issue: snapshot };
+        return reconcileResult("ready_noop", snapshot);
       }
       const implementationStageName = currentStageName(snapshot, workflow);
       const implementationRoleName = roleNameForStage(workflow, implementationStageName);
-      const implementationRole = workflow.roles[implementationRoleName];
       const implementationChild = snapshot.runtime_context_json.child_runs?.find((run) => run.role === implementationRoleName);
       if (!implementationChild) throw new Error(`Issue ${input.issueId} does not have an implementation child run`);
 
@@ -409,7 +559,7 @@ export function createProductionOrchestrator(options: {
             now: options.now(),
             progress: options.progress,
           });
-          return { next_action: "external_completion_reconciled", issue: externallyCompletedAfterFailure.snapshot };
+          return reconcileResult("external_completion_reconciled", externallyCompletedAfterFailure.snapshot);
         }
 
         const prRecord = pullRequestFromError(error);
@@ -436,7 +586,7 @@ export function createProductionOrchestrator(options: {
           now: options.now(),
           progress: options.progress,
         });
-        return { next_action: "worker_artifact_rejected", issue: rejected.snapshot };
+        return reconcileResult("worker_artifact_rejected", rejected.snapshot);
       }
       snapshot = options.store.getIssue(input.issueId);
       let result = submitPullRequestRecorded({
@@ -451,29 +601,34 @@ export function createProductionOrchestrator(options: {
       snapshot = result.snapshot;
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, snapshot);
 
-      result = pr.workerArtifact
-        ? submitChildArtifactPayload({
-            snapshot,
-            workflow,
-            childRunId: implementationChild.child_run_id,
-            artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
-            artifact: pr.workerArtifact,
-            telemetry: telemetryForSoftwareDevArtifact(pr.workerArtifact),
-            now: options.now(),
-          })
-        : submitWorkerArtifact({
-            snapshot,
-            workflow,
-            childRunId: implementationChild.child_run_id,
-            artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
-            roleName: implementationRoleName,
-            artifactKind: implementationRole.artifact ?? "worker_result",
-            branch: pr.branch,
-            commitSha: pr.commitSha,
-            changedFiles: ["northstar-orchestrator-smoke.txt"],
-            telemetry: undefined,
-            now: options.now(),
-          });
+      if (!pr.workerArtifact) {
+        const rejected = agentArtifactRejectedResult({
+          snapshot,
+          workflow,
+          error: domainArtifactRequiredError("implementation_result", "finalizeWorkerArtifact must return an implementation_result artifact"),
+          now: options.now(),
+          eventType: "worker_artifact_rejected",
+        });
+        options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, rejected.history, rejected.snapshot);
+        await syncIssueProgress(options.observability, rejected.snapshot, options.now(), rejected.snapshot.runtime_context_json.last_error ?? "Missing implementation artifact");
+        await syncProjectProjection(options.observability, manual, options.store, rejected.snapshot, workflow, options.projectId, {
+          persistSyncedMarker: true,
+          persistRetryMarker: true,
+          now: options.now(),
+          progress: options.progress,
+        });
+        return reconcileResult("worker_artifact_rejected", rejected.snapshot);
+      }
+
+      result = submitChildArtifactPayload({
+        snapshot,
+        workflow,
+        childRunId: implementationChild.child_run_id,
+        artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
+        artifact: pr.workerArtifact,
+        telemetry: telemetryForSoftwareDevArtifact(pr.workerArtifact),
+        now: options.now(),
+      });
       snapshot = result.snapshot;
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, snapshot);
       await syncIssueProgress(options.observability, snapshot, options.now(), `Pull request ready: ${pr.prUrl}`);
@@ -483,7 +638,6 @@ export function createProductionOrchestrator(options: {
 
       const verificationStageName = currentStageName(snapshot, workflow);
       const verificationRoleName = roleNameForStage(workflow, verificationStageName);
-      const verificationRole = workflow.roles[verificationRoleName];
       const dispatch = dispatchStageRoot({
         host: options.host,
         workflow,
@@ -514,8 +668,11 @@ export function createProductionOrchestrator(options: {
       manual.manual_cli_child_runs_started += 1;
 
       let verifierArtifact = pr.verifierArtifact;
-      if (!verifierArtifact && options.domain.verifyPullRequest) {
+      if (!verifierArtifact) {
         try {
+          if (!options.domain.verifyPullRequest) {
+            throw domainArtifactRequiredError("verification_result", "domain.verifyPullRequest must be configured for running reconcile verification");
+          }
           verifierArtifact = await withOwnerLeaseHeartbeat({
             store: options.store,
             host: options.host,
@@ -541,6 +698,9 @@ export function createProductionOrchestrator(options: {
             }),
             pullRequest: pr,
           }));
+          if (!verifierArtifact) {
+            throw domainArtifactRequiredError("verification_result", "verifyPullRequest must return a verification_result artifact");
+          }
         } catch (error) {
           snapshot = options.store.getIssue(input.issueId);
           const rejected = agentArtifactRejectedResultOrThrow({
@@ -558,31 +718,20 @@ export function createProductionOrchestrator(options: {
             now: options.now(),
             progress: options.progress,
           });
-          return { next_action: "verifier_artifact_rejected", issue: rejected.snapshot };
+          return reconcileResult("verifier_artifact_rejected", rejected.snapshot);
         }
       }
       snapshot = options.store.getIssue(input.issueId);
 
-      result = verifierArtifact
-        ? submitChildArtifactPayload({
-            snapshot,
-            workflow,
-            childRunId: dispatch.childRun.child_run_id,
-            artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
-            artifact: verifierArtifact,
-            telemetry: telemetryForSoftwareDevArtifact(verifierArtifact),
-            now: options.now(),
-          })
-        : submitVerifierArtifact({
-            snapshot,
-            workflow,
-            childRunId: dispatch.childRun.child_run_id,
-            artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
-            roleName: verificationRoleName,
-            artifactKind: verificationRole.artifact ?? "evidence_packet",
-            prNumber: pr.prNumber,
-            now: options.now(),
-          });
+      result = submitChildArtifactPayload({
+        snapshot,
+        workflow,
+        childRunId: dispatch.childRun.child_run_id,
+        artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
+        artifact: verifierArtifact,
+        telemetry: telemetryForSoftwareDevArtifact(verifierArtifact),
+        now: options.now(),
+      });
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
       await syncIssueProgress(options.observability, result.snapshot, options.now(), `Verification passed for PR #${pr.prNumber}`);
       await syncPrProgress(options.observability, {
@@ -596,7 +745,7 @@ export function createProductionOrchestrator(options: {
         progress: options.progress,
       });
       manual.manual_cli_verified_issues += result.snapshot.lifecycle_state === "verified" ? 1 : 0;
-      return result.snapshot;
+      return reconcileResult("implementation_reconciled", result.snapshot);
     },
 
     async releaseIssue(input: { issueId: string; autoRelease: boolean }) {
@@ -693,7 +842,7 @@ export function createProductionOrchestrator(options: {
           now: options.now(),
           progress: options.progress,
         });
-        return { next_action: "release_artifact_rejected", issue: rejected.snapshot };
+        return reconcileResult("release_artifact_rejected", rejected.snapshot);
       }
       snapshot = options.store.getIssue(input.issueId);
 
@@ -739,24 +888,45 @@ export function createProductionOrchestrator(options: {
         snapshot = refreshed.snapshot;
         options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, refreshed.history, snapshot);
       }
-      result = release.releaseArtifact
-        ? submitChildArtifactPayload({
-            snapshot,
-            workflow,
-            childRunId: latestChildRunIdForRole(snapshot, releaseRole) ?? `release-${input.issueId}`,
-            artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
-            artifact: release.releaseArtifact,
-            telemetry: telemetryForSoftwareDevArtifact(release.releaseArtifact),
-            now: options.now(),
-          })
-        : submitConfirmedRelease({
-            snapshot,
-            workflow,
-            mergeSha: release.mergeSha,
-            syncWorktree: release.syncWorktree,
-            now: options.now(),
-          });
+      if (!release.releaseArtifact) {
+        const rejected = agentArtifactRejectedResult({
+          snapshot,
+          workflow,
+          error: domainArtifactRequiredError("release_result", "releaseVerifiedItem must return a release_result artifact"),
+          now: options.now(),
+          eventType: "release_artifact_rejected",
+        });
+        options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, rejected.history, rejected.snapshot);
+        await syncIssueProgress(options.observability, rejected.snapshot, options.now(), rejected.snapshot.runtime_context_json.last_error ?? "Missing release artifact");
+        await syncProjectProjection(options.observability, manual, options.store, rejected.snapshot, workflow, options.projectId, {
+          persistSyncedMarker: true,
+          persistRetryMarker: true,
+          now: options.now(),
+          progress: options.progress,
+        });
+        return reconcileResult("release_artifact_rejected", rejected.snapshot);
+      }
+
+      result = submitChildArtifactPayload({
+        snapshot,
+        workflow,
+        childRunId: latestChildRunIdForRole(snapshot, releaseRole) ?? `release-${input.issueId}`,
+        artifactHistoryId: options.store.listHistory(input.issueId).length + 1,
+        artifact: release.releaseArtifact,
+        telemetry: telemetryForSoftwareDevArtifact(release.releaseArtifact),
+        now: options.now(),
+      });
       options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
+      if (release.syncWorktree) {
+        const syncRefresh = submitSyncWorktreeRefreshResult({
+          snapshot: result.snapshot,
+          workflow,
+          syncWorktree: release.syncWorktree,
+          now: options.now(),
+        });
+        result.snapshot = syncRefresh.snapshot;
+        options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, syncRefresh.history, result.snapshot);
+      }
       const releaseIssueUpdate = releaseIssueUpdateFromSnapshot(result.snapshot);
       const releaseProgressMessage = releaseIssueUpdate?.comment_summary ?? `Release completed with merge ${release.mergeSha}`;
       result.snapshot = await cleanupTerminalWorktreeIfConfigured({
@@ -2656,6 +2826,29 @@ function releaseIssueUpdateFromSnapshot(snapshot: IssueSnapshot): {
       ? { labels_to_remove: record.labels_to_remove.filter((label): label is string => typeof label === "string") }
       : {}),
   };
+}
+
+function reconcileResult(nextAction: string, issue: IssueSnapshot): ReconcileIssueResult {
+  if (!reconcileNextActionValues.includes(nextAction as ReconcileNextAction)) {
+    throw new Error(`Unknown reconcile next_action: ${nextAction}`);
+  }
+  return {
+    next_action: nextAction as ReconcileNextAction,
+    issue,
+  };
+}
+
+function isReconcileIssueResult(value: unknown): value is ReconcileIssueResult {
+  if (typeof value !== "object" || value === null) return false;
+  const record = value as { next_action?: unknown; issue?: unknown };
+  return typeof record.next_action === "string" &&
+    reconcileNextActionValues.includes(record.next_action as ReconcileNextAction) &&
+    typeof record.issue === "object" &&
+    record.issue !== null;
+}
+
+function domainArtifactRequiredError(artifactKind: string, message: string): ArtifactValidationError {
+  return new ArtifactValidationError("ARTIFACT_MISSING_FIELD", artifactKind, message);
 }
 
 function isAgentArtifactRejection(error: unknown): boolean {

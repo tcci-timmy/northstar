@@ -1090,6 +1090,98 @@ test("reconcile treats implementation agent contract failures as retryable witho
   }
 });
 
+test("reconcile resolves exception policy before any worker finalization", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-exception-policy-first-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+
+  try {
+    store.createIssue(newIssueSnapshot("github:160", {
+      lifecycle_state: "exception",
+      stage_cursor: "release",
+      runtime_context_json: {
+        issue_packet: {
+          issue_number: "160",
+          title: "Exception-first reconcile",
+          raw_text: "Exception reconcile should resolve policy only.",
+          source_url: "https://github.test/owner/repo/issues/160",
+        },
+        branch: "northstar/160",
+        exception: {
+          id: "exc-160",
+          state: "pending_reconcile",
+          source_lifecycle: "releasing",
+          source_stage: "release",
+          source_role: "release_agent",
+          category: "runtime_invariant",
+          severity: "retryable",
+          retryable: true,
+          summary: "worker_artifact_rejected_retryable",
+          attempt_count: 1,
+          payload: {
+            error: "agent result role must be release_agent",
+          },
+          created_at: "2026-06-02T00:00:00.000Z",
+          last_reconciled_at: null,
+        },
+      },
+    }));
+
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new ThrowingDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    const result = await orchestrator.reconcileIssue({ issueId: "github:160" });
+    const snapshot = store.getIssue("github:160");
+    const history = store.listHistory("github:160");
+
+    assert.equal(result.next_action, "exception_resolved");
+    assert.equal(snapshot.lifecycle_state, "ready");
+    assert.equal(snapshot.runtime_context_json.stage_cursor, "release");
+    assert.equal(snapshot.runtime_context_json.exception?.state, "resolved");
+    assert.equal(history.some((entry) => entry.event_type === "exception_resolved"), true);
+    assert.equal(history.some((entry) => entry.event_type === "worker_artifact_rejected"), false);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("reconcile verifies in-place without routing through implementation finalize", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-verifying-in-place-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+
+  try {
+    store.createIssue(verifyingIssueSnapshot(161));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new DeterministicHost(),
+      domain: new ThrowingDomainDriver(),
+      workflowPath: "tests/fixtures/workflows/issue-to-pr-release.yaml",
+      now: () => "2026-06-02T00:00:00.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    const result = await orchestrator.reconcileIssue({ issueId: "github:161" });
+    const snapshot = store.getIssue("github:161");
+    const history = store.listHistory("github:161");
+
+    assert.equal(result.next_action, "verification_reconciled");
+    assert.equal(snapshot.lifecycle_state, "verified");
+    assert.equal(history.some((entry) => entry.event_type === "child_artifact_received"), true);
+    assert.equal(history.some((entry) => entry.event_type === "worker_artifact_rejected"), false);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("reconcile treats typed artifact validation failures as retryable issue recovery", async () => {
   const dir = await mkdtemp(join(tmpdir(), "northstar-reconcile-artifact-validation-retryable-"));
   const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
@@ -3081,6 +3173,49 @@ function runningIssueSnapshot(issueNumber: number) {
         source_url: `https://github.test/owner/repo/issues/${issueNumber}`,
       },
       branch: `northstar/issue-${issueNumber}`,
+    },
+    worktree_path: `/repo/.northstar/runtime/worktrees/issue-${issueNumber}`,
+  });
+}
+
+function verifyingIssueSnapshot(issueNumber: number) {
+  return newIssueSnapshot(`github:${issueNumber}`, {
+    lifecycle_state: "verifying",
+    current_session_id: `root-verify-${issueNumber}`,
+    owner_lease: {
+      lease_id: `lease-verification-github:${issueNumber}`,
+      root_session_id: `root-verify-${issueNumber}`,
+      role: "verifier_agent",
+      generation: 1,
+      heartbeat_seq: 0,
+      last_heartbeat_at: "2026-06-02T00:00:00.000Z",
+      expires_at: "2026-06-02T00:10:00.000Z",
+    },
+    stage_cursor: "verification",
+    child_runs: [{
+      child_run_id: `verify-child-${issueNumber}`,
+      lease_id: `lease-verification-github:${issueNumber}`,
+      root_session_id: `root-verify-${issueNumber}`,
+      role: "verifier_agent",
+      status: "running",
+      session_id: `verify-session-${issueNumber}`,
+      started_at: "2026-06-02T00:00:00.000Z",
+      last_seen_at: "2026-06-02T00:00:00.000Z",
+    }],
+    runtime_context_json: {
+      issue_packet: {
+        issue_number: String(issueNumber),
+        title: `Verifying issue ${issueNumber}`,
+        raw_text: "Reconcile should finish verification without implementation finalize",
+        source_url: `https://github.test/owner/repo/issues/${issueNumber}`,
+      },
+      branch: `northstar/${issueNumber}`,
+      pr: {
+        prNumber: issueNumber + 10,
+        prUrl: `https://github.test/owner/repo/pull/${issueNumber + 10}`,
+        branch: `northstar/${issueNumber}`,
+        commitSha: `head-${issueNumber}`,
+      },
     },
     worktree_path: `/repo/.northstar/runtime/worktrees/issue-${issueNumber}`,
   });
