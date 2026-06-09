@@ -12,9 +12,14 @@ import type { HostCapabilityReport } from "../adapters/host/capabilities.ts";
 import { lifecycleStates } from "../types/control-plane.ts";
 import type { WorkflowDefinition } from "../types/workflow.ts";
 import { ArtifactValidationError, artifactRejectionHistory, validateArtifactPayload } from "./artifacts.ts";
+import {
+  activeLifecycleStates,
+  isActiveLifecycleState,
+  isTerminalLifecycleState,
+  terminalLifecycleStates,
+} from "./lifecycle-policy.ts";
 
-export const activeLifecycleStates = ["claimed", "running", "verifying", "releasing"];
-export const terminalLifecycleStates = ["completed", "cancelled", "failed", "quarantined"];
+export { activeLifecycleStates, terminalLifecycleStates };
 
 type ReleaseSyncWorktreeEvent = {
   status: "synced" | "failed" | "skipped";
@@ -233,9 +238,7 @@ export function isLifecycleState(value: unknown): value is LifecycleState {
   return typeof value === "string" && lifecycleStates.includes(value);
 }
 
-export function isTerminalLifecycleState(value: unknown): value is "completed" | "cancelled" | "failed" | "quarantined" {
-  return typeof value === "string" && terminalLifecycleStates.includes(value);
-}
+export { isTerminalLifecycleState };
 
 export function normalizeTerminalRuntime(snapshot: IssueSnapshot): boolean {
   if (!isTerminalLifecycleState(snapshot.lifecycle_state)) {
@@ -271,81 +274,100 @@ export function normalizeTerminalRuntime(snapshot: IssueSnapshot): boolean {
   return changed;
 }
 
+type RuntimeEventHandlers = {
+  [K in RuntimeEvent["type"]]: (
+    result: StateMachineResult,
+    workflow: WorkflowDefinition,
+    event: Extract<RuntimeEvent, { type: K }>,
+  ) => void;
+};
+
+const runtimeEventHandlers: RuntimeEventHandlers = {
+  claim_owner_lease: (result, workflow, event) => {
+    claimOwnerLease(result, workflow, event.lease);
+  },
+  heartbeat: (result, _workflow, event) => {
+    recordHeartbeat(result, event);
+  },
+  artifact_submitted: (result, _workflow, event) => {
+    appendHistory(result, "artifact_submitted", event);
+  },
+  start_stage: (result, workflow, event) => {
+    startStage(result, workflow, event);
+  },
+  record_stream_session: (result, _workflow, event) => {
+    recordStreamSession(result, event);
+  },
+  child_artifact: (result, workflow, event) => {
+    applyChildArtifact(result, workflow, event);
+  },
+  projection_result: (result, _workflow, event) => {
+    recordProjectionFailure(result, event);
+  },
+  pull_request_recorded: (result, _workflow, event) => {
+    recordPullRequest(result, event);
+  },
+  release_result: (result, _workflow, event) => {
+    recordReleaseResult(result, event);
+  },
+  sync_worktree_refresh_result: (result, _workflow, event) => {
+    recordSyncWorktreeRefresh(result, event.sync_worktree, event.at);
+  },
+  unexpected_external_merge_detected: (result, _workflow, event) => {
+    recordUnexpectedExternalMergeDetected(result, event);
+  },
+  external_merge_detected: (result, _workflow, event) => {
+    recordExternalMergeDetected(result, event);
+  },
+  external_issue_closed_detected: (result, _workflow, event) => {
+    recordExternalIssueClosedDetected(result, event);
+  },
+  effect_result: (result, _workflow, event) => {
+    recordEffectResult(result, event);
+  },
+  exception_raised: (result, workflow, event) => {
+    raiseException(result, workflow, event);
+  },
+  resume_quarantined: (result, _workflow, event) => {
+    resumeQuarantined(result, event);
+  },
+  operator_resume_to_ready: (result, workflow, event) => {
+    operatorResumeToReady(result, workflow, event);
+  },
+  verifier_artifact_recovered: (result, workflow, event) => {
+    recordVerifierArtifactRecovered(result, workflow, event);
+  },
+  gate_result: (result, workflow, event) => {
+    applyGateResult(result, workflow, event);
+  },
+  release_approval_required: (result, workflow, event) => {
+    requireReleaseApproval(result, workflow, event);
+  },
+  start_release: (result, workflow, event) => {
+    startRelease(result, workflow, event);
+  },
+  operator_quarantine: (result, _workflow, event) => {
+    quarantineIssue(result, event.reason);
+  },
+};
+
 function applyRuntimeEvent(
   result: StateMachineResult,
   workflow: WorkflowDefinition,
   event: RuntimeEvent,
 ): void {
-  switch (event.type) {
-    case "claim_owner_lease":
-      claimOwnerLease(result, workflow, event.lease);
-      return;
-    case "heartbeat":
-      recordHeartbeat(result, event);
-      return;
-    case "artifact_submitted":
-      appendHistory(result, "artifact_submitted", event);
-      return;
-    case "start_stage":
-      startStage(result, workflow, event);
-      return;
-    case "record_stream_session":
-      recordStreamSession(result, event);
-      return;
-    case "child_artifact":
-      applyChildArtifact(result, workflow, event);
-      return;
-    case "projection_result":
-      recordProjectionFailure(result, event);
-      return;
-    case "pull_request_recorded":
-      recordPullRequest(result, event);
-      return;
-    case "release_result":
-      recordReleaseResult(result, event);
-      return;
-    case "sync_worktree_refresh_result":
-      recordSyncWorktreeRefresh(result, event.sync_worktree, event.at);
-      return;
-    case "unexpected_external_merge_detected":
-      recordUnexpectedExternalMergeDetected(result, event);
-      return;
-    case "external_merge_detected":
-      recordExternalMergeDetected(result, event);
-      return;
-    case "external_issue_closed_detected":
-      recordExternalIssueClosedDetected(result, event);
-      return;
-    case "effect_result":
-      recordEffectResult(result, event);
-      return;
-    case "exception_raised":
-      raiseException(result, workflow, event);
-      return;
-    case "resume_quarantined":
-      resumeQuarantined(result, event);
-      return;
-    case "operator_resume_to_ready":
-      operatorResumeToReady(result, workflow, event);
-      return;
-    case "verifier_artifact_recovered":
-      recordVerifierArtifactRecovered(result, workflow, event);
-      return;
-    case "gate_result":
-      applyGateResult(result, workflow, event);
-      return;
-    case "release_approval_required":
-      requireReleaseApproval(result, workflow, event);
-      return;
-    case "start_release":
-      startRelease(result, workflow, event);
-      return;
-    case "operator_quarantine":
-      result.snapshot.lifecycle_state = "quarantined";
-      normalizeTerminalRuntime(result.snapshot);
-      appendHistory(result, "operator_quarantine", { reason: event.reason });
-      return;
-  }
+  const handler = runtimeEventHandlers[event.type] as (
+    result: StateMachineResult,
+    workflow: WorkflowDefinition,
+    event: RuntimeEvent,
+  ) => void;
+  handler(result, workflow, event);
+}
+
+function quarantineIssue(result: StateMachineResult, reason: string): void {
+  result.snapshot.lifecycle_state = "quarantined";
+  normalizeTerminalRuntime(result.snapshot);
+  appendHistory(result, "operator_quarantine", { reason });
 }
 
 function claimOwnerLease(result: StateMachineResult, workflow: WorkflowDefinition, lease: OwnerLease): void {
@@ -1431,7 +1453,7 @@ function addMessage(result: StateMachineResult, code: string, message: string): 
 }
 
 function isActive(state: LifecycleState): boolean {
-  return activeLifecycleStates.includes(state);
+  return isActiveLifecycleState(state);
 }
 
 function addSeconds(value: string, seconds: number): string {

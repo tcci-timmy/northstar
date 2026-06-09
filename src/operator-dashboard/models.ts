@@ -5,7 +5,7 @@ export const northstarHostAdapters = ["codex", "opencode", "pi"] as const satisf
 export const northstarWizardPhases = ["plan", "setup", "execute", "monitor", "recovery", "report"] as const;
 export type NorthstarWizardPhase = typeof northstarWizardPhases[number];
 
-export type OperatorActionName = "intake" | "start" | "reconcile" | "release" | "repair-runtime" | "retry-sync" | "resume" | "inspect";
+export type OperatorActionName = "intake" | "start" | "reconcile" | "release" | "repair-runtime" | "retry-sync" | "resume" | "quarantine" | "inspect";
 export interface NorthstarOperatorActionDescriptor {
   action: OperatorActionName;
   label: string;

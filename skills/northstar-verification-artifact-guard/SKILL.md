@@ -21,8 +21,9 @@ description: Use when producing verification_result artifacts in Northstar issue
    - `blocked/failed_retryable => retryable=true`
    - `pass/failed_terminal => retryable=false`
 3. Use `pass` only when pass-gate fields are complete.
-4. If pass-gate fails, use `failed_retryable` with correct owner + feedback array.
-5. Run self-check checklist.
+4. **Browser hard gate**: if `browser_evidence.required=true`, you must set `browser_evidence.ran=true` and include positive `tests_passed` plus non-empty `screenshots`.
+5. If pass-gate fails, use `failed_retryable` with correct owner + feedback array.
+6. Run self-check checklist.
 
 ## Success template (`status=pass`)
 ```json
@@ -85,7 +86,8 @@ description: Use when producing verification_result artifacts in Northstar issue
 - `review.requirements_passed` and `review.code_review_passed` are booleans.
 - `functional_review` exists.
 - `browser_evidence` exists.
-- If `browser_evidence.ran=true`: `tests_passed > 0` and screenshots non-empty.
+- If `browser_evidence.required=true`: `browser_evidence.ran` must be `true`.
+- If `browser_evidence.required=true` or `browser_evidence.ran=true`: `tests_passed > 0` and `screenshots` non-empty.
 - `workspace_evidence` is present and matched.
 - `release_recommendation=ready_for_release`.
 - `artifact_kind/role/issue_number` still match locked identity.
@@ -99,4 +101,5 @@ description: Use when producing verification_result artifacts in Northstar issue
 ## Frequent failure signature -> prevention
 - `agent result role must be verifier_agent` -> never modify locked `role`.
 - feedback validation errors -> owner + matching feedback array must be paired.
-- browser evidence pass failures -> if browser ran, always include tests_passed and screenshots.
+- `ARTIFACT_BROWSER_EVIDENCE_REQUIRED at browser_evidence.ran` -> never return `pass` with `browser_evidence.required=true` and `ran=false`.
+- browser evidence pass failures -> when browser is required or ran, always include `tests_passed>0` and non-empty `screenshots`.

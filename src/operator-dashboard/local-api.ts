@@ -4,8 +4,8 @@ import type { ReconcileIssueResult } from "../orchestrator/cycle.ts";
 import { normalizeRuntimePath } from "../adapters/platform/paths.ts";
 import { CLI_COMMANDS } from "../cli/northstar.ts";
 import { createProductionOrchestratorFromDefaultFactory } from "../orchestrator/production-factory.ts";
+import { isActiveLifecycleState } from "../runtime/lifecycle-policy.ts";
 import { SqliteControlPlaneStore } from "../runtime/store.ts";
-import type { LifecycleState } from "../types/control-plane.ts";
 import type {
   NorthstarBoard,
   NorthstarIssueDetail,
@@ -45,10 +45,9 @@ const allowedOperatorActions = new Set<OperatorActionName>([
   "release",
   "retry-sync",
   "resume",
+  "quarantine",
   "inspect",
 ]);
-
-const activeLifecycleStates = new Set<LifecycleState>(["claimed", "running", "verifying", "releasing"]);
 
 export function createNorthstarLocalApi(input: { configPath: string; now?: () => string }): NorthstarLocalApi {
   const now = input.now ?? (() => new Date().toISOString());
@@ -102,7 +101,7 @@ export function createNorthstarLocalApi(input: { configPath: string; now?: () =>
         hasConfig: true,
         hostAdapter: config.runtime.hostAdapter,
         issueCount: cards.length,
-        activeIssueCount: cards.filter((card) => activeLifecycleStates.has(card.lifecycle)).length,
+        activeIssueCount: cards.filter((card) => isActiveLifecycleState(card.lifecycle)).length,
         hasRetryableFailures: cards.some((card) => card.nextRecommendedAction === "retry-sync" || card.projectionFailure),
         planIssuesCliAvailable: CLI_COMMANDS.includes("plan-issues"),
       });
@@ -160,11 +159,11 @@ function validateOperatorAction(request: OperatorActionRequest): Exclude<Operato
   if (!allowedOperatorActions.has(action as OperatorActionName)) {
     throw new Error(`NORTHSTAR_OPERATOR_ACTION_NOT_ALLOWED: ${action}`);
   }
-  if (action === "release" && request.confirmed !== true) {
-    throw new Error("NORTHSTAR_OPERATOR_ACTION_REQUIRES_CONFIRMATION: release");
+  if ((action === "release" || action === "quarantine") && request.confirmed !== true) {
+    throw new Error(`NORTHSTAR_OPERATOR_ACTION_REQUIRES_CONFIRMATION: ${action}`);
   }
-  if (action === "resume" && (!request.reason || request.reason.trim().length === 0)) {
-    throw new Error("NORTHSTAR_OPERATOR_ACTION_REQUIRES_REASON: resume");
+  if ((action === "resume" || action === "quarantine") && (!request.reason || request.reason.trim().length === 0)) {
+    throw new Error(`NORTHSTAR_OPERATOR_ACTION_REQUIRES_REASON: ${action}`);
   }
   if (action === "resume" && request.targetLifecycle !== undefined && !isResumeTargetLifecycle(request.targetLifecycle)) {
     throw new Error("NORTHSTAR_OPERATOR_ACTION_INVALID_TARGET: resume");
@@ -182,6 +181,7 @@ async function runAllowedIssueAction(
     releaseIssue(input: { issueId: string; autoRelease: boolean }): Promise<unknown>;
     repairRuntime(input: { issueId?: string }): Promise<unknown>;
     retrySyncIssue(input: { issueId: string }): Promise<unknown>;
+    quarantineIssue(input: { issueId: string; reason: string }): Promise<unknown>;
     resumeIssue(input: { issueId: string; reason: string; targetLifecycle: ResumeTargetLifecycle }): Promise<unknown>;
     inspectIssue(input: { issueId: string }): unknown;
   },
@@ -203,6 +203,12 @@ async function runAllowedIssueAction(
   }
   if (action === "retry-sync") {
     return await orchestrator.retrySyncIssue({ issueId: request.issueId });
+  }
+  if (action === "quarantine") {
+    return await orchestrator.quarantineIssue({
+      issueId: request.issueId,
+      reason: request.reason ?? "operator quarantine",
+    });
   }
   if (action === "resume") {
     return await orchestrator.resumeIssue({

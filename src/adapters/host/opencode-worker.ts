@@ -8,7 +8,7 @@ import type {
 import { buildCapabilityReport } from "./capabilities.ts";
 import { applyRoleSkillsToPrompt } from "./skill-loader.ts";
 import { openCodeLoader } from "./sdk-loaders.ts";
-import { resolveWorkspaceDirectory } from "./workspace-directory.ts";
+import { resolveWorkerRunContext, withExecutionTimeout } from "./worker-execution.ts";
 
 export class OpenCodeSdkSoftwareDevWorker implements SoftwareDevWorker {
   private readonly loader: () => Promise<unknown>;
@@ -30,15 +30,30 @@ export class OpenCodeSdkSoftwareDevWorker implements SoftwareDevWorker {
   }
 
   async runImplementation(input: SoftwareDevWorkerInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("implement", input, this.implementationTimeoutMs, await resolveWorkspaceDirectory(input.worktree_path, this.workingDirectory));
+    return await this.run("implement", input, await resolveWorkerRunContext({
+      input,
+      fallbackTimeoutMs: this.implementationTimeoutMs,
+      defaultWorkingDirectory: this.workingDirectory,
+      useWorktreePath: true,
+    }));
   }
 
   async runVerification(input: SoftwareDevVerificationInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("verify", input, this.verificationTimeoutMs, await resolveWorkspaceDirectory(input.worktree_path, this.workingDirectory));
+    return await this.run("verify", input, await resolveWorkerRunContext({
+      input,
+      fallbackTimeoutMs: this.verificationTimeoutMs,
+      defaultWorkingDirectory: this.workingDirectory,
+      useWorktreePath: true,
+    }));
   }
 
   async runRelease(input: SoftwareDevReleaseInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("release", input, this.verificationTimeoutMs, this.workingDirectory);
+    return await this.run("release", input, await resolveWorkerRunContext({
+      input,
+      fallbackTimeoutMs: this.verificationTimeoutMs,
+      defaultWorkingDirectory: this.workingDirectory,
+      useWorktreePath: false,
+    }));
   }
 
   async dispose(): Promise<void> {
@@ -48,21 +63,28 @@ export class OpenCodeSdkSoftwareDevWorker implements SoftwareDevWorker {
   private async run(
     role: "implement" | "verify" | "release",
     input: SoftwareDevWorkerInput | SoftwareDevVerificationInput | SoftwareDevReleaseInput,
-    fallbackTimeoutMs: number,
-    workingDirectory = this.workingDirectory,
+    runContext: { timeoutMs: number; workingDirectory: string },
   ): Promise<SoftwareDevWorkerResult> {
-    const timeoutMs = input.timeout_ms ?? fallbackTimeoutMs;
+    const { timeoutMs, workingDirectory } = runContext;
     const startedAt = Date.now();
     const skillLoad = applyRoleSkillsToPrompt(input.prompt, input.role?.load_skills);
     const agent = input.role?.agent ?? "build";
     const client = await this.client();
-    const root = await withTimeout(client.startRoot(skillLoad.prompt, workingDirectory, agent), timeoutMs, `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} root session timed out or could not authenticate`);
+    const root = await withExecutionTimeout({
+      operation: client.startRoot(skillLoad.prompt, workingDirectory, agent),
+      timeoutMs,
+      timeoutMessage: `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} root session timed out or could not authenticate`,
+    });
     await input.on_stream_session_started?.({
       stream_adapter: "opencode",
       stream_session_id: root.id,
       stream_root_session_id: root.id,
     });
-    const child = await withTimeout(client.startChild(root.id, skillLoad.prompt, workingDirectory), timeoutMs, `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} child run timed out or could not authenticate`);
+    const child = await withExecutionTimeout({
+      operation: client.startChild(root.id, skillLoad.prompt, workingDirectory),
+      timeoutMs,
+      timeoutMessage: `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} child run timed out or could not authenticate`,
+    });
     return {
       root_session_id: root.id,
       child_run_id: child.id,
@@ -205,16 +227,3 @@ function formatOpenCodeError(error: unknown): string {
   return JSON.stringify(error);
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}

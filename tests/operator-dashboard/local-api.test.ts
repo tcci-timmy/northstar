@@ -48,13 +48,17 @@ test("local API rejects non-allowlisted operator actions", async () => {
   }
 });
 
-test("local API requires confirmation for release actions", async () => {
+test("local API requires confirmation for release and quarantine actions", async () => {
   const fixture = await createLocalApiFixture();
   try {
     const api = createNorthstarLocalApi({ configPath: fixture.configPath });
 
     await assert.rejects(
       () => api.runIssueAction({ action: "release", issueId: "github:11" }),
+      /NORTHSTAR_OPERATOR_ACTION_REQUIRES_CONFIRMATION/,
+    );
+    await assert.rejects(
+      () => api.runIssueAction({ action: "quarantine", issueId: "github:11", reason: "pause" }),
       /NORTHSTAR_OPERATOR_ACTION_REQUIRES_CONFIRMATION/,
     );
   } finally {
@@ -72,6 +76,10 @@ test("local API requires reason and valid target for resume actions", async () =
       /NORTHSTAR_OPERATOR_ACTION_REQUIRES_REASON: resume/,
     );
     await assert.rejects(
+      () => api.runIssueAction({ action: "quarantine", issueId: "github:11", confirmed: true }),
+      /NORTHSTAR_OPERATOR_ACTION_REQUIRES_REASON: quarantine/,
+    );
+    await assert.rejects(
       () => api.runIssueAction({ action: "resume", issueId: "github:12", reason: "fixed", targetLifecycle: "invalid" as never }),
       /NORTHSTAR_OPERATOR_ACTION_INVALID_TARGET: resume/,
     );
@@ -80,7 +88,7 @@ test("local API requires reason and valid target for resume actions", async () =
   }
 });
 
-test("local API supports repair-runtime and resume issue actions", async () => {
+test("local API supports repair-runtime, quarantine, and resume issue actions", async () => {
   const fixture = await createLocalApiFixture();
   try {
     const api = createNorthstarLocalApi({ configPath: fixture.configPath });
@@ -88,6 +96,12 @@ test("local API supports repair-runtime and resume issue actions", async () => {
     process.env.GITHUB_TOKEN = "test-token";
     try {
       const repaired = await api.runIssueAction({ action: "repair-runtime", issueId: "github:11" });
+      const quarantined = await api.runIssueAction({
+        action: "quarantine",
+        issueId: "github:11",
+        reason: "operator pause",
+        confirmed: true,
+      });
       const resumed = await api.runIssueAction({
         action: "resume",
         issueId: "github:12",
@@ -96,6 +110,8 @@ test("local API supports repair-runtime and resume issue actions", async () => {
       });
 
       assert.equal(repaired.action, "repair-runtime");
+      assert.equal(quarantined.action, "quarantine");
+      assert.equal(quarantined.updatedIssue?.snapshot.lifecycle_state, "quarantined");
       assert.equal(resumed.action, "resume");
       assert.equal(resumed.updatedIssue?.snapshot.lifecycle_state, "ready");
       assert.equal(resumed.nextRecommendedAction, "start");

@@ -7,7 +7,8 @@ import { issuePacketId, type IssuePacket } from "../intake/types.ts";
 import { ArtifactValidationError } from "../runtime/artifacts.ts";
 import { releaseActiveRuntimeOwnership, repairSnapshot } from "../runtime/repair.ts";
 import { resolveExceptionPolicy } from "../runtime/exception-policy.ts";
-import { activeLifecycleStates, applyRuntimeEvents, terminalLifecycleStates, type RuntimeEvent } from "../runtime/state-machine.ts";
+import { applyRuntimeEvents, type RuntimeEvent } from "../runtime/state-machine.ts";
+import { activeLifecycleStates, terminalLifecycleStates } from "../runtime/lifecycle-policy.ts";
 import { SqliteControlPlaneStore } from "../runtime/store.ts";
 import type { HistoryEntry, IssueSnapshot, RuntimeContext } from "../types/control-plane.ts";
 import type { HostAdapter } from "../types/host.ts";
@@ -18,6 +19,7 @@ import { telemetryForSoftwareDevArtifact } from "./software-dev-driver.ts";
 import { parseIssueDependencyMetadata } from "./dependencies.ts";
 import { dispatchStageRoot } from "./host-dispatch.ts";
 import { claimAndStartRelease, claimAndStartStage, submitChildArtifactPayload, submitExternalMerge, submitPullRequestRecorded, submitSyncWorktreeRefreshResult } from "./issue-flow.ts";
+import { commitIssueTransition } from "./issue-transition.ts";
 import { inspectIssueSnapshot } from "./inspect.ts";
 import { emptyManualCliMetrics } from "./metrics.ts";
 import { resolveProductionWorkflowPath } from "./workflow-path.ts";
@@ -202,7 +204,11 @@ export function createProductionOrchestrator(options: {
           now: options.now(),
           ttlSeconds: options.leaseTimeoutSeconds,
         });
-        options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
+        commitIssueTransition({
+          store: options.store,
+          issueId: input.issueId,
+          transition: result,
+        });
         await syncIssueProgress(options.observability, result.snapshot, options.now(), "Release started");
         await syncProjectProjection(options.observability, manual, options.store, result.snapshot, workflow, options.projectId, {
           progress: options.progress,
@@ -245,7 +251,11 @@ export function createProductionOrchestrator(options: {
           error,
           now: options.now(),
         });
-        options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, blocked.history, blocked.snapshot);
+        commitIssueTransition({
+          store: options.store,
+          issueId: input.issueId,
+          transition: blocked,
+        });
         await syncIssueProgress(options.observability, blocked.snapshot, options.now(), `Dispatch blocked: ${errorMessage(error)}`);
         await syncProjectProjection(options.observability, manual, options.store, blocked.snapshot, workflow, options.projectId, {
           progress: options.progress,
@@ -278,7 +288,11 @@ export function createProductionOrchestrator(options: {
         worktree_path: prepared.worktreePath,
         branch: prepared.branch,
       };
-      options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, result.history, result.snapshot);
+      commitIssueTransition({
+        store: options.store,
+        issueId: input.issueId,
+        transition: result,
+      });
       await syncIssueProgress(options.observability, result.snapshot, options.now(), "Implementation started");
       await syncProjectProjection(options.observability, manual, options.store, result.snapshot, workflow, options.projectId, {
         progress: options.progress,
@@ -301,7 +315,11 @@ export function createProductionOrchestrator(options: {
           now: options.now(),
         });
         if (refreshedPullRequest) {
-          options.store.appendHistoryBatchAndUpdateSnapshot(input.issueId, refreshedPullRequest.history, refreshedPullRequest.snapshot);
+          commitIssueTransition({
+            store: options.store,
+            issueId: input.issueId,
+            transition: refreshedPullRequest,
+          });
           snapshot = refreshedPullRequest.snapshot;
         }
 

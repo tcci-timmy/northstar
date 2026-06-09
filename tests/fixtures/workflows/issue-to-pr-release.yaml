@@ -159,15 +159,13 @@ workflow:
         on_exhausted:
           type: quarantine
 
-      - name: verifier_artifact_rejected_returns_to_implementation
+      - name: verifier_artifact_rejected_retries_verifier
         match:
           category: runtime_invariant
           summary: artifact_rejected_retryable
+          source_stage: verification
         action:
-          type: return_to_stage
-          target_stage: implementation
-          carry_forward:
-            - error
+          type: retry_same_stage
         on_exhausted:
           type: quarantine
 

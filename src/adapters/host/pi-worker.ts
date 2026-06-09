@@ -11,7 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { buildCapabilityReport, parseHostModelReference, type HostCapabilityName } from "./capabilities.ts";
 import { applyRoleSkillsToPrompt } from "./skill-loader.ts";
 import { piLoader } from "./sdk-loaders.ts";
-import { resolveWorkspaceDirectory } from "./workspace-directory.ts";
+import { resolveWorkerRunContext, withExecutionTimeout } from "./worker-execution.ts";
 
 export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
   private readonly loader: () => Promise<unknown>;
@@ -32,24 +32,38 @@ export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
   }
 
   async runImplementation(input: SoftwareDevWorkerInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("implement", input, this.implementationTimeoutMs, await resolveWorkspaceDirectory(input.worktree_path, this.workingDirectory));
+    return await this.run("implement", input, await resolveWorkerRunContext({
+      input,
+      fallbackTimeoutMs: this.implementationTimeoutMs,
+      defaultWorkingDirectory: this.workingDirectory,
+      useWorktreePath: true,
+    }));
   }
 
   async runVerification(input: SoftwareDevVerificationInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("verify", input, this.verificationTimeoutMs, await resolveWorkspaceDirectory(input.worktree_path, this.workingDirectory));
+    return await this.run("verify", input, await resolveWorkerRunContext({
+      input,
+      fallbackTimeoutMs: this.verificationTimeoutMs,
+      defaultWorkingDirectory: this.workingDirectory,
+      useWorktreePath: true,
+    }));
   }
 
   async runRelease(input: SoftwareDevReleaseInput): Promise<SoftwareDevWorkerResult> {
-    return await this.run("release", input, this.verificationTimeoutMs, this.workingDirectory);
+    return await this.run("release", input, await resolveWorkerRunContext({
+      input,
+      fallbackTimeoutMs: this.verificationTimeoutMs,
+      defaultWorkingDirectory: this.workingDirectory,
+      useWorktreePath: false,
+    }));
   }
 
   private async run(
     role: "implement" | "verify" | "release",
     input: SoftwareDevWorkerInput | SoftwareDevVerificationInput | SoftwareDevReleaseInput,
-    fallbackTimeoutMs: number,
-    workingDirectory = this.workingDirectory,
+    runContext: { timeoutMs: number; workingDirectory: string },
   ): Promise<SoftwareDevWorkerResult> {
-    const timeoutMs = input.timeout_ms ?? fallbackTimeoutMs;
+    const { timeoutMs, workingDirectory } = runContext;
     const skillLoad = applyRoleSkillsToPrompt(input.prompt, input.role?.load_skills);
     const sdk = adaptPiSdk(await this.loader());
     const modelResolution = resolvePiModel(sdk, input.role?.model);
@@ -93,12 +107,12 @@ export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
     });
     let finalResponse: string;
     try {
-      finalResponse = await withTimeout(
-        promptRun.promise,
+      finalResponse = await withExecutionTimeout({
+        operation: promptRun.promise,
         timeoutMs,
-        `PI_CREDENTIAL_MISSING: Pi ${role} worker timed out or could not authenticate`,
-        promptRun.cleanup,
-      );
+        timeoutMessage: `PI_CREDENTIAL_MISSING: Pi ${role} worker timed out or could not authenticate`,
+        onTimeout: promptRun.cleanup,
+      });
     } finally {
       promptRun.cleanup();
     }
@@ -458,28 +472,3 @@ function safeDispose(session: Pick<PiSessionAdapter, "dispose">): void {
   }
 }
 
-async function withTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  message: string,
-  onTimeout?: () => void,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          try {
-            onTimeout?.();
-          } catch {
-            // Cleanup must not mask the timeout error that controls retry behavior.
-          }
-          reject(new Error(message));
-        }, timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}

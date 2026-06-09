@@ -550,7 +550,7 @@ test("quarantined issue keeps resume recommendation despite retryable effects", 
   assert.equal(card?.nextRecommendedAction, "resume");
 });
 
-test("release pending issue exposes approval action for the issue drawer", () => {
+test("release pending issue exposes approval and quarantine actions for the issue drawer", () => {
   const snapshot = newIssueSnapshot("github:release-pending", {
     lifecycle_state: "release_pending",
     stage_cursor: "release",
@@ -576,10 +576,15 @@ test("release pending issue exposes approval action for the issue drawer", () =>
     label: "Approve Release",
     requiresConfirmation: true,
     style: "primary",
+  }, {
+    action: "quarantine",
+    label: "Pause Issue",
+    requiresConfirmation: true,
+    style: "danger",
   }]);
 });
 
-test("releasing issue recommends reconcile and has no manual approval action", () => {
+test("releasing issue recommends reconcile and still allows manual quarantine", () => {
   const snapshot = newIssueSnapshot("github:releasing", {
     lifecycle_state: "releasing",
     stage_cursor: "release",
@@ -600,7 +605,32 @@ test("releasing issue recommends reconcile and has no manual approval action", (
 
   const card = board.groups.find((group) => group.lifecycle === "releasing")?.cards[0];
   assert.equal(card?.nextRecommendedAction, "reconcile");
-  assert.deepEqual(detail.availableActions, []);
+  assert.deepEqual(detail.availableActions, [{
+    action: "quarantine",
+    label: "Pause Issue",
+    requiresConfirmation: true,
+    style: "danger",
+  }]);
+});
+
+test("cancelled issue still exposes manual quarantine action for operator pause/recovery workflows", () => {
+  const snapshot = newIssueSnapshot("github:cancelled", {
+    lifecycle_state: "cancelled",
+  });
+
+  const detail = buildNorthstarIssueDetail({
+    project,
+    snapshot,
+    history: [],
+    now: "2026-06-02T06:04:00.000Z",
+  });
+
+  assert.deepEqual(detail.availableActions, [{
+    action: "quarantine",
+    label: "Pause Issue",
+    requiresConfirmation: true,
+    style: "danger",
+  }]);
 });
 
 test("effect retry for one effect remains retry-sync after success for another effect", () => {

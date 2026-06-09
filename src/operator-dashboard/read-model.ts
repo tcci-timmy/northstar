@@ -1,4 +1,5 @@
 import { inspectIssueSnapshot } from "../orchestrator/inspect.ts";
+import { isActiveLifecycleState } from "../runtime/lifecycle-policy.ts";
 import { redactSecrets } from "../runtime/redaction.ts";
 import { lifecycleStates, type HistoryEntry, type IssueSnapshot, type LifecycleState } from "../types/control-plane.ts";
 import type { HostAdapterName } from "../config/schema.ts";
@@ -180,12 +181,10 @@ function projectTelemetryForCards(cards: NorthstarBoardCard[]): NorthstarProject
       total,
       percent: total === 0 ? 0 : Math.round((completed / total) * 100),
     },
-    activeCount: cards.filter((card) => activeLifecycleSet.has(card.lifecycle)).length,
+    activeCount: cards.filter((card) => isActiveLifecycleState(card.lifecycle)).length,
     attentionCount: cards.filter((card) => attentionCard(card)).length,
   };
 }
-
-const activeLifecycleSet = new Set<LifecycleState>(["claimed", "running", "verifying", "releasing"]);
 
 function attentionCard(card: NorthstarBoardCard): boolean {
   return card.blocked || card.projectionFailure || card.lifecycle === "failed" || card.lifecycle === "quarantined" || card.lifecycle === "exception";
@@ -230,15 +229,27 @@ function nextRecommendedAction(lifecycle: LifecycleState, history: HistoryEntry[
 
 function availableActionsForSnapshot(snapshot: IssueSnapshot, history: HistoryEntry[]): NorthstarOperatorActionDescriptor[] {
   const recommendation = nextRecommendedAction(snapshot.lifecycle_state, history, snapshot.runtime_context_json.projection_sync ?? []);
+  const actions: NorthstarOperatorActionDescriptor[] = [];
+
   if (recommendation === "approve-release") {
-    return [{
+    actions.push({
       action: "release",
       label: "Approve Release",
       requiresConfirmation: true,
       style: "primary",
-    }];
+    });
   }
-  return [];
+
+  if (snapshot.lifecycle_state !== "quarantined") {
+    actions.push({
+      action: "quarantine",
+      label: "Pause Issue",
+      requiresConfirmation: true,
+      style: "danger",
+    });
+  }
+
+  return actions;
 }
 
 function latestRetryableProjectionStatus(projectionSync: Array<Record<string, unknown>>): boolean {
