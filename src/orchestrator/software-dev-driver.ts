@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { access } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 
@@ -9,6 +10,7 @@ import {
   buildSoftwareDevAgentTask,
   parseSoftwareDevAgentResult,
   type SoftwareDevAgentTaskInput,
+  type SoftwareDevArtifactKind,
 } from "./software-dev-contract.ts";
 import type { HostCapabilityReport } from "../adapters/host/capabilities.ts";
 import { ArtifactValidationError, validateArtifactPayload } from "../runtime/artifacts.ts";
@@ -122,6 +124,38 @@ export interface SoftwareDevWorkerResult {
 export type VerifierArtifactErrorWithPullRequest = Error & { pullRequest?: PullRequestResult };
 
 const artifactTelemetry = new WeakMap<Record<string, unknown>, ChildRunTelemetry>();
+
+const stageSkillPathByArtifactKind: Record<SoftwareDevArtifactKind, URL> = {
+  implementation_result: new URL("../../skills/northstar-implementation-artifact-guard/SKILL.md", import.meta.url),
+  verification_result: new URL("../../skills/northstar-verification-artifact-guard/SKILL.md", import.meta.url),
+  release_result: new URL("../../skills/northstar-release-artifact-guard/SKILL.md", import.meta.url),
+};
+
+const stageSkillFallbackBody: Record<SoftwareDevArtifactKind, string> = {
+  implementation_result: [
+    "# Northstar Implementation Artifact Guard",
+    "- artifact_kind must be implementation_result.",
+    "- role must be implementation_agent.",
+    "- Return exactly one JSON object.",
+    "- If required fields are uncertain, return failed_retryable.",
+  ].join("\n"),
+  verification_result: [
+    "# Northstar Verification Artifact Guard",
+    "- artifact_kind must be verification_result.",
+    "- role must be verifier_agent.",
+    "- Return exactly one JSON object.",
+    "- If validation certainty is low, return failed_retryable.",
+  ].join("\n"),
+  release_result: [
+    "# Northstar Release Artifact Guard",
+    "- artifact_kind must be release_result.",
+    "- role must be release_agent.",
+    "- Return exactly one JSON object.",
+    "- If sync/cleanup evidence is incomplete, return failed_retryable.",
+  ].join("\n"),
+};
+
+const stageSkillCache = new Map<SoftwareDevArtifactKind, string>();
 
 export function telemetryForSoftwareDevArtifact(artifact: Record<string, unknown> | undefined): ChildRunTelemetry | undefined {
   return artifact ? artifactTelemetry.get(artifact) : undefined;
@@ -755,13 +789,68 @@ function buildSoftwareDevAgentStagePrompt(task: SoftwareDevAgentTaskInput["task_
   };
 }): string {
   const retryContext = retryContextInstructions(input);
+  const artifactKind = task.expected_output.artifact_kind;
+  const executionGuardrails = stageExecutionGuardrails(artifactKind);
+  const stageSkill = stageSkillContract(artifactKind);
   return [
     buildSoftwareDevAgentPrompt(task),
     "",
     ...retryContext,
     ...(retryContext.length > 0 ? [""] : []),
-    ...artifactContractInstructions(input.expectedArtifactFields, input),
+    "Execution guardrails:",
+    ...executionGuardrails.map((line) => `- ${line}`),
+    "",
+    "Stage skill (authoritative artifact contract):",
+    stageSkill,
   ].join("\n");
+}
+
+function stageExecutionGuardrails(artifactKind: SoftwareDevArtifactKind): string[] {
+  const shared = [
+    "Do not leave long-running foreground commands running (for example npm run dev).",
+    "Use terminating build/test/coverage/browser checks.",
+    "No raw logs, transcripts, browser traces, terminal logs, full logs, or secrets in the final artifact.",
+  ];
+
+  if (artifactKind === "release_result") {
+    return [
+      ...shared,
+      "Only release stage may merge PRs or close issues.",
+      "Do not change GitHub Project terminal fields from this worker stage.",
+    ];
+  }
+
+  return [
+    ...shared,
+    "Run implementation/verification commands from task.workspace.worktree_path_hint, not task.workspace.project_root_path.",
+    "Do not merge pull requests from this worker stage.",
+    "Do not close GitHub issues from this worker stage.",
+    "Do not change GitHub Project terminal fields from this worker stage.",
+  ];
+}
+
+function stageSkillContract(artifactKind: SoftwareDevArtifactKind): string {
+  const cached = stageSkillCache.get(artifactKind);
+  if (cached) return cached;
+
+  try {
+    const content = readFileSync(stageSkillPathByArtifactKind[artifactKind], "utf8");
+    const normalized = stripSkillFrontmatter(content);
+    stageSkillCache.set(artifactKind, normalized);
+    return normalized;
+  } catch {
+    const fallback = stageSkillFallbackBody[artifactKind];
+    stageSkillCache.set(artifactKind, fallback);
+    return fallback;
+  }
+}
+
+function stripSkillFrontmatter(content: string): string {
+  const normalized = content.replace(/\r\n/g, "\n").trim();
+  if (!normalized.startsWith("---\n")) return normalized;
+  const end = normalized.indexOf("\n---\n", 4);
+  if (end < 0) return normalized;
+  return normalized.slice(end + 5).trim();
 }
 
 function releaseArtifactMetadata(input: ReleaseVerifiedItemInput): {
