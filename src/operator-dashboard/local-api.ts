@@ -45,6 +45,7 @@ const allowedOperatorActions = new Set<OperatorActionName>([
   "release",
   "retry-sync",
   "resume",
+  "quarantine",
   "inspect",
 ]);
 
@@ -158,11 +159,11 @@ function validateOperatorAction(request: OperatorActionRequest): Exclude<Operato
   if (!allowedOperatorActions.has(action as OperatorActionName)) {
     throw new Error(`NORTHSTAR_OPERATOR_ACTION_NOT_ALLOWED: ${action}`);
   }
-  if (action === "release" && request.confirmed !== true) {
-    throw new Error("NORTHSTAR_OPERATOR_ACTION_REQUIRES_CONFIRMATION: release");
+  if ((action === "release" || action === "quarantine") && request.confirmed !== true) {
+    throw new Error(`NORTHSTAR_OPERATOR_ACTION_REQUIRES_CONFIRMATION: ${action}`);
   }
-  if (action === "resume" && (!request.reason || request.reason.trim().length === 0)) {
-    throw new Error("NORTHSTAR_OPERATOR_ACTION_REQUIRES_REASON: resume");
+  if ((action === "resume" || action === "quarantine") && (!request.reason || request.reason.trim().length === 0)) {
+    throw new Error(`NORTHSTAR_OPERATOR_ACTION_REQUIRES_REASON: ${action}`);
   }
   if (action === "resume" && request.targetLifecycle !== undefined && !isResumeTargetLifecycle(request.targetLifecycle)) {
     throw new Error("NORTHSTAR_OPERATOR_ACTION_INVALID_TARGET: resume");
@@ -180,6 +181,7 @@ async function runAllowedIssueAction(
     releaseIssue(input: { issueId: string; autoRelease: boolean }): Promise<unknown>;
     repairRuntime(input: { issueId?: string }): Promise<unknown>;
     retrySyncIssue(input: { issueId: string }): Promise<unknown>;
+    quarantineIssue(input: { issueId: string; reason: string }): Promise<unknown>;
     resumeIssue(input: { issueId: string; reason: string; targetLifecycle: ResumeTargetLifecycle }): Promise<unknown>;
     inspectIssue(input: { issueId: string }): unknown;
   },
@@ -201,6 +203,12 @@ async function runAllowedIssueAction(
   }
   if (action === "retry-sync") {
     return await orchestrator.retrySyncIssue({ issueId: request.issueId });
+  }
+  if (action === "quarantine") {
+    return await orchestrator.quarantineIssue({
+      issueId: request.issueId,
+      reason: request.reason ?? "operator quarantine",
+    });
   }
   if (action === "resume") {
     return await orchestrator.resumeIssue({

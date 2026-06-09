@@ -229,15 +229,27 @@ function nextRecommendedAction(lifecycle: LifecycleState, history: HistoryEntry[
 
 function availableActionsForSnapshot(snapshot: IssueSnapshot, history: HistoryEntry[]): NorthstarOperatorActionDescriptor[] {
   const recommendation = nextRecommendedAction(snapshot.lifecycle_state, history, snapshot.runtime_context_json.projection_sync ?? []);
+  const actions: NorthstarOperatorActionDescriptor[] = [];
+
   if (recommendation === "approve-release") {
-    return [{
+    actions.push({
       action: "release",
       label: "Approve Release",
       requiresConfirmation: true,
       style: "primary",
-    }];
+    });
   }
-  return [];
+
+  if (snapshot.lifecycle_state !== "quarantined") {
+    actions.push({
+      action: "quarantine",
+      label: "Pause Issue",
+      requiresConfirmation: true,
+      style: "danger",
+    });
+  }
+
+  return actions;
 }
 
 function latestRetryableProjectionStatus(projectionSync: Array<Record<string, unknown>>): boolean {
