@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -137,6 +137,236 @@ test("planning commands are part of the CLI surface", () => {
     const parsed = runNorthstarCli([command, "--config", configPath]);
     assert.equal(parsed.command, command);
     assert.match(formatNorthstarHelp(), new RegExp(`northstar ${command}`));
+  }
+});
+
+test("plan-issues apply rewrites dependency placeholders to created GitHub issue numbers", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-plan-issues-apply-"));
+  const binDir = join(dir, "bin");
+  const ghPath = join(binDir, "gh");
+  const logPath = join(dir, "gh.log");
+  const statePath = join(dir, "gh-state.json");
+  const specPath = join(dir, "spec.md");
+  const planPath = join(dir, "plan.md");
+
+  await mkdir(binDir, { recursive: true });
+  await writeFile(ghPath, `#!/usr/bin/env node
+const fs = require("node:fs");
+
+const args = process.argv.slice(2);
+const logPath = process.env.FAKE_GH_LOG;
+const statePath = process.env.FAKE_GH_STATE;
+
+function parseArgs(argv) {
+  const out = { _: [] };
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index];
+    if (token.startsWith("--")) {
+      const next = argv[index + 1];
+      if (next && !next.startsWith("--")) {
+        out[token] = next;
+        index += 1;
+      } else {
+        out[token] = true;
+      }
+    } else {
+      out._.push(token);
+    }
+  }
+  return out;
+}
+
+function readState() {
+  try {
+    return JSON.parse(fs.readFileSync(statePath, "utf8"));
+  } catch {
+    return { next: 700, issues: {} };
+  }
+}
+
+function writeState(state) {
+  fs.writeFileSync(statePath, JSON.stringify(state), "utf8");
+}
+
+function log(entry) {
+  fs.appendFileSync(logPath, JSON.stringify(entry) + "\\n", "utf8");
+}
+
+if (args[0] !== "issue") {
+  throw new Error("fake gh supports only issue commands");
+}
+
+const state = readState();
+
+if (args[1] === "create") {
+  const opts = parseArgs(args.slice(2));
+  const issueNumber = state.next;
+  state.next += 1;
+  const issue = {
+    number: issueNumber,
+    repo: opts["--repo"],
+    title: opts["--title"],
+    body: opts["--body"],
+    label: opts["--label"] ?? null,
+  };
+  state.issues[String(issueNumber)] = issue;
+  writeState(state);
+  log({ command: "issue.create", issueNumber, body: issue.body, label: issue.label });
+  process.stdout.write("https://github.com/" + issue.repo + "/issues/" + issueNumber + "\\n");
+  process.exit(0);
+}
+
+if (args[1] === "edit") {
+  const issueNumber = Number(args[2]);
+  const opts = parseArgs(args.slice(3));
+  const issue = state.issues[String(issueNumber)];
+  if (!issue) throw new Error("unknown issue " + issueNumber);
+  if (typeof opts["--body"] === "string") issue.body = opts["--body"];
+  if (typeof opts["--add-label"] === "string") issue.label = opts["--add-label"];
+  state.issues[String(issueNumber)] = issue;
+  writeState(state);
+  log({ command: "issue.edit", issueNumber, body: opts["--body"], addLabel: opts["--add-label"] });
+  process.stdout.write("https://github.com/" + issue.repo + "/issues/" + issueNumber + "\\n");
+  process.exit(0);
+}
+
+throw new Error("unsupported fake gh issue command: " + args[1]);
+`, "utf8");
+  await chmod(ghPath, 0o755);
+  await writeFile(specPath, [
+    "# Dependency Rewrite Spec",
+    "",
+    "## Objective",
+    "Validate apply-mode dependency rewriting.",
+    "",
+    "## Acceptance Criteria",
+    "- Dependencies reference created GitHub issue numbers.",
+    "",
+    "## Quantitative Metrics",
+    "- dependency_markers_rewritten = 1",
+    "",
+    "## Required Tests",
+    "- npm test",
+    "",
+  ].join("\n"));
+
+  await writeFile(planPath, [
+    "# Dependency Rewrite Plan",
+    "",
+    "## Task 1: Base",
+    "",
+    "Objective:",
+    "- Build base task.",
+    "",
+    "Scope:",
+    "- Implement base task.",
+    "",
+    "Files:",
+    "- Create: src/base.ts",
+    "",
+    "TDD Steps:",
+    "- [ ] Step 1 (RED): failing base test.",
+    "",
+    "Code Snippets:",
+    "- export const baseReady = true;",
+    "",
+    "Acceptance Criteria:",
+    "- Base is complete.",
+    "",
+    "Quantitative Metrics:",
+    "- base_ready = 1",
+    "",
+    "Required Tests:",
+    "- npm test",
+    "",
+    "## Task 2: Depends on Base",
+    "",
+    "Depends-On: Task 1",
+    "",
+    "Objective:",
+    "- Build dependent task.",
+    "",
+    "Scope:",
+    "- Implement dependent task.",
+    "",
+    "Files:",
+    "- Create: src/dependent.ts",
+    "",
+    "TDD Steps:",
+    "- [ ] Step 1 (RED): failing dependent test.",
+    "",
+    "Code Snippets:",
+    "- export const dependentReady = true;",
+    "",
+    "Acceptance Criteria:",
+    "- Dependent task references base.",
+    "",
+    "Quantitative Metrics:",
+    "- dependent_ready = 1",
+    "",
+    "Required Tests:",
+    "- npm test",
+    "",
+  ].join("\n"));
+
+  const originalPath = process.env.PATH;
+  const originalFakeLog = process.env.FAKE_GH_LOG;
+  const originalFakeState = process.env.FAKE_GH_STATE;
+  const output: string[] = [];
+  const originalLog = console.log;
+  console.log = (value?: unknown) => {
+    output.push(String(value ?? ""));
+  };
+
+  process.env.PATH = `${binDir}:${originalPath ?? ""}`;
+  process.env.FAKE_GH_LOG = logPath;
+  process.env.FAKE_GH_STATE = statePath;
+
+  try {
+    assert.equal(await main(["plan-issues", "--config", configPath, "--spec", specPath, "--plan", planPath, "--apply", "--confirmed"]), 0);
+
+    const entries = output
+      .flatMap((line) => line.split(/\r?\n/))
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith("{"))
+      .map((line) => JSON.parse(line));
+
+    assert.equal(entries.length >= 1, true);
+
+    const commandLog = (await readFile(logPath, "utf8"))
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+
+    const creates = commandLog.filter((entry) => entry.command === "issue.create");
+    assert.equal(creates.length, 2);
+    assert.equal(creates.every((entry) => entry.label === null), true);
+
+    const firstIssue = creates[0].issueNumber;
+    const secondIssue = creates[1].issueNumber;
+
+    const dependencyRewrite = commandLog.find((entry) => (
+      entry.command === "issue.edit"
+      && entry.issueNumber === secondIssue
+      && typeof entry.body === "string"
+      && /Depends-On: #\d+/.test(entry.body)
+    ));
+
+    assert.equal(Boolean(dependencyRewrite), true);
+    assert.match(dependencyRewrite.body, new RegExp(`Depends-On: #${firstIssue}\\b`));
+
+    const labelEdits = commandLog.filter((entry) => entry.command === "issue.edit" && typeof entry.addLabel === "string");
+    assert.equal(labelEdits.length, 2);
+    assert.equal(labelEdits.every((entry) => entry.addLabel === "northstar:ready"), true);
+  } finally {
+    console.log = originalLog;
+    process.env.PATH = originalPath;
+    if (originalFakeLog === undefined) delete process.env.FAKE_GH_LOG;
+    else process.env.FAKE_GH_LOG = originalFakeLog;
+    if (originalFakeState === undefined) delete process.env.FAKE_GH_STATE;
+    else process.env.FAKE_GH_STATE = originalFakeState;
+    await rm(dir, { recursive: true, force: true });
   }
 });
 

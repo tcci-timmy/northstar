@@ -111,7 +111,8 @@ async function createIssuesWithGh(input: {
   label: string;
   issueDrafts: Array<{ title: string; body: string }>;
 }): Promise<Array<{ title: string; url: string }>> {
-  const created = [];
+  const created: Array<{ title: string; url: string; issueNumber: number; draftBody: string }> = [];
+
   for (const draft of input.issueDrafts) {
     const { stdout } = await execFileAsync("gh", [
       "issue",
@@ -122,12 +123,73 @@ async function createIssuesWithGh(input: {
       draft.title,
       "--body",
       draft.body,
-      "--label",
-      input.label,
     ], { encoding: "utf8" });
-    created.push({ title: draft.title, url: stdout.trim() });
+
+    const url = stdout.trim();
+    created.push({
+      title: draft.title,
+      url,
+      issueNumber: parseIssueNumberFromIssueUrl(url),
+      draftBody: draft.body,
+    });
   }
-  return created;
+
+  const createdIssueNumbers = created.map((issue) => issue.issueNumber);
+
+  for (const issue of created) {
+    const rewrittenBody = rewriteGeneratedDependencyMarkers(issue.draftBody, createdIssueNumbers);
+    if (rewrittenBody !== issue.draftBody) {
+      await execFileAsync("gh", [
+        "issue",
+        "edit",
+        String(issue.issueNumber),
+        "--repo",
+        input.repo,
+        "--body",
+        rewrittenBody,
+      ], { encoding: "utf8" });
+    }
+  }
+
+  if (input.label.trim() !== "") {
+    for (const issue of created) {
+      await execFileAsync("gh", [
+        "issue",
+        "edit",
+        String(issue.issueNumber),
+        "--repo",
+        input.repo,
+        "--add-label",
+        input.label,
+      ], { encoding: "utf8" });
+    }
+  }
+
+  return created.map((issue) => ({ title: issue.title, url: issue.url }));
+}
+
+function parseIssueNumberFromIssueUrl(url: string): number {
+  const match = url.match(/\/issues\/(\d+)\/?$/);
+  if (!match) {
+    throw new Error(`Unable to parse GitHub issue number from URL: ${url}`);
+  }
+
+  const issueNumber = Number(match[1]);
+  if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
+    throw new Error(`Invalid GitHub issue number parsed from URL: ${url}`);
+  }
+
+  return issueNumber;
+}
+
+function rewriteGeneratedDependencyMarkers(body: string, createdIssueNumbers: number[]): string {
+  return body.replace(/^(Depends-On|Blocked-By):\s*#(\d+)\s*$/gm, (_match, marker: string, placeholder: string) => {
+    const target = createdIssueNumbers[Number(placeholder) - 1];
+    if (!Number.isInteger(target) || target <= 0) {
+      throw new Error(`Dependency marker #${placeholder} could not be resolved to a created issue number.`);
+    }
+    return `${marker}: #${target}`;
+  });
 }
 
 async function collectRepoFiles(root: string): Promise<string[]> {
