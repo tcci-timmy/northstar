@@ -6,6 +6,7 @@ import type {
   SoftwareDevWorkerResult,
 } from "../../orchestrator/software-dev-driver.ts";
 import { buildCapabilityReport } from "./capabilities.ts";
+import { applyRoleSkillsToPrompt } from "./skill-loader.ts";
 import { openCodeLoader } from "./sdk-loaders.ts";
 import { resolveWorkspaceDirectory } from "./workspace-directory.ts";
 
@@ -52,15 +53,16 @@ export class OpenCodeSdkSoftwareDevWorker implements SoftwareDevWorker {
   ): Promise<SoftwareDevWorkerResult> {
     const timeoutMs = input.timeout_ms ?? fallbackTimeoutMs;
     const startedAt = Date.now();
+    const skillLoad = applyRoleSkillsToPrompt(input.prompt, input.role?.load_skills);
     const agent = input.role?.agent ?? "build";
     const client = await this.client();
-    const root = await withTimeout(client.startRoot(input.prompt, workingDirectory, agent), timeoutMs, `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} root session timed out or could not authenticate`);
+    const root = await withTimeout(client.startRoot(skillLoad.prompt, workingDirectory, agent), timeoutMs, `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} root session timed out or could not authenticate`);
     await input.on_stream_session_started?.({
       stream_adapter: "opencode",
       stream_session_id: root.id,
       stream_root_session_id: root.id,
     });
-    const child = await withTimeout(client.startChild(root.id, input.prompt, workingDirectory), timeoutMs, `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} child run timed out or could not authenticate`);
+    const child = await withTimeout(client.startChild(root.id, skillLoad.prompt, workingDirectory), timeoutMs, `OPENCODE_CREDENTIAL_MISSING: OpenCode ${role} child run timed out or could not authenticate`);
     return {
       root_session_id: root.id,
       child_run_id: child.id,
@@ -73,10 +75,13 @@ export class OpenCodeSdkSoftwareDevWorker implements SoftwareDevWorker {
       },
       capability_report: buildCapabilityReport({
         host: "opencode",
-        applied: input.role?.agent ? ["agent"] : [],
+        applied: [
+          ...(input.role?.agent ? ["agent"] : []),
+          ...(skillLoad.loaded.length > 0 ? ["load_skills" as const] : []),
+        ],
         unsupported: [
           ...(input.role?.model ? ["model" as const] : []),
-          ...((input.role?.load_skills.length ?? 0) > 0 ? ["load_skills" as const] : []),
+          ...(skillLoad.missing.length > 0 ? ["load_skills" as const] : []),
         ],
       }),
     };

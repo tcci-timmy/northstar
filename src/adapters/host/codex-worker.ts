@@ -6,6 +6,7 @@ import type {
   SoftwareDevWorkerResult,
 } from "../../orchestrator/software-dev-driver.ts";
 import { buildCapabilityReport } from "./capabilities.ts";
+import { applyRoleSkillsToPrompt } from "./skill-loader.ts";
 import { codexLoader } from "./sdk-loaders.ts";
 import { resolveWorkspaceDirectory } from "./workspace-directory.ts";
 
@@ -47,6 +48,7 @@ export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
   ): Promise<SoftwareDevWorkerResult> {
     const timeoutMs = input.timeout_ms ?? fallbackTimeoutMs;
     const startedAt = Date.now();
+    const skillLoad = applyRoleSkillsToPrompt(input.prompt, input.role?.load_skills);
     const sdk = await this.loader();
     const Codex = (sdk as {
       Codex?: new () => {
@@ -67,7 +69,7 @@ export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
       modelReasoningEffort: "low",
     });
     const turn = await withTimeout(
-      runCodexTurn(root, input.prompt, role, input.on_stream_session_started),
+      runCodexTurn(root, skillLoad.prompt, role, input.on_stream_session_started),
       timeoutMs,
       `CODEX_CREDENTIAL_MISSING: Codex ${role} worker timed out or could not authenticate`,
     );
@@ -83,10 +85,13 @@ export class CodexSdkSoftwareDevWorker implements SoftwareDevWorker {
       },
       capability_report: buildCapabilityReport({
         host: "codex",
+        applied: [
+          ...(skillLoad.loaded.length > 0 ? ["load_skills" as const] : []),
+        ],
         unsupported: [
           ...(input.role?.agent ? ["agent" as const] : []),
           ...(input.role?.model ? ["model" as const] : []),
-          ...((input.role?.load_skills.length ?? 0) > 0 ? ["load_skills" as const] : []),
+          ...(skillLoad.missing.length > 0 ? ["load_skills" as const] : []),
         ],
       }),
     };

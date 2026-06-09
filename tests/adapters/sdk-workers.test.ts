@@ -78,6 +78,53 @@ test("codex sdk worker starts a thread and returns implementation output", async
   assert.equal(result.shell_fallbacks, 0);
 });
 
+test("codex sdk worker loads available role skills into the prompt", async () => {
+  let capturedPrompt = "";
+  const worker = new CodexSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => ({
+      Codex: class {
+        startThread() {
+          return {
+            id: "codex-root",
+            async run(prompt: string) {
+              capturedPrompt = prompt;
+              return { finalResponse: "done" };
+            },
+          };
+        }
+      },
+    }),
+  });
+
+  const result = await worker.runImplementation({
+    issue_number: 1,
+    issue_url: "https://github.test/issues/1",
+    repo: "owner/repo",
+    branch: "northstar/1",
+    fixture_path: "fixture.json",
+    fixture_content: "{}",
+    prompt: "implement",
+    role_name: "implementation_agent",
+    role: {
+      run_mode: "background_child",
+      agent: "build",
+      load_skills: ["northstar-implementation-artifact-guard"],
+      timeout_seconds: 5,
+    },
+  });
+
+  assert.match(capturedPrompt, /Host-loaded role skills \(must follow before final response\)/);
+  assert.match(capturedPrompt, /Northstar Implementation Artifact Guard/);
+  assert.match(capturedPrompt, /Task prompt:\n\nimplement/);
+  assert.deepEqual(result.capability_report, {
+    host: "codex",
+    applied: ["load_skills"],
+    defaulted: [],
+    unsupported: ["agent"],
+  });
+});
+
 test("codex sdk worker reports stream session before sending the prompt", async () => {
   const calls: string[] = [];
   const worker = new CodexSdkSoftwareDevWorker({
@@ -609,6 +656,50 @@ test("opencode sdk worker passes role agent and reports unsupported skills", asy
   });
 });
 
+test("opencode sdk worker loads available role skills into root and child prompts", async () => {
+  let rootPrompt = "";
+  let childPrompt = "";
+  const worker = new OpenCodeSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => ({
+      createClient: () => ({
+        async startSession(options: Record<string, unknown>) {
+          rootPrompt = String(options.prompt ?? "");
+          return { id: "legacy-root" };
+        },
+        async startChild(options: Record<string, unknown>) {
+          childPrompt = String(options.prompt ?? "");
+          return { id: "legacy-child", sessionId: "legacy-child", finalResponse: "done" };
+        },
+      }),
+    }),
+  });
+
+  const result = await worker.runVerification({
+    pr_number: 1,
+    pr_url: "https://github.test/pull/1",
+    expected_fixture_path: "fixture.json",
+    prompt: "verify",
+    role_name: "verifier_agent",
+    role: {
+      run_mode: "background_child",
+      agent: "review",
+      load_skills: ["northstar-verification-artifact-guard"],
+      timeout_seconds: 5,
+    },
+  });
+
+  assert.match(rootPrompt, /Northstar Verification Artifact Guard/);
+  assert.match(childPrompt, /Northstar Verification Artifact Guard/);
+  assert.match(childPrompt, /Task prompt:\n\nverify/);
+  assert.deepEqual(result.capability_report, {
+    host: "opencode",
+    applied: ["agent", "load_skills"],
+    defaulted: [],
+    unsupported: [],
+  });
+});
+
 test("pi sdk worker starts session, prompts, extracts final assistant text, and reports capabilities", async () => {
   const sessionManagers: Array<{ cwd: string }> = [];
   const forkedSessions: Array<{ sourcePath: string; targetCwd: string; parentSession?: string }> = [];
@@ -698,6 +789,42 @@ test("pi sdk worker starts session, prompts, extracts final assistant text, and 
     applied: ["model"],
     defaulted: ["agent"],
     unsupported: ["load_skills"],
+  });
+});
+
+test("pi sdk worker loads available role skills into prompted task", async () => {
+  const prompts: Array<{ sessionId: string; prompt: string }> = [];
+  const worker = new PiSdkSoftwareDevWorker({
+    workingDirectory: "/repo",
+    loader: async () => fakePiSdk({
+      sessionManagers: [],
+      forkedSessions: [],
+      createOptions: [],
+      prompts,
+      finalText: "release done",
+    }),
+  });
+
+  const result = await worker.runRelease({
+    prompt: "release",
+    role_name: "release_agent",
+    role: {
+      run_mode: "background_child",
+      agent: "release",
+      load_skills: ["northstar-release-artifact-guard"],
+      timeout_seconds: 5,
+    },
+    timeout_ms: 5_000,
+  });
+
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0].prompt, /Northstar Release Artifact Guard/);
+  assert.match(prompts[0].prompt, /Task prompt:\n\nrelease/);
+  assert.deepEqual(result.capability_report, {
+    host: "pi",
+    applied: ["load_skills"],
+    defaulted: ["model", "agent"],
+    unsupported: [],
   });
 });
 

@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { access } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 
@@ -124,38 +123,6 @@ export interface SoftwareDevWorkerResult {
 export type VerifierArtifactErrorWithPullRequest = Error & { pullRequest?: PullRequestResult };
 
 const artifactTelemetry = new WeakMap<Record<string, unknown>, ChildRunTelemetry>();
-
-const stageSkillPathByArtifactKind: Record<SoftwareDevArtifactKind, URL> = {
-  implementation_result: new URL("../../skills/northstar-implementation-artifact-guard/SKILL.md", import.meta.url),
-  verification_result: new URL("../../skills/northstar-verification-artifact-guard/SKILL.md", import.meta.url),
-  release_result: new URL("../../skills/northstar-release-artifact-guard/SKILL.md", import.meta.url),
-};
-
-const stageSkillFallbackBody: Record<SoftwareDevArtifactKind, string> = {
-  implementation_result: [
-    "# Northstar Implementation Artifact Guard",
-    "- artifact_kind must be implementation_result.",
-    "- role must be implementation_agent.",
-    "- Return exactly one JSON object.",
-    "- If required fields are uncertain, return failed_retryable.",
-  ].join("\n"),
-  verification_result: [
-    "# Northstar Verification Artifact Guard",
-    "- artifact_kind must be verification_result.",
-    "- role must be verifier_agent.",
-    "- Return exactly one JSON object.",
-    "- If validation certainty is low, return failed_retryable.",
-  ].join("\n"),
-  release_result: [
-    "# Northstar Release Artifact Guard",
-    "- artifact_kind must be release_result.",
-    "- role must be release_agent.",
-    "- Return exactly one JSON object.",
-    "- If sync/cleanup evidence is incomplete, return failed_retryable.",
-  ].join("\n"),
-};
-
-const stageSkillCache = new Map<SoftwareDevArtifactKind, string>();
 
 export function telemetryForSoftwareDevArtifact(artifact: Record<string, unknown> | undefined): ChildRunTelemetry | undefined {
   return artifact ? artifactTelemetry.get(artifact) : undefined;
@@ -791,17 +758,19 @@ function buildSoftwareDevAgentStagePrompt(task: SoftwareDevAgentTaskInput["task_
   const retryContext = retryContextInstructions(input);
   const artifactKind = task.expected_output.artifact_kind;
   const executionGuardrails = stageExecutionGuardrails(artifactKind);
-  const stageSkill = stageSkillContract(artifactKind);
+  const requiredSkills = roleSkillRequirements(input.context.role.definition);
   return [
     buildSoftwareDevAgentPrompt(task),
     "",
     ...retryContext,
     ...(retryContext.length > 0 ? [""] : []),
+    "Host skill loading contract:",
+    "- Host adapter should load and apply workflow role.load_skills before executing this task prompt.",
+    `- Required skill names for this role: ${requiredSkills.length > 0 ? requiredSkills.join(", ") : "(none)"}.`,
+    "- Host capability report must mark load_skills unsupported when a required skill cannot be loaded.",
+    "",
     "Execution guardrails:",
     ...executionGuardrails.map((line) => `- ${line}`),
-    "",
-    "Stage skill (authoritative artifact contract):",
-    stageSkill,
   ].join("\n");
 }
 
@@ -829,28 +798,15 @@ function stageExecutionGuardrails(artifactKind: SoftwareDevArtifactKind): string
   ];
 }
 
-function stageSkillContract(artifactKind: SoftwareDevArtifactKind): string {
-  const cached = stageSkillCache.get(artifactKind);
-  if (cached) return cached;
-
-  try {
-    const content = readFileSync(stageSkillPathByArtifactKind[artifactKind], "utf8");
-    const normalized = stripSkillFrontmatter(content);
-    stageSkillCache.set(artifactKind, normalized);
-    return normalized;
-  } catch {
-    const fallback = stageSkillFallbackBody[artifactKind];
-    stageSkillCache.set(artifactKind, fallback);
-    return fallback;
+function roleSkillRequirements(role: RoleDefinition): string[] {
+  const unique = new Set<string>();
+  for (const value of role.load_skills) {
+    if (typeof value !== "string") continue;
+    const name = value.trim();
+    if (!name) continue;
+    unique.add(name);
   }
-}
-
-function stripSkillFrontmatter(content: string): string {
-  const normalized = content.replace(/\r\n/g, "\n").trim();
-  if (!normalized.startsWith("---\n")) return normalized;
-  const end = normalized.indexOf("\n---\n", 4);
-  if (end < 0) return normalized;
-  return normalized.slice(end + 5).trim();
+  return [...unique];
 }
 
 function releaseArtifactMetadata(input: ReleaseVerifiedItemInput): {
