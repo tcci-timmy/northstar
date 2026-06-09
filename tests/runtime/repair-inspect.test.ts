@@ -110,6 +110,40 @@ test("runtime ownership release keeps exception attempt count stable for duplica
   assert.equal(released.snapshot.runtime_context_json.exception?.id, "exc-existing");
 });
 
+test("runtime ownership release increments attempts for resolved matching runtime invariant exceptions", () => {
+  const released = releaseActiveRuntimeOwnership(newIssueSnapshot("repair-dedupe-2", {
+    lifecycle_state: "running",
+    current_session_id: "root-implementation",
+    owner_lease: {
+      ...lease,
+      lease_id: "lease-implementation",
+      root_session_id: "root-implementation",
+      role: "implementation_agent",
+    },
+    stage_cursor: "implementation",
+    runtime_context_json: {
+      exception: {
+        id: "exc-resolved",
+        state: "resolved",
+        category: "runtime_invariant",
+        summary: "worker_artifact_rejected_retryable",
+        source_stage: "implementation",
+        attempt_count: 2,
+      },
+    },
+  }), workflow, {
+    now,
+    reasonCode: "worker_artifact_rejected_retryable",
+    details: {
+      error: "agent result issue_number must be 67",
+    },
+  });
+
+  assert.equal(released.snapshot.lifecycle_state, "exception");
+  assert.equal(released.snapshot.runtime_context_json.exception?.summary, "worker_artifact_rejected_retryable");
+  assert.equal(released.snapshot.runtime_context_json.exception?.attempt_count, 3);
+});
+
 test("repair clears terminal stale session projections", () => {
   const repaired = repairSnapshot(newIssueSnapshot("repair-2", {
     lifecycle_state: "completed",

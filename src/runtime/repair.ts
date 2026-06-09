@@ -151,7 +151,6 @@ function repairAttemptContext(
   }
   const record = exception as Record<string, unknown>;
   if (
-    record.state !== "pending_reconcile" ||
     record.category !== "runtime_invariant" ||
     record.summary !== reasonCode ||
     record.source_stage !== previousStage
@@ -162,7 +161,7 @@ function repairAttemptContext(
     ? record.attempt_count
     : 0;
   const existingDedupeKey = typeof record.dedupe_key === "string" ? record.dedupe_key : undefined;
-  if (dedupeKey && existingDedupeKey === dedupeKey) {
+  if (record.state === "pending_reconcile" && dedupeKey && existingDedupeKey === dedupeKey) {
     return { attempt_count: currentAttemptCount, deduped: true };
   }
   return { attempt_count: currentAttemptCount + 1, deduped: false };
