@@ -4,7 +4,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWatchCycleWithCachedProduction, createWatchOrchestratorRunner, runWatchCycleWithProductionIntake } from "../../src/cli/watch-command.ts";
-import { createProductionOrchestrator, type ProductionObservability } from "../../src/orchestrator/cycle.ts";
+import {
+  createProductionOrchestrator,
+  reconcileIssueResultSchema,
+  reconcileNextActionValues,
+  type ProductionObservability,
+} from "../../src/orchestrator/cycle.ts";
 import { FakeDomainDriver, type DomainDriverContext } from "../../src/orchestrator/domain-driver.ts";
 import { ArtifactValidationError } from "../../src/runtime/artifacts.ts";
 import { loadConfig } from "../../src/config/load-config.ts";
@@ -12,6 +17,13 @@ import { SqliteControlPlaneStore } from "../../src/runtime/store.ts";
 import { newIssueSnapshot } from "../../src/runtime/state-machine.ts";
 import { QueuedHostSessionBridge } from "../../src/orchestrator/software-dev-driver.ts";
 import type { HostAdapter, StartBackgroundChildRequest, StartRootSessionRequest } from "../../src/types/host.ts";
+
+test("reconcile result schema enumerates all typed next_action values", () => {
+  const enumValues = reconcileIssueResultSchema.properties.next_action.enum;
+  assert.deepEqual(enumValues, [...reconcileNextActionValues]);
+  assert.equal(enumValues.includes("exception_resolved"), true);
+  assert.equal(enumValues.includes("release_artifact_rejected"), true);
+});
 
 test("watch delegates business flow to orchestrator runner", async () => {
   const calls: string[] = [];
@@ -2679,14 +2691,26 @@ class BlockingFinalizeDomainDriver extends FakeDomainDriver {
     this.gate = gate;
   }
 
-  override async finalizeWorkerArtifact() {
+  override async finalizeWorkerArtifact(input: DomainDriverContext) {
     this.finalizeCalls += 1;
     await this.gate;
+    const prNumber = 53;
+    const prUrl = "https://github.test/owner/repo/pull/53";
+    const branch = "northstar/issue-53";
+    const commitSha = "head-53";
     return {
-      prNumber: 53,
-      prUrl: "https://github.test/owner/repo/pull/53",
-      branch: "northstar/issue-53",
-      commitSha: "head-53",
+      prNumber,
+      prUrl,
+      branch,
+      commitSha,
+      workerArtifact: implementationArtifactForTest({
+        issueNumber: input.issue.number,
+        role: input.role.name,
+        branch,
+        commitSha,
+        prNumber,
+        prUrl,
+      }),
     };
   }
 }
@@ -2704,11 +2728,23 @@ class ParallelFinalizeDomainDriver extends FakeDomainDriver {
       this.releases.set(issueId, resolve);
     });
     const issueNumber = input.issue.number;
+    const prNumber = issueNumber;
+    const prUrl = `https://github.test/owner/repo/pull/${issueNumber}`;
+    const branch = `northstar/issue-${issueNumber}`;
+    const commitSha = `head-${issueNumber}`;
     return {
-      prNumber: issueNumber,
-      prUrl: `https://github.test/owner/repo/pull/${issueNumber}`,
-      branch: `northstar/issue-${issueNumber}`,
-      commitSha: `head-${issueNumber}`,
+      prNumber,
+      prUrl,
+      branch,
+      commitSha,
+      workerArtifact: implementationArtifactForTest({
+        issueNumber,
+        role: input.role.name,
+        branch,
+        commitSha,
+        prNumber,
+        prUrl,
+      }),
     };
   }
 
@@ -2836,15 +2872,22 @@ class RecoverableSyncWorktreeDomainDriver extends FakeDomainDriver {
 }
 
 class ReleaseSyncWorktreeFailureDomainDriver extends FakeDomainDriver {
-  override async releaseVerifiedItem() {
+  override async releaseVerifiedItem(input: DomainDriverContext) {
+    const mergeSha = "merge-57";
     return {
       confirmed: true,
-      mergeSha: "merge-57",
+      mergeSha,
+      releaseArtifact: releaseArtifactForTest({
+        issueNumber: input.issue.number,
+        role: input.role.name,
+        mergeSha,
+        commentSummary: "Released via PR #57.",
+      }),
       syncWorktree: {
         status: "failed" as const,
         path: "/repo/.northstar/runtime/sync-worktrees/main",
         headCommit: "stale-main",
-        expectedCommit: "merge-57",
+        expectedCommit: mergeSha,
         code: "SYNC_WORKTREE_HEAD_MISMATCH",
         lastError: "sync worktree HEAD stale-main does not match merged main merge-57",
         retryable: true,
@@ -2856,15 +2899,22 @@ class ReleaseSyncWorktreeFailureDomainDriver extends FakeDomainDriver {
 class ReleaseSyncWorktreeRetryDomainDriver extends FakeDomainDriver {
   syncRefreshes = 0;
 
-  override async releaseVerifiedItem() {
+  override async releaseVerifiedItem(input: DomainDriverContext) {
+    const mergeSha = "merge-58";
     return {
       confirmed: true,
-      mergeSha: "merge-58",
+      mergeSha,
+      releaseArtifact: releaseArtifactForTest({
+        issueNumber: input.issue.number,
+        role: input.role.name,
+        mergeSha,
+        commentSummary: "Released via PR #58.",
+      }),
       syncWorktree: {
         status: "failed" as const,
         path: "/repo/.northstar/runtime/sync-worktrees/main",
         headCommit: "stale-main",
-        expectedCommit: "merge-58",
+        expectedCommit: mergeSha,
         code: "SYNC_WORKTREE_HEAD_MISMATCH",
         lastError: "sync worktree HEAD stale-main does not match merged main merge-58",
         retryable: true,
@@ -3138,6 +3188,89 @@ function readyIssue(input: { number: number; title: string }) {
       nativeLinkedIssueApiFailureRetryable: 0,
       nativeLinkedIssueApiFailureDoesNotFailLifecycle: 1 as const,
     },
+  };
+}
+
+function implementationArtifactForTest(input: {
+  issueNumber: number;
+  role: string;
+  branch: string;
+  commitSha: string;
+  prNumber: number;
+  prUrl: string;
+}) {
+  return {
+    schema_version: "1.0",
+    artifact_kind: "implementation_result",
+    issue_number: input.issueNumber,
+    role: input.role,
+    status: "ready_for_verification",
+    observed_at: "2026-06-02T00:00:00.000Z",
+    summary: "implementation complete",
+    retryable: false,
+    pr: {
+      number: input.prNumber,
+      url: input.prUrl,
+      head_ref: input.branch,
+      head_sha: input.commitSha,
+    },
+    changed_files: ["src/index.ts"],
+    commands_run: [{ command: "npm test", exit_code: 0 }],
+    self_check_summary: "tests passed",
+    evidence: [],
+    workspace_evidence: {
+      path_checked: `.northstar/runtime/worktrees/issue-${input.issueNumber}`,
+      expected_branch: input.branch,
+      observed_branch: input.branch,
+      expected_head_sha: input.commitSha,
+      observed_head_sha: input.commitSha,
+      matches_expected: true,
+      base_source: "origin/main",
+      base_commit: "base-commit",
+    },
+  };
+}
+
+function releaseArtifactForTest(input: {
+  issueNumber: number;
+  role: string;
+  mergeSha: string;
+  commentSummary: string;
+}) {
+  return {
+    schema_version: "1.0",
+    artifact_kind: "release_result",
+    issue_number: input.issueNumber,
+    role: input.role,
+    status: "completed",
+    observed_at: "2026-06-02T00:00:00.000Z",
+    summary: "release completed",
+    retryable: false,
+    release: {
+      confirmed: true,
+      merge_commit: input.mergeSha,
+      local_sync: {
+        base_branch: "main",
+        synced: true,
+        local_head: input.mergeSha,
+        remote_head: input.mergeSha,
+        matches_remote: true,
+      },
+      repo_root_sync: {
+        status: "skipped",
+        reason: "repo_root_dirty",
+      },
+      worktree_cleanup: {
+        path: `.northstar/runtime/worktrees/issue-${input.issueNumber}`,
+        removed: true,
+        path_exists_after: false,
+        git_worktree_list_contains_path_after: false,
+      },
+    },
+    issue_update: {
+      comment_summary: input.commentSummary,
+    },
+    evidence: [],
   };
 }
 

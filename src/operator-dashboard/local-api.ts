@@ -1,5 +1,6 @@
 import { loadConfig } from "../config/load-config.ts";
 import type { RuntimeConfig } from "../config/schema.ts";
+import type { ReconcileIssueResult } from "../orchestrator/cycle.ts";
 import { normalizeRuntimePath } from "../adapters/platform/paths.ts";
 import { CLI_COMMANDS } from "../cli/northstar.ts";
 import { createProductionOrchestratorFromDefaultFactory } from "../orchestrator/production-factory.ts";
@@ -177,7 +178,7 @@ function validateOperatorAction(request: OperatorActionRequest): Exclude<Operato
 async function runAllowedIssueAction(
   orchestrator: {
     startIssue(input: { issueId: string }): Promise<unknown>;
-    reconcileIssue(input: { issueId: string }): Promise<unknown>;
+    reconcileIssue(input: { issueId: string }): Promise<ReconcileIssueResult>;
     releaseIssue(input: { issueId: string; autoRelease: boolean }): Promise<unknown>;
     repairRuntime(input: { issueId?: string }): Promise<unknown>;
     retrySyncIssue(input: { issueId: string }): Promise<unknown>;

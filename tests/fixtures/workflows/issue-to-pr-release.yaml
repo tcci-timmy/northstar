@@ -65,6 +65,20 @@ workflow:
         on_exhausted:
           type: quarantine
 
+      - name: verification_release_owned_failure_routes_to_release
+        match:
+          source_stage: verification
+          artifact_kind: verification_result
+          status: failed_retryable
+          failure_owner: release
+        action:
+          type: return_to_stage
+          target_stage: release
+          carry_forward:
+            - feedback_for_release
+        on_exhausted:
+          type: quarantine
+
       - name: verification_retryable_returns_to_implementation
         match:
           source_stage: verification

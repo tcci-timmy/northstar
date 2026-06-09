@@ -964,6 +964,55 @@ test("retryable verification failure increments exception attempts across repeat
   assert.equal(result.history.some((entry) => entry.event_type === "exception_raised"), true);
 });
 
+test("duplicate child artifact exception keeps attempt count and exception identity stable", () => {
+  const dedupeKey = "verify-child-2:202::failed_retryable:failed_retryable child artifact";
+  const snapshot = newIssueSnapshot("retry-budget-dedupe", {
+    lifecycle_state: "verifying",
+    owner_lease: { ...lease, role: "verifier_agent" },
+    stage_cursor: "verification",
+    runtime_context_json: {
+      exception: {
+        id: "exc-existing",
+        state: "pending_reconcile",
+        category: "agent_reported_failure",
+        summary: "failed_retryable child artifact",
+        source_stage: "verification",
+        source_child_run_id: "verify-child-2",
+        status: "failed_retryable",
+        attempt_count: 3,
+        dedupe_key: dedupeKey,
+        created_at: "2026-05-28T00:00:00.000Z",
+      },
+    },
+    child_runs: [{
+      child_run_id: "verify-child-2",
+      lease_id: "lease-1",
+      root_session_id: "root-1",
+      role: "verifier_agent",
+      status: "running",
+      session_id: "verify-session-2",
+      started_at: now,
+      last_seen_at: now,
+    }],
+  });
+
+  const result = applyRuntimeEvents(snapshot, workflow, [{
+    type: "child_artifact",
+    child_run_id: "verify-child-2",
+    status: "failed_retryable",
+    artifact_history_id: 202,
+    at: now,
+  }]);
+
+  assert.equal(result.snapshot.lifecycle_state, "exception");
+  assert.equal(result.snapshot.runtime_context_json.exception?.attempt_count, 3);
+  assert.equal(result.snapshot.runtime_context_json.exception?.id, "exc-existing");
+  assert.equal(result.snapshot.runtime_context_json.exception?.dedupe_key, dedupeKey);
+  const raised = result.history.find((entry) => entry.event_type === "exception_raised");
+  assert.equal(raised?.payload?.deduped, true);
+  assert.equal(raised?.payload?.dedupe_key, dedupeKey);
+});
+
 test("domain workflow records gate, heartbeat, projection, and effect facts through canonical events", () => {
   const domainWorkflow = loadWorkflow(join(repoRoot, "tests/fixtures/workflows/content-creation-publish.yaml"));
   const domainLease = createOwnerLease({
