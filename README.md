@@ -1,0 +1,158 @@
+# Northstar Runtime + Skill 操作手冊
+
+Northstar 是一個 durable control plane，用來協調長流程自動化（目前主力 workflow：`issue_to_pr_release`）。
+
+本 README 提供：
+- 安裝需求
+- 安裝程序
+- 使用手冊
+- **consumer repo 從 0 到 1，用 Northstar skill 完成一條龍開發**
+
+---
+
+## 1) 安裝需求
+
+- OS：Linux / macOS / Windows（WSL 亦可）
+- Node.js：`>= 22.22.2`
+- npm：隨 Node 安裝
+- Git + GitHub CLI（`gh`）
+- 可用的 host adapter 憑證（至少一種）：
+  - Codex
+  - OpenCode
+  - Pi
+
+> 建議先確認：
+>
+> ```bash
+> node --version
+> npm --version
+> gh auth status
+> ```
+
+---
+
+## 2) 安裝程序（Northstar repo）
+
+```bash
+cd /path/to
+
+git clone https://github.com/paulpai0412/northstar.git
+cd northstar
+npm install
+npm test
+```
+
+### 安裝/同步 Northstar skill（給 Codex/OpenCode/Pi）
+
+```bash
+# 同步到全域 skill 位置
+npm run skill:sync
+
+# 發佈到各 agent 位置（codex/opencode/pi）
+npm run skill:install-agents
+```
+
+---
+
+## 3) Consumer repo 一條龍（由無到有）
+
+以下假設你的 consumer repo 路徑為：`/path/to/consumer-repo`。
+
+### Step A — 初始化 consumer 設定
+
+在 Northstar repo 執行：
+
+```bash
+# 先看草稿
+npm run skill:render-config -- --cwd /path/to/consumer-repo --json
+
+# 確認後寫入 .northstar.yaml
+npm run skill:render-config -- --cwd /path/to/consumer-repo --write --confirmed
+```
+
+### Step B — Doctor 檢查
+
+```bash
+npm run skill:doctor -- --config /path/to/consumer-repo/.northstar.yaml --require-ready
+```
+
+### Step C — 用 skill 做規劃（在 agent 對話中）
+
+在 consumer repo 開啟 agent 後，按階段執行：
+
+- `/northstar-plan`
+- `/northstar-grill`
+- `/northstar-to-spec`
+- `/northstar-to-plan`
+- `/northstar-to-issues`
+
+這條流程會把需求拆成可執行 issue 並寫回 GitHub。
+
+### Step D — 執行（watch / 單 issue）
+
+優先用 skill：
+- `/northstar-execute`
+
+或 CLI：
+
+```bash
+npm run northstar -- watch --config /path/to/consumer-repo/.northstar.yaml --max-cycles 40 --interval-ms 5000 --log pretty
+```
+
+### Step E — 觀察 / 驗證 / 放行 release
+
+- 觀察：`/northstar-observe`
+- 遇到 `release_pending` 需人工核准時：
+
+```bash
+npm run northstar -- release --config /path/to/consumer-repo/.northstar.yaml --issue <ISSUE_NUMBER> --confirmed
+```
+
+### Step F — 卡關恢復
+
+- skill：`/northstar-recover`
+- 或 CLI：
+
+```bash
+npm run northstar -- reconcile --config /path/to/consumer-repo/.northstar.yaml --issue <ISSUE_NUMBER>
+npm run northstar -- repair-runtime --config /path/to/consumer-repo/.northstar.yaml
+```
+
+### Step G — 收尾報告
+
+- skill：`/northstar-report`
+- 搭配 GitHub 交叉驗證：
+
+```bash
+gh issue view <ISSUE_NUMBER> --repo <owner/repo>
+gh pr view <PR_NUMBER> --repo <owner/repo>
+```
+
+---
+
+## 4) 日常操作命令（CLI）
+
+```bash
+npm run northstar -- --help
+npm run northstar -- inspect --config /path/to/consumer/.northstar.yaml --issue 15 --json
+npm run northstar -- start --config /path/to/consumer/.northstar.yaml --issue 15
+npm run northstar -- reconcile --config /path/to/consumer/.northstar.yaml --issue 15
+npm run northstar -- retry-sync --config /path/to/consumer/.northstar.yaml --issue 15
+npm run northstar -- quarantine --config /path/to/consumer/.northstar.yaml --issue 15 --reason "operator pause"
+npm run northstar -- resume --config /path/to/consumer/.northstar.yaml --issue 15 --to ready --reason "runtime fixed"
+```
+
+---
+
+## 5) 與 pi-web 搭配
+
+- 可在 `pi-web` 的 Northstar board 觀察 lifecycle、issue 細節、事件與操作按鈕。
+- 參考：`pi-web` repo 的 `README.northstar-suite.md`。
+
+---
+
+## 6) 注意事項
+
+- 所有 consumer 操作都要帶明確 `--config /path/to/consumer/.northstar.yaml`。
+- 讓 worker 負責實作、驗證、PR、merge、cleanup；operator 負責監控、批准、恢復。
+- 生產操作前請先 `skill:doctor`，並確認憑證與 GitHub 權限完整。
