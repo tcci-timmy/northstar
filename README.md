@@ -29,6 +29,33 @@ Northstar 是一個 durable control plane，用來協調長流程自動化（目
 > gh auth status
 > ```
 
+### 1.1 `/northstar-setup` 前的環境設定（必看）
+
+`/northstar-setup` 會檢查 config、GitHub、host adapter、runtime 前置條件。建議先準備以下環境變數。
+
+#### Linux / macOS
+
+```bash
+export NORTHSTAR_ROOT=/path/to/northstar
+export GITHUB_TOKEN="$(gh auth token)"
+# 可選：讓 CLI 預設指向同一個 consumer config
+export NORTHSTAR_CONFIG=/path/to/consumer-repo/.northstar.yaml
+```
+
+#### Windows PowerShell
+
+```powershell
+$env:NORTHSTAR_ROOT = "D:\path\to\northstar"
+$env:GITHUB_TOKEN = (gh auth token)
+# 可選
+$env:NORTHSTAR_CONFIG = "D:\path\to\consumer-repo\.northstar.yaml"
+```
+
+補充：
+- `.northstar.yaml` 的預設模板已使用 `credentials.github.token_env: GITHUB_TOKEN` 且 `allow_gh_token_fallback: true`。
+- 若不想在 shell 長駐 token，可只保留 `gh auth login`；但自動化/服務模式建議仍使用 env file 注入 `GITHUB_TOKEN`。
+- 不要把 token 寫進 repo、README、`.northstar.yaml` 或任何 commit。
+
 ---
 
 ## 2) 安裝程序（Northstar repo）
@@ -57,6 +84,18 @@ npm run skill:install-agents
 ## 3) Consumer repo 一條龍（由無到有）
 
 以下假設你的 consumer repo 路徑為：`/path/to/consumer-repo`。
+
+### Step 0 — 先跑 `/northstar-setup`（建議）
+
+在 agent 對話中先執行：
+
+- `/northstar-setup`
+
+它會引導你確認：
+- consumer repo 與 `.northstar.yaml` 位置
+- `runtime.host_adapter`（codex/opencode/pi）
+- GitHub 憑證（`GITHUB_TOKEN` 或 `gh auth` fallback）
+- Project viewer 是否啟用
 
 ### Step A — 初始化 consumer 設定
 
