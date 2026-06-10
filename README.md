@@ -29,7 +29,20 @@ Northstar 是一個 durable control plane，用來協調長流程自動化（目
 > gh auth status
 > ```
 
-### 1.1 `/northstar-setup` 前的環境設定（必看）
+---
+
+## 2) 安裝程序（Northstar repo）
+
+```bash
+cd /path/to
+
+git clone https://github.com/paulpai0412/northstar.git
+cd northstar
+npm install
+npm test
+```
+
+### 2.1 `/northstar-setup` 前的環境設定（必看）
 
 `/northstar-setup` 會檢查 config、GitHub、host adapter、runtime 前置條件。建議先準備以下環境變數。
 
@@ -56,20 +69,7 @@ $env:NORTHSTAR_CONFIG = "D:\path\to\consumer-repo\.northstar.yaml"
 - 若不想在 shell 長駐 token，可只保留 `gh auth login`；但自動化/服務模式建議仍使用 env file 注入 `GITHUB_TOKEN`。
 - 不要把 token 寫進 repo、README、`.northstar.yaml` 或任何 commit。
 
----
-
-## 2) 安裝程序（Northstar repo）
-
-```bash
-cd /path/to
-
-git clone https://github.com/paulpai0412/northstar.git
-cd northstar
-npm install
-npm test
-```
-
-### 安裝/同步 Northstar skill（給 Codex/OpenCode/Pi）
+### 2.2 安裝/同步 Northstar skill（給 Codex/OpenCode/Pi）
 
 ```bash
 # 同步到全域 skill 位置
