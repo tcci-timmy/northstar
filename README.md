@@ -42,34 +42,7 @@ npm install
 npm test
 ```
 
-### 2.1 `/northstar-setup` 前的環境設定（必看）
-
-`/northstar-setup` 會檢查 config、GitHub、host adapter、runtime 前置條件。建議先準備以下環境變數。
-
-#### Linux / macOS
-
-```bash
-export NORTHSTAR_ROOT=/path/to/northstar
-export GITHUB_TOKEN="$(gh auth token)"
-# 可選：讓 CLI 預設指向同一個 consumer config
-export NORTHSTAR_CONFIG=/path/to/consumer-repo/.northstar.yaml
-```
-
-#### Windows PowerShell
-
-```powershell
-$env:NORTHSTAR_ROOT = "D:\path\to\northstar"
-$env:GITHUB_TOKEN = (gh auth token)
-# 可選
-$env:NORTHSTAR_CONFIG = "D:\path\to\consumer-repo\.northstar.yaml"
-```
-
-補充：
-- `.northstar.yaml` 的預設模板已使用 `credentials.github.token_env: GITHUB_TOKEN` 且 `allow_gh_token_fallback: true`。
-- 若不想在 shell 長駐 token，可只保留 `gh auth login`；但自動化/服務模式建議仍使用 env file 注入 `GITHUB_TOKEN`。
-- 不要把 token 寫進 repo、README、`.northstar.yaml` 或任何 commit。
-
-### 2.2 安裝/同步 Northstar skill（給 Codex/OpenCode/Pi）
+### 安裝/同步 Northstar skill（給 Codex/OpenCode/Pi）
 
 ```bash
 # 同步到全域 skill 位置
