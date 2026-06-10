@@ -85,17 +85,9 @@ npm run skill:install-agents
 
 以下假設你的 consumer repo 路徑為：`/path/to/consumer-repo`。
 
-### Step 0 — 先跑 `/northstar-setup`（建議）
+### Step 0 — 先完成安裝
 
-在 agent 對話中先執行：
-
-- `/northstar-setup`
-
-它會引導你確認：
-- consumer repo 與 `.northstar.yaml` 位置
-- `runtime.host_adapter`（codex/opencode/pi）
-- GitHub 憑證（`GITHUB_TOKEN` 或 `gh auth` fallback）
-- Project viewer 是否啟用
+請先完成第 2 章（安裝 Northstar + 安裝/同步 skill）再進行 setup。
 
 ### Step A — 初始化 consumer 設定
 
@@ -115,7 +107,19 @@ npm run skill:render-config -- --cwd /path/to/consumer-repo --write --confirmed
 npm run skill:doctor -- --config /path/to/consumer-repo/.northstar.yaml --require-ready
 ```
 
-### Step C — 用 skill 做規劃（在 agent 對話中）
+### Step C — 執行 `/northstar-setup`（建議）
+
+在 consumer repo 開啟 agent 後先執行：
+
+- `/northstar-setup`
+
+它會引導你確認：
+- consumer repo 與 `.northstar.yaml` 位置
+- `runtime.host_adapter`（codex/opencode/pi）
+- GitHub 憑證（`GITHUB_TOKEN` 或 `gh auth` fallback）
+- Project viewer 是否啟用
+
+### Step D — 用 skill 做規劃（在 agent 對話中）
 
 在 consumer repo 開啟 agent 後，按階段執行：
 
@@ -127,7 +131,7 @@ npm run skill:doctor -- --config /path/to/consumer-repo/.northstar.yaml --requir
 
 這條流程會把需求拆成可執行 issue 並寫回 GitHub。
 
-### Step D — 執行（watch / 單 issue）
+### Step E — 執行（watch / 單 issue）
 
 優先用 skill：
 - `/northstar-execute`
@@ -138,7 +142,7 @@ npm run skill:doctor -- --config /path/to/consumer-repo/.northstar.yaml --requir
 npm run northstar -- watch --config /path/to/consumer-repo/.northstar.yaml --max-cycles 40 --interval-ms 5000 --log pretty
 ```
 
-### Step E — 觀察 / 驗證 / 放行 release
+### Step F — 觀察 / 驗證 / 放行 release
 
 - 觀察：`/northstar-observe`
 - 遇到 `release_pending` 需人工核准時：
@@ -147,7 +151,7 @@ npm run northstar -- watch --config /path/to/consumer-repo/.northstar.yaml --max
 npm run northstar -- release --config /path/to/consumer-repo/.northstar.yaml --issue <ISSUE_NUMBER> --confirmed
 ```
 
-### Step F — 卡關恢復
+### Step G — 卡關恢復
 
 - skill：`/northstar-recover`
 - 或 CLI：
@@ -157,7 +161,7 @@ npm run northstar -- reconcile --config /path/to/consumer-repo/.northstar.yaml -
 npm run northstar -- repair-runtime --config /path/to/consumer-repo/.northstar.yaml
 ```
 
-### Step G — 收尾報告
+### Step H — 收尾報告
 
 - skill：`/northstar-report`
 - 搭配 GitHub 交叉驗證：
