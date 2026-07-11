@@ -55,7 +55,7 @@ test("managed stage events persist revision-pinned roots, tasks, and runs", () =
   );
 
   const context = result.snapshot.runtime_context_json;
-  const { decision_fingerprint, ...session } = context.stage_sessions?.implementation ?? {};
+  const { creation_fingerprint, decision_fingerprint, ...session } = context.stage_sessions?.implementation ?? {};
   assert.deepEqual(session, {
     stage_session_id: "stage:123:implementation:1",
     stage: "implementation",
@@ -73,6 +73,7 @@ test("managed stage events persist revision-pinned roots, tasks, and runs", () =
     correction_round: 0,
     task_ids: ["diagnose"],
   });
+  assert.match(String(creation_fingerprint), /^[a-f0-9]{64}$/);
   assert.match(String(decision_fingerprint), /^[a-f0-9]{64}$/);
   assert.equal(context.managed_tasks?.diagnose.profile_digest, scoutProfileDigest);
   assert.equal(context.managed_tasks?.diagnose.status, "result_received");
@@ -123,6 +124,10 @@ test("managed roots can only be created for the active stage", () => {
 test("managed root creation is idempotent only for the exact root identity", () => {
   const created = applyRuntimeEvents(snapshot(), workflow, [managedEvents()[0]]);
   const replay = applyRuntimeEvents(created.snapshot, workflow, [managedEvents()[0]]);
+  const divergentReplay = applyRuntimeEvents(created.snapshot, workflow, [{
+    ...managedEvents()[0],
+    at: "2026-07-11T10:01:00.000Z",
+  }]);
   const changed = applyRuntimeEvents(created.snapshot, workflow, [{
     ...managedEvents()[0],
     root_session_id: "pi-other-root",
@@ -130,6 +135,9 @@ test("managed root creation is idempotent only for the exact root identity", () 
 
   assert.deepEqual(replay.snapshot, created.snapshot);
   assert.equal(replay.history.length, 0);
+  assert.deepEqual(divergentReplay.snapshot, created.snapshot);
+  assert.equal(divergentReplay.history.length, 0);
+  assert.deepEqual(divergentReplay.operatorMessages.map((message) => message.code), ["managed_stage_identity_mismatch"]);
   assert.equal(changed.snapshot.runtime_context_json.stage_sessions?.implementation.root_session_id, "pi-root");
   assert.deepEqual(changed.operatorMessages.map((message) => message.code), ["managed_stage_identity_mismatch"]);
   assert.equal(changed.history.length, 0);
@@ -839,6 +847,10 @@ test("mutable managed events no-op only for exact projected targets", () => {
   };
   const barrier = applyRuntimeEvents(assessed.snapshot, workflow, [barrierEvent]);
   const barrierReplay = applyRuntimeEvents(barrier.snapshot, workflow, [barrierEvent]);
+  const divergentBarrierReplay = applyRuntimeEvents(barrier.snapshot, workflow, [{
+    ...barrierEvent,
+    at: "2026-07-11T10:02:00.000Z",
+  }]);
   const updatedBarrier = applyRuntimeEvents(barrier.snapshot, workflow, [{
     ...barrierEvent,
     blockers: ["active_run:follow-up"],
@@ -882,10 +894,13 @@ test("mutable managed events no-op only for exact projected targets", () => {
     at: "2026-07-11T10:01:00.000Z",
   }]);
 
-  for (const replay of [suspendReplay, resumeReplay, assessmentReplay, barrierReplay, reconciliationReplay, replacementReplay, observationReplay]) {
+  for (const [name, replay] of [["suspend", suspendReplay], ["resume", resumeReplay], ["assessment", assessmentReplay], ["barrier", barrierReplay], ["reconciliation", reconciliationReplay], ["replacement", replacementReplay], ["observation", observationReplay]] as const) {
     assert.equal(replay.history.length, 0);
-    assert.equal(replay.operatorMessages.length, 0);
+    assert.equal(replay.operatorMessages.length, 0, name);
   }
+  assert.deepEqual(divergentBarrierReplay.snapshot, barrier.snapshot);
+  assert.equal(divergentBarrierReplay.history.length, 0);
+  assert.deepEqual(divergentBarrierReplay.operatorMessages.map((message) => message.code), ["managed_stage_identity_mismatch"]);
   assert.equal(updatedBarrier.history.length, 1);
   assert.deepEqual(updatedBarrier.snapshot.runtime_context_json.stage_sessions?.implementation.barrier_blockers, ["active_run:follow-up"]);
   assert.equal(laterObservation.history.length, 1);

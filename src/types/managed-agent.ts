@@ -235,12 +235,14 @@ export interface ManagedStageSession {
   root_role_digest: string;
   status: ManagedStageSessionStatus;
   generation: number;
+  creation_fingerprint?: string;
   decision_id?: string;
   decision_fingerprint?: string;
   decision_round: number;
   correction_round: number;
   correction_fingerprint?: string;
   last_mutation_fingerprint?: string;
+  last_mutation_event_type?: string;
   verification_round?: number;
   task_ids: string[];
   last_assessment_id?: string;

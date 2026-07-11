@@ -231,8 +231,11 @@ function createRoot(context: ManagedStageEventContext, event: Extract<ManagedSta
     reject(context, "managed_stage_revision_mismatch", "Managed root revision digests do not match the workflow boundary.");
     return;
   }
+  const creationFingerprint = fingerprintMutableEvent(event.type, event);
   const existing = context.snapshot.runtime_context_json.stage_sessions?.[event.stage];
   if (existing && sameRootCreate(existing, event)) {
+    if (existing.creation_fingerprint === creationFingerprint) return;
+    reject(context, "managed_stage_identity_mismatch", "Managed root creation replay does not match the active session.");
     return;
   }
   if (existing) {
@@ -252,6 +255,7 @@ function createRoot(context: ManagedStageEventContext, event: Extract<ManagedSta
     root_role_digest: event.root_role_digest,
     status: "running_root_turn",
     generation: event.root_generation,
+    creation_fingerprint: creationFingerprint,
     decision_round: 0,
     correction_round: 0,
     task_ids: [],
@@ -562,7 +566,13 @@ function updateRoot(
     reject(context, "managed_stage_identity_mismatch", "Managed stage session does not belong to this issue.");
     return;
   }
-  if (isExactReplay?.(session) && session.last_mutation_fingerprint === eventFingerprint) return;
+  if (isExactReplay?.(session)) {
+    if (session.last_mutation_event_type === event.type) {
+      if (session.last_mutation_fingerprint === eventFingerprint) return;
+      reject(context, "managed_stage_identity_mismatch", "Managed stage event replay does not match the active session.");
+      return;
+    }
+  }
   if (!hasRootStatus(session, allowedStatuses)) {
     reject(context, "managed_stage_identity_mismatch", "Managed stage session does not belong to this issue.");
     return;
@@ -573,6 +583,7 @@ function updateRoot(
     return;
   }
   session.last_mutation_fingerprint = eventFingerprint;
+  session.last_mutation_event_type = event.type;
   context.appendHistory(event.type, historyPayload);
 }
 
