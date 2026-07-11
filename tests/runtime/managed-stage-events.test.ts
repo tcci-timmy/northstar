@@ -710,6 +710,10 @@ test("managed root and task artifacts validate their identities without raw prof
     ...taskResultArtifact(),
     command_metadata: { log: "do not persist" },
   }, workflow), /ARTIFACT_RAW_LOG_REJECTED/);
+  assert.throws(() => validateArtifactPayload({
+    ...taskResultArtifact(),
+    command_metadata: { Raw_Profile: "do not persist" },
+  }, workflow), /ARTIFACT_RAW_LOG_REJECTED/);
 });
 
 test("managed stage events reject cancellation for a task outside the stage session", () => {
@@ -835,6 +839,11 @@ test("mutable managed events no-op only for exact projected targets", () => {
   };
   const barrier = applyRuntimeEvents(assessed.snapshot, workflow, [barrierEvent]);
   const barrierReplay = applyRuntimeEvents(barrier.snapshot, workflow, [barrierEvent]);
+  const updatedBarrier = applyRuntimeEvents(barrier.snapshot, workflow, [{
+    ...barrierEvent,
+    blockers: ["active_run:follow-up"],
+    at: "2026-07-11T10:01:00.000Z",
+  }]);
   const reconciliationEvent = {
     type: "managed_stage_reconciled" as const,
     stage_session_id: "stage:123:implementation:1",
@@ -877,6 +886,8 @@ test("mutable managed events no-op only for exact projected targets", () => {
     assert.equal(replay.history.length, 0);
     assert.equal(replay.operatorMessages.length, 0);
   }
+  assert.equal(updatedBarrier.history.length, 1);
+  assert.deepEqual(updatedBarrier.snapshot.runtime_context_json.stage_sessions?.implementation.barrier_blockers, ["active_run:follow-up"]);
   assert.equal(laterObservation.history.length, 1);
 });
 
@@ -909,6 +920,76 @@ test("managed correction replays use an opaque action fingerprint", () => {
   assert.equal(replay.operatorMessages.length, 0);
   assert.equal(conflict.history.length, 0);
   assert.deepEqual(conflict.operatorMessages.map((message) => message.code), ["managed_stage_invalid_correction"]);
+});
+
+test("managed event envelope strings are normalized before persistence", () => {
+  const unsafeRoot = applyRuntimeEvents(snapshot(), workflow, [{
+    ...managedEvents()[0],
+    root_session_id: "sk-abcdefghijklmnopqrstuvwxyz0123456789",
+  }]);
+  const ready = applyRuntimeEvents(snapshot(), workflow, managedEvents().slice(0, 3), managedRuntimeOptions);
+  const unsafeChild = applyRuntimeEvents(ready.snapshot, workflow, [{
+    ...managedEvents()[3],
+    session_file: "/sessions/" + "x".repeat(2_000),
+  }]);
+
+  assert.equal(unsafeRoot.snapshot.runtime_context_json.stage_sessions, undefined);
+  assert.equal(unsafeRoot.history.length, 0);
+  assert.deepEqual(unsafeRoot.operatorMessages.map((message) => message.code), ["managed_stage_invalid_durable_fields"]);
+  assert.equal(unsafeChild.snapshot.runtime_context_json.agent_runs, undefined);
+  assert.equal(unsafeChild.snapshot.runtime_context_json.managed_tasks?.diagnose.status, "ready");
+  assert.equal(unsafeChild.history.length, 0);
+  assert.deepEqual(unsafeChild.operatorMessages.map((message) => message.code), ["managed_stage_invalid_durable_fields"]);
+});
+
+test("managed result and mutable event replays require their exact fingerprints", () => {
+  const events = managedEvents();
+  const completed = applyRuntimeEvents(snapshot(), workflow, events, managedRuntimeOptions);
+  const divergentResult = applyRuntimeEvents(completed.snapshot, workflow, [{
+    ...events[5],
+    result: { ...taskResultArtifact(), summary: "Different compact result body" },
+  }]);
+  const planned = applyRuntimeEvents(snapshot(), workflow, events.slice(0, 2), managedRuntimeOptions);
+  const ready = applyRuntimeEvents(planned.snapshot, workflow, [events[2]], managedRuntimeOptions);
+  const divergentReady = applyRuntimeEvents(ready.snapshot, workflow, [{ ...events[2], at: "2026-07-11T10:01:00.000Z" }]);
+  const spawned = applyRuntimeEvents(snapshot(), workflow, events.slice(0, 4), managedRuntimeOptions);
+  const cancellation = {
+    type: "managed_stage_cancelled" as const,
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    task_id: "diagnose",
+    run_id: "run:diagnose:1",
+    at: now,
+  };
+  const cancelled = applyRuntimeEvents(spawned.snapshot, workflow, [cancellation]);
+  const divergentCancellation = applyRuntimeEvents(cancelled.snapshot, workflow, [{
+    ...cancellation,
+    at: "2026-07-11T10:01:00.000Z",
+  }]);
+  const created = applyRuntimeEvents(snapshot(), workflow, [events[0]]);
+  const suspension = {
+    type: "managed_stage_root_suspended" as const,
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    root_session_status: "resumable" as const,
+    at: now,
+  };
+  const suspended = applyRuntimeEvents(created.snapshot, workflow, [suspension]);
+  const divergentSuspend = applyRuntimeEvents(suspended.snapshot, workflow, [{
+    ...suspension,
+    at: "2026-07-11T10:01:00.000Z",
+  }]);
+
+  assert.equal(divergentResult.history.length, 0);
+  assert.deepEqual(divergentResult.operatorMessages.map((message) => message.code), ["managed_stage_invalid_child_state"]);
+  assert.equal(divergentReady.history.length, 0);
+  assert.deepEqual(divergentReady.operatorMessages.map((message) => message.code), ["managed_stage_invalid_child_state"]);
+  assert.equal(divergentCancellation.history.length, 0);
+  assert.deepEqual(divergentCancellation.operatorMessages.map((message) => message.code), ["managed_stage_invalid_child_state"]);
+  assert.equal(divergentSuspend.history.length, 0);
+  assert.deepEqual(divergentSuspend.operatorMessages.map((message) => message.code), ["managed_stage_identity_mismatch"]);
 });
 
 test("managed stage events survive a real SQLite close and reopen atomically", () => {

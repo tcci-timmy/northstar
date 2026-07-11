@@ -192,6 +192,8 @@ export interface ManagedTask {
   max_correction_rounds: number;
   timeout_seconds: number;
   status: ManagedTaskStatus;
+  ready_event_fingerprint?: string;
+  cancellation_fingerprint?: string;
   accepted_result_artifact_id?: string;
 }
 
@@ -213,6 +215,9 @@ export interface ManagedAgentRun {
   last_observed_at?: string;
   ended_at?: string;
   result_artifact_id?: string;
+  result_fingerprint?: string;
+  observation_fingerprint?: string;
+  cancellation_fingerprint?: string;
   terminal_reason?: string;
   capability_report?: ManagedCapabilitySnapshot;
   telemetry?: ManagedRunTelemetry;
@@ -235,6 +240,7 @@ export interface ManagedStageSession {
   decision_round: number;
   correction_round: number;
   correction_fingerprint?: string;
+  last_mutation_fingerprint?: string;
   verification_round?: number;
   task_ids: string[];
   last_assessment_id?: string;

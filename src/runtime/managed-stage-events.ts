@@ -95,6 +95,12 @@ const recoverableRootStatuses: readonly ManagedStageSession["status"][] = [...ac
 const reconcilableRootStatuses: readonly ManagedStageSession["status"][] = [...recoverableRootStatuses, "blocked", "failed"];
 
 export function applyManagedStageEvent(context: ManagedStageEventContext, event: ManagedStageRuntimeEvent): void {
+  const normalizedEvent = normalizeManagedEvent(event);
+  if (!normalizedEvent) {
+    reject(context, "managed_stage_invalid_durable_fields", "Managed event contains unsafe durable fields.");
+    return;
+  }
+  event = normalizedEvent;
   switch (event.type) {
     case "managed_stage_root_created":
       createRoot(context, event);
@@ -119,7 +125,8 @@ export function applyManagedStageEvent(context: ManagedStageEventContext, event:
           reject(context, "managed_stage_invalid_durable_fields", "Managed replacement contains unsafe durable fields.");
           return;
         }
-        if (isExactRootReplacement(context, event, reason)) return;
+        const eventFingerprint = fingerprintMutableEvent(event.type, event);
+        if (isExactRootReplacement(context, event, reason, eventFingerprint)) return;
         updateRoot(context, event.stage_session_id, event, recoverableRootStatuses, (session) => {
         if (!positiveGeneration(event.replacement_root_generation) || event.replacement_root_generation !== session.generation + 1) {
           return "managed_stage_identity_mismatch";
@@ -197,7 +204,6 @@ export function applyManagedStageEvent(context: ManagedStageEventContext, event:
         }
         updateRoot(context, event.stage_session_id, event, activeRootStatuses, (session) => {
           const status = blockers.length === 0 ? "assessing" : "waiting_children";
-          if (session.barrier_blockers !== undefined && session.status === status) return "managed_stage_invalid_barrier";
           session.barrier_blockers = blockers;
           session.status = status;
         }, rootHistoryPayload(event, { blockers }), (session) => arraysEqual(session.barrier_blockers, blockers) && session.status === (blockers.length === 0 ? "assessing" : "waiting_children"));
@@ -255,58 +261,65 @@ function createRoot(context: ManagedStageEventContext, event: Extract<ManagedSta
 }
 
 function recordRootDecision(context: ManagedStageEventContext, event: Extract<ManagedStageRuntimeEvent, { type: "managed_root_decision" }>): void {
+  let decision: RootDecision;
+  try {
+    decision = normalizeDecisionForPersistence(event.decision);
+  } catch {
+    reject(context, "managed_stage_invalid_decision", "Managed root decision contains unsafe durable fields.");
+    return;
+  }
   const session = sessionForId(context, event.stage_session_id);
-  if (!session || !matchesActiveRoot(context, session, event) || !hasRootStatus(session, activeRootStatuses) || !sameRootRevision(session, event.workflow_digest, event.root_role_digest) || !sameDecisionIdentity(context.snapshot, session, event.decision)) {
+  if (!session || !matchesActiveRoot(context, session, event) || !hasRootStatus(session, activeRootStatuses) || !sameRootRevision(session, event.workflow_digest, event.root_role_digest) || !sameDecisionIdentity(context.snapshot, session, decision)) {
     reject(context, "managed_stage_identity_mismatch", "Managed decision does not match the active issue, stage, or revision.");
     return;
   }
   let decisionFingerprint: string;
   try {
-    validateArtifactPayload({ ...event.decision, workflow_digest: event.workflow_digest, root_role_digest: event.root_role_digest }, context.workflow);
-    decisionFingerprint = fingerprintDecision(event.decision);
+    validateArtifactPayload({ ...decision, workflow_digest: event.workflow_digest, root_role_digest: event.root_role_digest }, context.workflow);
+    decisionFingerprint = fingerprintDecision(decision);
   } catch {
     reject(context, "managed_stage_invalid_decision", "Managed root decision failed validation.");
     return;
   }
-  if (isExactDecisionReplay(session, event.decision, decisionFingerprint)) {
+  if (isExactDecisionReplay(session, decision, decisionFingerprint)) {
     return;
   }
-  if (!isNextDecision(session, event.decision)) {
+  if (!isNextDecision(session, decision)) {
     reject(context, "managed_stage_invalid_decision", "Managed decision id and round must advance together.");
     return;
   }
-  if (event.decision.kind !== "delegate") {
+  if (decision.kind !== "delegate") {
     context.appendHistory(event.type, {
       ...compact(event, ["stage_session_id", "workflow_digest", "root_role_digest"]),
-      decision_id: event.decision.decision_id,
-      decision_round: event.decision.decision_round,
+      decision_id: decision.decision_id,
+      decision_round: decision.decision_round,
       decision_fingerprint: decisionFingerprint,
     });
-    session.decision_id = event.decision.decision_id;
+    session.decision_id = decision.decision_id;
     session.decision_fingerprint = decisionFingerprint;
-    session.decision_round = event.decision.decision_round;
-    session.status = event.decision.kind === "pass" ? "assessing" : event.decision.kind === "blocked" ? "blocked" : "waiting_children";
+    session.decision_round = decision.decision_round;
+    session.status = decision.kind === "pass" ? "assessing" : decision.kind === "blocked" ? "blocked" : "waiting_children";
     return;
   }
   const role = context.workflow.roles[session.role_name];
   const profiles = context.workflow.agent_profiles ?? {};
   const runtimeChildTimeout = context.managedChildTimeoutSeconds;
-  if (!role?.delegation || !positiveInteger(role.timeout_seconds) || !positiveInteger(runtimeChildTimeout) || event.decision.tasks.length > role.delegation.max_tasks) {
+  if (!role?.delegation || !positiveInteger(role.timeout_seconds) || !positiveInteger(runtimeChildTimeout) || decision.tasks.length > role.delegation.max_tasks) {
     reject(context, "managed_stage_invalid_decision", "Managed decision exceeds delegation policy.");
     return;
   }
-  const profileDigests = validatedProfileDigests(event.profile_digests, event.decision.tasks, profiles);
+  const profileDigests = validatedProfileDigests(event.profile_digests, decision.tasks, profiles);
   if (!profileDigests) {
     reject(context, "managed_stage_invalid_decision", "Managed task profile digests do not exactly match delegated task profiles.");
     return;
   }
   const persistedTasks = context.snapshot.runtime_context_json.managed_tasks ?? {};
-  if (event.decision.tasks.some((definition) => persistedTasks[definition.task_id] !== undefined)) {
+  if (decision.tasks.some((definition) => persistedTasks[definition.task_id] !== undefined)) {
     reject(context, "managed_stage_invalid_decision", "Managed decisions cannot replace persisted task ids.");
     return;
   }
   const tasks: Record<string, ManagedTask> = {};
-  for (const definition of event.decision.tasks) {
+  for (const definition of decision.tasks) {
     const profile = profiles[definition.profile];
     const profileDigest = profileDigests[definition.profile];
     if (!profile || !role.delegation.allowed_profiles.includes(definition.profile) || !digest(profileDigest)) {
@@ -348,8 +361,8 @@ function recordRootDecision(context: ManagedStageEventContext, event: Extract<Ma
   }
   context.appendHistory(event.type, {
     stage_session_id: event.stage_session_id,
-    decision_id: event.decision.decision_id,
-    decision_round: event.decision.decision_round,
+    decision_id: decision.decision_id,
+    decision_round: decision.decision_round,
     decision_fingerprint: decisionFingerprint,
     task_ids: Object.keys(tasks).sort(),
     workflow_digest: event.workflow_digest,
@@ -358,9 +371,9 @@ function recordRootDecision(context: ManagedStageEventContext, event: Extract<Ma
   });
   context.snapshot.runtime_context_json.managed_tasks = { ...persistedTasks, ...tasks };
   session.task_ids = [...new Set([...session.task_ids, ...Object.keys(tasks)])].sort();
-  session.decision_id = event.decision.decision_id;
+  session.decision_id = decision.decision_id;
   session.decision_fingerprint = decisionFingerprint;
-  session.decision_round = event.decision.decision_round;
+  session.decision_round = decision.decision_round;
   session.status = "waiting_children";
 }
 
@@ -371,13 +384,19 @@ function markTaskReady(context: ManagedStageEventContext, event: Extract<Managed
     reject(context, "managed_stage_identity_mismatch", "Managed task is not ready in this stage session.");
     return;
   }
-  if (task.status === "ready") return;
+  const eventFingerprint = fingerprintMutableEvent(event.type, event);
+  if (task.status === "ready" && task.ready_event_fingerprint === eventFingerprint) return;
+  if (task.status === "ready") {
+    reject(context, "managed_stage_invalid_child_state", "Managed task ready replay conflicts with the persisted task.");
+    return;
+  }
   if (task.status !== "planned" || !readyManagedTaskIds(context.snapshot.runtime_context_json.managed_tasks ?? {}).includes(task.task_id)) {
     reject(context, "managed_stage_invalid_child_state", "Managed task cannot transition to ready.");
     return;
   }
   context.appendHistory(event.type, compact(event, ["task_id"]));
   task.status = "ready";
+  task.ready_event_fingerprint = eventFingerprint;
 }
 
 function spawnChild(context: ManagedStageEventContext, event: Extract<ManagedStageRuntimeEvent, { type: "managed_child_spawned" }>): void {
@@ -435,7 +454,14 @@ function observeChild(context: ManagedStageEventContext, event: Extract<ManagedS
     reject(context, "managed_stage_invalid_observation", "Managed child observation contains untrusted persistence data.");
     return;
   }
-  if (isExactObservationReplay(run, event, telemetry, capabilityReport)) return;
+  const eventFingerprint = fingerprintMutableEvent(event.type, {
+    run_id: event.run_id,
+    status: event.status,
+    telemetry,
+    capability_report: capabilityReport,
+    at: event.at,
+  });
+  if (isExactObservationReplay(run, event, telemetry, capabilityReport, eventFingerprint)) return;
   if (!isObservationTransition(run.status, event.status) || !isActiveChildTask(task.status)) {
     reject(context, "managed_stage_invalid_child_state", "Managed child observation cannot transition a terminal run or task.");
     return;
@@ -445,6 +471,7 @@ function observeChild(context: ManagedStageEventContext, event: Extract<ManagedS
   run.last_observed_at = event.at;
   if (telemetry) run.telemetry = telemetry;
   if (capabilityReport) run.capability_report = capabilityReport;
+  run.observation_fingerprint = eventFingerprint;
   if (event.status === "running") task.status = "running";
 }
 
@@ -462,8 +489,9 @@ function recordChildResult(context: ManagedStageEventContext, event: Extract<Man
     reject(context, "managed_stage_invalid_result", "Managed task result failed artifact validation.");
     return;
   }
+  const resultFingerprint = fingerprintTaskResult(event);
   if (isTerminalRun(run.status)) {
-    if (isExactResultReplay(run, task, event)) return;
+    if (isExactResultReplay(run, task, event, resultFingerprint)) return;
     reject(context, "managed_stage_invalid_child_state", "Managed task result conflicts with a terminal run.");
     return;
   }
@@ -479,6 +507,7 @@ function recordChildResult(context: ManagedStageEventContext, event: Extract<Man
   });
   run.status = runStatus(event.result.status);
   run.result_artifact_id = event.artifact_id;
+  run.result_fingerprint = resultFingerprint;
   run.ended_at = event.at;
   run.last_observed_at = event.at;
   task.status = resultTaskStatus(event.result.status);
@@ -492,8 +521,13 @@ function cancelManagedStage(context: ManagedStageEventContext, event: Extract<Ma
     reject(context, "managed_stage_identity_mismatch", "Managed cancellation does not belong to the stage session.");
     return;
   }
-  if (!task && !run && session.status === "blocked") return;
-  if ((task || run) && isExactCancellationReplay(task, run)) return;
+  const eventFingerprint = fingerprintMutableEvent(event.type, event);
+  if (!task && !run && session.status === "blocked" && session.last_mutation_fingerprint === eventFingerprint) return;
+  if (!task && !run && session.status === "blocked") {
+    reject(context, "managed_stage_invalid_child_state", "Managed stage cancellation replay conflicts with the persisted session.");
+    return;
+  }
+  if ((task || run) && isExactCancellationReplay(task, run, eventFingerprint)) return;
   if (!hasRootStatus(session, cancellableRootStatuses)) {
     reject(context, "managed_stage_identity_mismatch", "Managed cancellation does not belong to the stage session.");
     return;
@@ -504,8 +538,13 @@ function cancelManagedStage(context: ManagedStageEventContext, event: Extract<Ma
   }
   context.appendHistory(event.type, compact(event, ["stage_session_id", "task_id", "run_id"]));
   if (task) task.status = "cancelled";
+  if (task) task.cancellation_fingerprint = eventFingerprint;
   if (run) run.status = "cancelled";
-  if (!task && !run) session.status = "blocked";
+  if (run) run.cancellation_fingerprint = eventFingerprint;
+  if (!task && !run) {
+    session.status = "blocked";
+    session.last_mutation_fingerprint = eventFingerprint;
+  }
 }
 
 function updateRoot(
@@ -517,12 +556,13 @@ function updateRoot(
   historyPayload = rootHistoryPayload(event),
   isExactReplay?: (session: ManagedStageSession) => boolean,
 ): void {
+  const eventFingerprint = fingerprintMutableEvent(event.type, event);
   const session = sessionForId(context, stageSessionId);
   if (!session || !matchesActiveRoot(context, session, event)) {
     reject(context, "managed_stage_identity_mismatch", "Managed stage session does not belong to this issue.");
     return;
   }
-  if (isExactReplay?.(session)) return;
+  if (isExactReplay?.(session) && session.last_mutation_fingerprint === eventFingerprint) return;
   if (!hasRootStatus(session, allowedStatuses)) {
     reject(context, "managed_stage_identity_mismatch", "Managed stage session does not belong to this issue.");
     return;
@@ -532,6 +572,7 @@ function updateRoot(
     reject(context, failure, "Managed stage event failed identity validation.");
     return;
   }
+  session.last_mutation_fingerprint = eventFingerprint;
   context.appendHistory(event.type, historyPayload);
 }
 
@@ -565,6 +606,7 @@ function isExactRootReplacement(
   context: ManagedStageEventContext,
   event: Extract<ManagedStageRuntimeEvent, { type: "managed_stage_root_replaced" }>,
   reason: string,
+  eventFingerprint: string,
 ): boolean {
   const session = sessionForId(context, event.stage_session_id);
   return session !== undefined &&
@@ -576,7 +618,8 @@ function isExactRootReplacement(
     session.generation === event.replacement_root_generation &&
     event.root_generation + 1 === event.replacement_root_generation &&
     session.replacement_reason === reason &&
-    session.status === "running_root_turn";
+    session.status === "running_root_turn" &&
+    session.last_mutation_fingerprint === eventFingerprint;
 }
 
 function sameRootCreate(
@@ -656,11 +699,13 @@ function isExactObservationReplay(
   event: Extract<ManagedStageRuntimeEvent, { type: "managed_child_observed" }>,
   telemetry: ManagedRunTelemetry | undefined,
   capabilityReport: ManagedCapabilitySnapshot | undefined,
+  eventFingerprint: string,
 ): boolean {
   return run.status === event.status &&
     run.last_observed_at === event.at &&
     sameNormalizedValue(run.telemetry, telemetry) &&
-    sameNormalizedValue(run.capability_report, capabilityReport);
+    sameNormalizedValue(run.capability_report, capabilityReport) &&
+    run.observation_fingerprint === eventFingerprint;
 }
 
 function isObservationTransition(
@@ -688,18 +733,21 @@ function isCancellableTask(status: ManagedTask["status"]): boolean {
   return status === "planned" || status === "ready" || status === "queued" || status === "running";
 }
 
-function isExactCancellationReplay(task: ManagedTask | undefined, run: ManagedAgentRun | undefined): boolean {
-  return (task === undefined || task.status === "cancelled") && (run === undefined || run.status === "cancelled");
+function isExactCancellationReplay(task: ManagedTask | undefined, run: ManagedAgentRun | undefined, eventFingerprint: string): boolean {
+  return (task === undefined || task.status === "cancelled" && task.cancellation_fingerprint === eventFingerprint) &&
+    (run === undefined || run.status === "cancelled" && run.cancellation_fingerprint === eventFingerprint);
 }
 
 function isExactResultReplay(
   run: ManagedAgentRun,
   task: ManagedTask,
   event: Extract<ManagedStageRuntimeEvent, { type: "managed_child_result" }>,
+  resultFingerprint: string,
 ): boolean {
   return run.result_artifact_id === event.artifact_id &&
     run.status === runStatus(event.result.status) &&
-    task.status === resultTaskStatus(event.result.status);
+    task.status === resultTaskStatus(event.result.status) &&
+    run.result_fingerprint === resultFingerprint;
 }
 
 function fingerprintDecision(decision: RootDecision): string {
@@ -708,6 +756,20 @@ function fingerprintDecision(decision: RootDecision): string {
 
 function fingerprintCorrection(actions: RootCorrectionAction[]): string {
   return createHash("sha256").update(JSON.stringify(canonicalValue(actions))).digest("hex");
+}
+
+function fingerprintTaskResult(event: Extract<ManagedStageRuntimeEvent, { type: "managed_child_result" }>): string {
+  return fingerprintMutableEvent(event.type, {
+    run_id: event.run_id,
+    task_id: event.task_id,
+    artifact_id: event.artifact_id,
+    result: event.result,
+    at: event.at,
+  });
+}
+
+function fingerprintMutableEvent(type: string, value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(canonicalValue({ type, value }))).digest("hex");
 }
 
 function sameNormalizedValue(left: unknown, right: unknown): boolean {
@@ -720,6 +782,7 @@ function arraysEqual(left: readonly string[] | undefined, right: readonly string
 }
 
 function canonicalValue(value: unknown): unknown {
+  if (value === undefined) return undefined;
   if (value === null || typeof value === "string" || typeof value === "boolean") return value;
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (Array.isArray(value)) return value.map(canonicalValue);
@@ -789,6 +852,78 @@ function normalizeDurableCode(value: unknown): string | undefined {
   }
   const unsafeParts = new Set(["log", "raw", "prompt", "yaml", "yml", "profile", "transcript", "secret", "token", "password", "authorization", "apikey", "api", "key"]);
   return value.split(/[._:-]+/).some((part) => unsafeParts.has(part.toLowerCase())) ? undefined : value;
+}
+
+function normalizeManagedEvent(event: ManagedStageRuntimeEvent): ManagedStageRuntimeEvent | undefined {
+  try {
+    const at = normalizeSafeEventString(event.at);
+    switch (event.type) {
+      case "managed_stage_root_created":
+        return { ...event, at, stage: normalizeSafeEventString(event.stage), stage_session_id: normalizeSafeEventString(event.stage_session_id), root_session_id: normalizeSafeEventString(event.root_session_id), session_file: normalizeSafeEventString(event.session_file), workflow_id: normalizeSafeEventString(event.workflow_id), workflow_version: normalizeSafeEventString(event.workflow_version), workflow_digest: normalizeSafeEventString(event.workflow_digest), root_role_digest: normalizeSafeEventString(event.root_role_digest) };
+      case "managed_stage_root_resumed":
+      case "managed_stage_root_suspended":
+      case "managed_stage_reconciled":
+        return { ...event, at, stage_session_id: normalizeSafeEventString(event.stage_session_id), root_session_id: normalizeSafeEventString(event.root_session_id) };
+      case "managed_stage_root_replaced":
+        return { ...event, at, stage_session_id: normalizeSafeEventString(event.stage_session_id), root_session_id: normalizeSafeEventString(event.root_session_id), replacement_root_session_id: normalizeSafeEventString(event.replacement_root_session_id), replacement_session_file: normalizeSafeEventString(event.replacement_session_file), reason: normalizeSafeEventString(event.reason) };
+      case "managed_root_decision":
+        return { ...event, at, stage_session_id: normalizeSafeEventString(event.stage_session_id), root_session_id: normalizeSafeEventString(event.root_session_id), workflow_digest: normalizeSafeEventString(event.workflow_digest), root_role_digest: normalizeSafeEventString(event.root_role_digest), profile_digests: normalizeProfileDigestMap(event.profile_digests) };
+      case "managed_task_ready":
+        return { ...event, at, task_id: normalizeSafeEventString(event.task_id) };
+      case "managed_child_spawned":
+        return { ...event, at, task_id: normalizeSafeEventString(event.task_id), run_id: normalizeSafeEventString(event.run_id), parent_run_id: normalizeSafeEventString(event.parent_run_id), session_id: normalizeSafeEventString(event.session_id), session_file: normalizeSafeEventString(event.session_file), workflow_digest: normalizeSafeEventString(event.workflow_digest), profile_digest: normalizeSafeEventString(event.profile_digest) };
+      case "managed_child_observed":
+        return { ...event, at, run_id: normalizeSafeEventString(event.run_id) };
+      case "managed_child_result":
+        return { ...event, at, run_id: normalizeSafeEventString(event.run_id), task_id: normalizeSafeEventString(event.task_id), artifact_id: normalizeSafeEventString(event.artifact_id) };
+      case "managed_root_assessed":
+        return { ...event, at, stage_session_id: normalizeSafeEventString(event.stage_session_id), root_session_id: normalizeSafeEventString(event.root_session_id), assessment_id: normalizeSafeEventString(event.assessment_id) };
+      case "managed_root_corrected":
+        return { ...event, at, stage_session_id: normalizeSafeEventString(event.stage_session_id), root_session_id: normalizeSafeEventString(event.root_session_id), actions: event.actions.map((action) => ({ ...action, task_id: normalizeSafeEventString(action.task_id), target_run_id: normalizeSafeEventString(action.target_run_id), reason: normalizeSafeEventString(action.reason), required_corrections: action.required_corrections.map((value) => normalizeSafeEventString(value)), evidence_refs: action.evidence_refs.map((value) => normalizeSafeEventString(value)) })) };
+      case "managed_stage_barrier":
+        return { ...event, at, stage_session_id: normalizeSafeEventString(event.stage_session_id), root_session_id: normalizeSafeEventString(event.root_session_id), blockers: event.blockers.map((value) => normalizeSafeEventString(value)) };
+      case "managed_stage_cancelled":
+        return { ...event, at, stage_session_id: normalizeSafeEventString(event.stage_session_id), root_session_id: normalizeSafeEventString(event.root_session_id), task_id: event.task_id === undefined ? undefined : normalizeSafeEventString(event.task_id), run_id: event.run_id === undefined ? undefined : normalizeSafeEventString(event.run_id) };
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeDecisionForPersistence(decision: RootDecision): RootDecision {
+  const envelope = {
+    decision_id: normalizeSafeEventString(decision.decision_id),
+    stage: normalizeSafeEventString(decision.stage),
+    stage_session_id: normalizeSafeEventString(decision.stage_session_id),
+  };
+  if (decision.kind !== "delegate") return { ...decision, ...envelope };
+  return {
+    ...decision,
+    ...envelope,
+    tasks: decision.tasks.map((task) => ({
+      ...task,
+      task_id: normalizeSafeEventString(task.task_id),
+      title: normalizeSafeEventString(task.title),
+      objective: normalizeSafeEventString(task.objective, 5_000),
+      profile: normalizeSafeEventString(task.profile),
+      depends_on: task.depends_on.map((value) => normalizeSafeEventString(value)),
+      read_scope: task.read_scope.map((value) => normalizeSafeEventString(value)),
+      write_scope: task.write_scope.map((value) => normalizeSafeEventString(value)),
+    })),
+  };
+}
+
+function normalizeProfileDigestMap(value: Record<string, string>): Record<string, string> {
+  const entries = Object.entries(value);
+  if (entries.length > 100) throw new Error("too many profile digests");
+  return Object.fromEntries(entries.map(([name, digest]) => [normalizeSafeEventString(name), normalizeSafeEventString(digest)]));
+}
+
+function normalizeSafeEventString(value: unknown, maxLength = 1_000): string {
+  if (typeof value !== "string" || value.length === 0 || value.length > maxLength || /[\u0000-\u001F\u007F]/.test(value) || redactSecrets(value) !== value || /raw[_-]?(?:log|prompt|profile|yaml|yml|transcript)|(?:system|user)[_-]?prompt|(?:profile|workflow)[_-]?(?:yaml|yml)|transcript/i.test(value)) {
+    throw new Error("unsafe managed event string");
+  }
+  return value;
 }
 
 function digest(value: unknown): value is string {

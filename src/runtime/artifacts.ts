@@ -57,7 +57,7 @@ export interface NormalizedArtifact {
 
 const rawLogFields = new Set([
   "log", "raw_log", "raw_transcript", "transcript", "raw_browser_trace", "terminal_log", "full_log",
-  "raw_yaml", "raw_yml", "yaml", "yml", "profile_yaml", "workflow_yaml", "raw_profile_yaml",
+  "raw_yaml", "raw_yml", "yaml", "yml", "raw_profile", "raw_profile_yaml", "profile_yaml", "workflow_yaml",
   "prompt", "prompt_template", "raw_prompt", "system_prompt", "user_prompt",
 ]);
 const allowedKinds = new Set([
