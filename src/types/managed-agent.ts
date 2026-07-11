@@ -180,6 +180,7 @@ export interface ManagedTask {
   title: string;
   objective: string;
   profile: string;
+  profile_digest: string;
   required: boolean;
   depends_on: string[];
   read_scope: string[];
@@ -200,6 +201,8 @@ export interface ManagedAgentRun {
   stage_session_id: string;
   task_id: string;
   profile: string;
+  workflow_digest: string;
+  profile_digest: string;
   parent_run_id: string;
   session_id: string;
   session_file: string;
@@ -221,6 +224,10 @@ export interface ManagedStageSession {
   role_name: string;
   root_session_id: string;
   root_session_file: string;
+  workflow_id: string;
+  workflow_version: string;
+  workflow_digest: string;
+  root_role_digest: string;
   status: ManagedStageSessionStatus;
   generation: number;
   decision_round: number;

@@ -19,6 +19,7 @@ import "./runtime/engine-cycle.test.ts";
 import "./runtime/repair-inspect.test.ts";
 import "./runtime/exception-policy.test.ts";
 import "./runtime/managed-stage-policy.test.ts";
+import "./runtime/managed-stage-events.test.ts";
 import "./orchestrator/dependencies.test.ts";
 import "./orchestrator/domain-driver.test.ts";
 import "./orchestrator/domain-registry.test.ts";

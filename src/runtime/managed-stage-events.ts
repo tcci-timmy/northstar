@@ -1,0 +1,427 @@
+import type { IssueSnapshot } from "../types/control-plane.ts";
+import type {
+  ManagedAgentRun,
+  ManagedCapabilitySnapshot,
+  ManagedRunTelemetry,
+  ManagedStageSession,
+  ManagedTask,
+  RootCorrectionAction,
+  RootDecision,
+  TaskResult,
+} from "../types/managed-agent.ts";
+import type { WorkflowDefinition } from "../types/workflow.ts";
+import { validateArtifactPayload } from "./artifacts.ts";
+import { readyManagedTaskIds, validateManagedTaskDag, validateParallelWriteScopes } from "./managed-stage-policy.ts";
+
+export type ManagedStageRuntimeEvent =
+  | {
+      type: "managed_stage_root_created";
+      stage: string;
+      stage_session_id: string;
+      root_session_id: string;
+      session_file: string;
+      workflow_id: string;
+      workflow_version: string;
+      workflow_digest: string;
+      root_role_digest: string;
+      at: string;
+    }
+  | { type: "managed_stage_root_resumed"; stage_session_id: string; root_session_id: string; at: string }
+  | { type: "managed_stage_root_suspended"; stage_session_id: string; root_session_status: "resumable" | "missing" | "corrupt" | "unknown"; at: string }
+  | { type: "managed_stage_root_replaced"; stage_session_id: string; root_session_id: string; session_file: string; reason: string; at: string }
+  | {
+      type: "managed_root_decision";
+      stage_session_id: string;
+      workflow_digest: string;
+      root_role_digest: string;
+      profile_digests: Record<string, string>;
+      decision: RootDecision;
+      at: string;
+    }
+  | { type: "managed_task_ready"; task_id: string; at: string }
+  | {
+      type: "managed_child_spawned";
+      task_id: string;
+      run_id: string;
+      parent_run_id: string;
+      session_id: string;
+      session_file: string;
+      workflow_digest: string;
+      profile_digest: string;
+      at: string;
+    }
+  | {
+      type: "managed_child_observed";
+      run_id: string;
+      status: "queued" | "running" | "cancelling";
+      telemetry?: ManagedRunTelemetry;
+      capability_report?: ManagedCapabilitySnapshot;
+      at: string;
+    }
+  | { type: "managed_child_result"; run_id: string; task_id: string; artifact_id: string; result: TaskResult; at: string }
+  | { type: "managed_root_assessed"; stage_session_id: string; assessment_id: string; at: string }
+  | { type: "managed_root_corrected"; stage_session_id: string; actions: RootCorrectionAction[]; at: string }
+  | { type: "managed_stage_barrier"; stage_session_id: string; blockers: string[]; at: string }
+  | { type: "managed_stage_cancelled"; stage_session_id: string; task_id?: string; run_id?: string; at: string }
+  | { type: "managed_stage_reconciled"; stage_session_id: string; root_session_status: "resumable" | "missing" | "corrupt" | "unknown"; at: string };
+
+export interface ManagedStageEventContext {
+  snapshot: IssueSnapshot;
+  workflow: WorkflowDefinition;
+  appendHistory: (eventType: string, payload: Record<string, unknown>) => void;
+  addMessage: (code: string, message: string) => void;
+}
+
+export function applyManagedStageEvent(context: ManagedStageEventContext, event: ManagedStageRuntimeEvent): void {
+  switch (event.type) {
+    case "managed_stage_root_created":
+      createRoot(context, event);
+      return;
+    case "managed_stage_root_resumed":
+      updateRoot(context, event.stage_session_id, event, (session) => {
+        if (session.root_session_id !== event.root_session_id) return "managed_stage_identity_mismatch";
+        session.status = "running_root_turn";
+        session.resume_requested = true;
+        context.snapshot.current_session_id = session.root_session_id;
+      });
+      return;
+    case "managed_stage_root_suspended":
+      updateRoot(context, event.stage_session_id, event, (session) => {
+        session.status = "suspended";
+        session.root_session_status = event.root_session_status;
+      });
+      return;
+    case "managed_stage_root_replaced":
+      updateRoot(context, event.stage_session_id, event, (session) => {
+        session.replaced_session_id = session.root_session_id;
+        session.root_session_id = event.root_session_id;
+        session.root_session_file = event.session_file;
+        session.replacement_reason = event.reason;
+        session.status = "running_root_turn";
+        session.generation += 1;
+        context.snapshot.current_session_id = event.root_session_id;
+      });
+      return;
+    case "managed_root_decision":
+      recordRootDecision(context, event);
+      return;
+    case "managed_task_ready":
+      markTaskReady(context, event);
+      return;
+    case "managed_child_spawned":
+      spawnChild(context, event);
+      return;
+    case "managed_child_observed":
+      observeChild(context, event);
+      return;
+    case "managed_child_result":
+      recordChildResult(context, event);
+      return;
+    case "managed_root_assessed":
+      updateRoot(context, event.stage_session_id, event, (session) => {
+        session.last_assessment_id = event.assessment_id;
+        session.status = "assessing";
+      });
+      return;
+    case "managed_root_corrected":
+      updateRoot(context, event.stage_session_id, event, (session) => {
+        if (event.actions.length === 0 || event.actions.length > 100) return "managed_stage_invalid_correction";
+        for (const action of event.actions) {
+          const task = context.snapshot.runtime_context_json.managed_tasks?.[action.task_id];
+          const run = context.snapshot.runtime_context_json.agent_runs?.[action.target_run_id];
+          if (!task || !run || task.stage_session_id !== session.stage_session_id || run.stage_session_id !== session.stage_session_id || run.task_id !== task.task_id) {
+            return "managed_stage_identity_mismatch";
+          }
+        }
+        session.correction_round += 1;
+        session.status = "waiting_children";
+      });
+      return;
+    case "managed_stage_barrier":
+      updateRoot(context, event.stage_session_id, event, (session) => {
+        if (event.blockers.length > 100) return "managed_stage_invalid_barrier";
+        session.barrier_blockers = [...event.blockers];
+        session.status = event.blockers.length === 0 ? "assessing" : "waiting_children";
+      });
+      return;
+    case "managed_stage_cancelled":
+      cancelManagedStage(context, event);
+      return;
+    case "managed_stage_reconciled":
+      updateRoot(context, event.stage_session_id, event, (session) => {
+        session.root_session_status = event.root_session_status;
+        if (event.root_session_status === "missing" || event.root_session_status === "corrupt") session.status = "lost";
+      });
+  }
+}
+
+function createRoot(context: ManagedStageEventContext, event: Extract<ManagedStageRuntimeEvent, { type: "managed_stage_root_created" }>): void {
+  const stage = context.workflow.stages[event.stage];
+  const role = stage && context.workflow.roles[stage.role];
+  if (!stage || !role || role.run_mode !== "managed_root" || !matchesIssue(context.snapshot, event.stage_session_id)) {
+    reject(context, "managed_stage_identity_mismatch", "Managed root does not belong to this issue stage.");
+    return;
+  }
+  if (event.workflow_id !== context.workflow.id || event.workflow_version !== context.workflow.version || !digest(event.workflow_digest) || !digest(event.root_role_digest)) {
+    reject(context, "managed_stage_revision_mismatch", "Managed root revision digests do not match the workflow boundary.");
+    return;
+  }
+  const existing = context.snapshot.runtime_context_json.stage_sessions?.[event.stage];
+  if (existing && existing.stage_session_id !== event.stage_session_id) {
+    reject(context, "managed_stage_identity_mismatch", "Stage already belongs to a different managed session.");
+    return;
+  }
+  context.appendHistory(event.type, compact(event, ["stage", "stage_session_id", "root_session_id", "workflow_id", "workflow_version", "workflow_digest", "root_role_digest"]));
+  const session: ManagedStageSession = {
+    stage_session_id: event.stage_session_id,
+    stage: event.stage,
+    role_name: stage.role,
+    root_session_id: event.root_session_id,
+    root_session_file: event.session_file,
+    workflow_id: event.workflow_id,
+    workflow_version: event.workflow_version,
+    workflow_digest: event.workflow_digest,
+    root_role_digest: event.root_role_digest,
+    status: "running_root_turn",
+    generation: existing?.generation ?? 1,
+    decision_round: 0,
+    correction_round: 0,
+    task_ids: [],
+  };
+  context.snapshot.runtime_context_json.stage_sessions = { ...context.snapshot.runtime_context_json.stage_sessions, [event.stage]: session };
+  context.snapshot.current_session_id = event.root_session_id;
+}
+
+function recordRootDecision(context: ManagedStageEventContext, event: Extract<ManagedStageRuntimeEvent, { type: "managed_root_decision" }>): void {
+  const session = sessionForId(context, event.stage_session_id);
+  if (!session || !sameRootRevision(session, event.workflow_digest, event.root_role_digest) || !sameDecisionIdentity(context.snapshot, session, event.decision)) {
+    reject(context, "managed_stage_identity_mismatch", "Managed decision does not match the active issue, stage, or revision.");
+    return;
+  }
+  try {
+    validateArtifactPayload({ ...event.decision, workflow_digest: event.workflow_digest, root_role_digest: event.root_role_digest }, context.workflow);
+    for (const value of Object.values(event.profile_digests)) {
+      if (!digest(value)) throw new Error("invalid profile digest");
+    }
+  } catch {
+    reject(context, "managed_stage_invalid_decision", "Managed root decision failed validation.");
+    return;
+  }
+  if (event.decision.kind !== "delegate") {
+    context.appendHistory(event.type, compact(event, ["stage_session_id", "workflow_digest", "root_role_digest"]));
+    session.decision_round = event.decision.decision_round;
+    session.status = event.decision.kind === "pass" ? "assessing" : event.decision.kind === "blocked" ? "blocked" : "waiting_children";
+    return;
+  }
+  const role = context.workflow.roles[session.role_name];
+  const profiles = context.workflow.agent_profiles ?? {};
+  if (!role?.delegation || event.decision.tasks.length > role.delegation.max_tasks) {
+    reject(context, "managed_stage_invalid_decision", "Managed decision exceeds delegation policy.");
+    return;
+  }
+  const tasks: Record<string, ManagedTask> = {};
+  for (const definition of event.decision.tasks) {
+    const profile = profiles[definition.profile];
+    const profileDigest = event.profile_digests[definition.profile];
+    if (!profile || !role.delegation.allowed_profiles.includes(definition.profile) || !digest(profileDigest)) {
+      reject(context, "managed_stage_revision_mismatch", "Managed task profile or revision digest is not authorized.");
+      return;
+    }
+    tasks[definition.task_id] = {
+      ...definition,
+      stage_session_id: session.stage_session_id,
+      stage: session.stage,
+      profile_digest: profileDigest,
+      workspace_mode: profile.workspace_mode,
+      expected_result: "task_result",
+      max_attempts: 1,
+      max_correction_rounds: role.delegation.max_correction_rounds,
+      status: "planned",
+    };
+  }
+  try {
+    validateManagedTaskDag(tasks);
+    validateParallelWriteScopes(Object.values(tasks));
+  } catch {
+    reject(context, "managed_stage_invalid_decision", "Managed task graph violates its delegation policy.");
+    return;
+  }
+  context.appendHistory(event.type, {
+    stage_session_id: event.stage_session_id,
+    decision_id: event.decision.decision_id,
+    decision_round: event.decision.decision_round,
+    task_ids: Object.keys(tasks).sort(),
+    workflow_digest: event.workflow_digest,
+    root_role_digest: event.root_role_digest,
+    profile_digests: event.profile_digests,
+  });
+  context.snapshot.runtime_context_json.managed_tasks = { ...context.snapshot.runtime_context_json.managed_tasks, ...tasks };
+  session.task_ids = Object.keys(tasks).sort();
+  session.decision_round = event.decision.decision_round;
+  session.status = "waiting_children";
+}
+
+function markTaskReady(context: ManagedStageEventContext, event: Extract<ManagedStageRuntimeEvent, { type: "managed_task_ready" }>): void {
+  const task = context.snapshot.runtime_context_json.managed_tasks?.[event.task_id];
+  if (!task || !sessionForId(context, task.stage_session_id) || !readyManagedTaskIds(context.snapshot.runtime_context_json.managed_tasks ?? {}).includes(task.task_id)) {
+    reject(context, "managed_stage_identity_mismatch", "Managed task is not ready in this stage session.");
+    return;
+  }
+  context.appendHistory(event.type, compact(event, ["task_id"]));
+  task.status = "ready";
+}
+
+function spawnChild(context: ManagedStageEventContext, event: Extract<ManagedStageRuntimeEvent, { type: "managed_child_spawned" }>): void {
+  const task = context.snapshot.runtime_context_json.managed_tasks?.[event.task_id];
+  const session = task && sessionForId(context, task.stage_session_id);
+  if (!task || !session || task.status !== "ready" || session.root_session_id !== event.parent_run_id || session.workflow_digest !== event.workflow_digest || task.profile_digest !== event.profile_digest || !digest(event.workflow_digest) || !digest(event.profile_digest)) {
+    reject(context, "managed_stage_identity_mismatch", "Managed child does not match the ready task, root, or pinned revision.");
+    return;
+  }
+  if (context.snapshot.runtime_context_json.agent_runs?.[event.run_id]) {
+    reject(context, "managed_stage_identity_mismatch", "Managed run id already exists.");
+    return;
+  }
+  context.appendHistory(event.type, compact(event, ["task_id", "run_id", "parent_run_id", "session_id", "workflow_digest", "profile_digest"]));
+  const run: ManagedAgentRun = {
+    run_id: event.run_id,
+    idempotency_key: `managed-run:${event.run_id}`,
+    stage_session_id: task.stage_session_id,
+    task_id: task.task_id,
+    profile: task.profile,
+    workflow_digest: event.workflow_digest,
+    profile_digest: event.profile_digest,
+    parent_run_id: event.parent_run_id,
+    session_id: event.session_id,
+    session_file: event.session_file,
+    status: "queued",
+    attempt: 1,
+    correction_round: session.correction_round,
+    started_at: event.at,
+  };
+  context.snapshot.runtime_context_json.agent_runs = { ...context.snapshot.runtime_context_json.agent_runs, [run.run_id]: run };
+  task.status = "queued";
+}
+
+function observeChild(context: ManagedStageEventContext, event: Extract<ManagedStageRuntimeEvent, { type: "managed_child_observed" }>): void {
+  const run = context.snapshot.runtime_context_json.agent_runs?.[event.run_id];
+  if (!run || !sessionForId(context, run.stage_session_id)) {
+    reject(context, "managed_stage_identity_mismatch", "Managed child observation does not match a run.");
+    return;
+  }
+  context.appendHistory(event.type, compact(event, ["run_id", "status"]));
+  run.status = event.status;
+  run.last_observed_at = event.at;
+  if (event.telemetry) run.telemetry = event.telemetry;
+  if (event.capability_report) run.capability_report = event.capability_report;
+  const task = context.snapshot.runtime_context_json.managed_tasks?.[run.task_id];
+  if (task && event.status === "running") task.status = "running";
+}
+
+function recordChildResult(context: ManagedStageEventContext, event: Extract<ManagedStageRuntimeEvent, { type: "managed_child_result" }>): void {
+  const run = context.snapshot.runtime_context_json.agent_runs?.[event.run_id];
+  const task = context.snapshot.runtime_context_json.managed_tasks?.[event.task_id];
+  const session = run && task && sessionForId(context, run.stage_session_id);
+  if (!run || !task || !session || run.task_id !== task.task_id || task.stage_session_id !== session.stage_session_id || !sameTaskResultIdentity(context.snapshot, run, task, event.result)) {
+    reject(context, "managed_stage_identity_mismatch", "Managed task result does not match its run, task, or stage session.");
+    return;
+  }
+  try {
+    validateArtifactPayload(event.result, context.workflow);
+  } catch {
+    reject(context, "managed_stage_invalid_result", "Managed task result failed artifact validation.");
+    return;
+  }
+  context.appendHistory(event.type, {
+    run_id: event.run_id,
+    task_id: event.task_id,
+    artifact_id: event.artifact_id,
+    status: event.result.status,
+  });
+  run.status = runStatus(event.result.status);
+  run.result_artifact_id = event.artifact_id;
+  run.ended_at = event.at;
+  run.last_observed_at = event.at;
+  task.status = event.result.status === "succeeded" ? "result_received" : event.result.status === "blocked" ? "blocked" : "failed";
+}
+
+function cancelManagedStage(context: ManagedStageEventContext, event: Extract<ManagedStageRuntimeEvent, { type: "managed_stage_cancelled" }>): void {
+  const session = sessionForId(context, event.stage_session_id);
+  const task = event.task_id ? context.snapshot.runtime_context_json.managed_tasks?.[event.task_id] : undefined;
+  const run = event.run_id ? context.snapshot.runtime_context_json.agent_runs?.[event.run_id] : undefined;
+  if (!session || (event.task_id !== undefined && !task) || (event.run_id !== undefined && !run) || (task && task.stage_session_id !== session.stage_session_id) || (run && run.stage_session_id !== session.stage_session_id)) {
+    reject(context, "managed_stage_identity_mismatch", "Managed cancellation does not belong to the stage session.");
+    return;
+  }
+  context.appendHistory(event.type, compact(event, ["stage_session_id", "task_id", "run_id"]));
+  if (task) task.status = "cancelled";
+  if (run) run.status = "cancelled";
+  if (!task && !run) session.status = "blocked";
+}
+
+function updateRoot(
+  context: ManagedStageEventContext,
+  stageSessionId: string,
+  event: ManagedStageRuntimeEvent,
+  mutate: (session: ManagedStageSession) => string | undefined,
+): void {
+  const session = sessionForId(context, stageSessionId);
+  if (!session) {
+    reject(context, "managed_stage_identity_mismatch", "Managed stage session does not belong to this issue.");
+    return;
+  }
+  const failure = mutate(session);
+  if (failure) {
+    reject(context, failure, "Managed stage event failed identity validation.");
+    return;
+  }
+  context.appendHistory(event.type, compact(event, ["stage_session_id", "root_session_id", "root_session_status", "assessment_id", "reason", "blockers"]));
+}
+
+function sessionForId(context: ManagedStageEventContext, stageSessionId: string): ManagedStageSession | undefined {
+  return Object.values(context.snapshot.runtime_context_json.stage_sessions ?? {}).find((session) => session.stage_session_id === stageSessionId);
+}
+
+function sameRootRevision(session: ManagedStageSession, workflowDigest: string, rootRoleDigest: string): boolean {
+  return session.workflow_digest === workflowDigest && session.root_role_digest === rootRoleDigest && digest(workflowDigest) && digest(rootRoleDigest);
+}
+
+function sameDecisionIdentity(snapshot: IssueSnapshot, session: ManagedStageSession, decision: RootDecision): boolean {
+  return decision.stage === session.stage && decision.stage_session_id === session.stage_session_id && decision.issue_number === issueNumber(snapshot);
+}
+
+function sameTaskResultIdentity(snapshot: IssueSnapshot, run: ManagedAgentRun, task: ManagedTask, result: TaskResult): boolean {
+  return result.issue_number === issueNumber(snapshot) && result.stage === task.stage && result.stage_session_id === task.stage_session_id && result.task_id === task.task_id && result.run_id === run.run_id && result.profile === task.profile;
+}
+
+function matchesIssue(snapshot: IssueSnapshot, stageSessionId: string): boolean {
+  const number = String(issueNumber(snapshot));
+  return stageSessionId.includes(snapshot.issue_id) || stageSessionId.includes(`:${number}:`);
+}
+
+function issueNumber(snapshot: IssueSnapshot): number {
+  const packet = snapshot.runtime_context_json.issue_packet;
+  if (typeof packet === "object" && packet !== null && "issue_number" in packet) {
+    const value = Number((packet as { issue_number?: unknown }).issue_number);
+    if (Number.isFinite(value)) return value;
+  }
+  return Number(snapshot.issue_id.split(":").at(-1));
+}
+
+function runStatus(status: TaskResult["status"]): ManagedAgentRun["status"] {
+  if (status === "succeeded") return "succeeded";
+  if (status === "blocked") return "blocked";
+  return "failed";
+}
+
+function compact(event: Record<string, unknown>, keys: string[]): Record<string, unknown> {
+  return Object.fromEntries(keys.flatMap((key) => event[key] === undefined ? [] : [[key, event[key]]]));
+}
+
+function digest(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+}
+
+function reject(context: ManagedStageEventContext, code: string, message: string): void {
+  context.addMessage(code, message);
+}

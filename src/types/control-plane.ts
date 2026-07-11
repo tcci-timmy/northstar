@@ -1,4 +1,5 @@
 import type { HostCapabilityReport } from "../adapters/host/capabilities.ts";
+import type { ManagedAgentRun, ManagedStageSession, ManagedTask } from "./managed-agent.ts";
 
 export const lifecycleStates = [
   "ready",
@@ -113,6 +114,9 @@ export interface RuntimeContext {
   owner_lease?: OwnerLease;
   stage_cursor?: string;
   child_runs?: ChildRun[];
+  stage_sessions?: Record<string, ManagedStageSession>;
+  managed_tasks?: Record<string, ManagedTask>;
+  agent_runs?: Record<string, ManagedAgentRun>;
   projection_sync?: Array<Record<string, unknown>>;
   release?: Record<string, unknown>;
   exception?: RuntimeExceptionContext;

@@ -12,6 +12,7 @@ import type { HostCapabilityReport } from "../adapters/host/capabilities.ts";
 import { lifecycleStates } from "../types/control-plane.ts";
 import type { WorkflowDefinition } from "../types/workflow.ts";
 import { ArtifactValidationError, artifactRejectionHistory, validateArtifactPayload } from "./artifacts.ts";
+import { applyManagedStageEvent, type ManagedStageRuntimeEvent } from "./managed-stage-events.ts";
 import {
   activeLifecycleStates,
   isActiveLifecycleState,
@@ -144,7 +145,8 @@ export type RuntimeEvent =
   | { type: "gate_result"; status: "pass" | "fail_retryable" | "fail_terminal"; at: string }
   | { type: "release_approval_required"; at: string }
   | { type: "start_release"; at: string }
-  | { type: "operator_quarantine"; reason: string };
+  | { type: "operator_quarantine"; reason: string }
+  | ManagedStageRuntimeEvent;
 
 export function newIssueSnapshot(
   issueId: string,
@@ -349,6 +351,48 @@ const runtimeEventHandlers: RuntimeEventHandlers = {
   operator_quarantine: (result, _workflow, event) => {
     quarantineIssue(result, event.reason);
   },
+  managed_stage_root_created: (result, workflow, event) => {
+    applyManagedStageRuntimeEvent(result, workflow, event);
+  },
+  managed_stage_root_resumed: (result, workflow, event) => {
+    applyManagedStageRuntimeEvent(result, workflow, event);
+  },
+  managed_stage_root_suspended: (result, workflow, event) => {
+    applyManagedStageRuntimeEvent(result, workflow, event);
+  },
+  managed_stage_root_replaced: (result, workflow, event) => {
+    applyManagedStageRuntimeEvent(result, workflow, event);
+  },
+  managed_root_decision: (result, workflow, event) => {
+    applyManagedStageRuntimeEvent(result, workflow, event);
+  },
+  managed_task_ready: (result, workflow, event) => {
+    applyManagedStageRuntimeEvent(result, workflow, event);
+  },
+  managed_child_spawned: (result, workflow, event) => {
+    applyManagedStageRuntimeEvent(result, workflow, event);
+  },
+  managed_child_observed: (result, workflow, event) => {
+    applyManagedStageRuntimeEvent(result, workflow, event);
+  },
+  managed_child_result: (result, workflow, event) => {
+    applyManagedStageRuntimeEvent(result, workflow, event);
+  },
+  managed_root_assessed: (result, workflow, event) => {
+    applyManagedStageRuntimeEvent(result, workflow, event);
+  },
+  managed_root_corrected: (result, workflow, event) => {
+    applyManagedStageRuntimeEvent(result, workflow, event);
+  },
+  managed_stage_barrier: (result, workflow, event) => {
+    applyManagedStageRuntimeEvent(result, workflow, event);
+  },
+  managed_stage_cancelled: (result, workflow, event) => {
+    applyManagedStageRuntimeEvent(result, workflow, event);
+  },
+  managed_stage_reconciled: (result, workflow, event) => {
+    applyManagedStageRuntimeEvent(result, workflow, event);
+  },
 };
 
 function applyRuntimeEvent(
@@ -362,6 +406,19 @@ function applyRuntimeEvent(
     event: RuntimeEvent,
   ) => void;
   handler(result, workflow, event);
+}
+
+function applyManagedStageRuntimeEvent(
+  result: StateMachineResult,
+  workflow: WorkflowDefinition,
+  event: ManagedStageRuntimeEvent,
+): void {
+  applyManagedStageEvent({
+    snapshot: result.snapshot,
+    workflow,
+    appendHistory: (eventType, payload) => appendHistory(result, eventType, payload),
+    addMessage: (code, message) => addMessage(result, code, message),
+  }, event);
 }
 
 function quarantineIssue(result: StateMachineResult, reason: string): void {
