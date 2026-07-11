@@ -24,6 +24,7 @@ export interface RuntimeConfig {
     maxRecoveryAttempts: number;
     autoRelease: boolean;
     sessionScope: "stage_root";
+    managedAgents: ManagedAgentsRuntimeConfig;
   };
   workflow: {
     package: string;
@@ -78,6 +79,19 @@ export interface RuntimeConfig {
   };
 }
 
+export interface ManagedAgentsRuntimeConfig {
+  enabled: boolean;
+  maxActiveRoots: number;
+  maxActiveChildren: number;
+  defaultMaxParallelPerRoot: number;
+  defaultMaxTasksPerRoot: number;
+  defaultMaxSubagentDepth: number;
+  defaultMaxCorrectionRounds: number;
+  decisionRetryAttempts: number;
+  resumePolicy: "preferred";
+  compactBeforeReplace: boolean;
+}
+
 export type HostAdapterName = ProductionHostName;
 
 const requiredFields = [
@@ -112,6 +126,20 @@ const requiredFields = [
   "policy.github_sync_blocks_lifecycle",
   "policy.quarantine_requires_operator",
 ];
+
+const DEFAULT_MANAGED_AGENTS: ManagedAgentsRuntimeConfig = {
+  enabled: true,
+  maxActiveRoots: 2,
+  maxActiveChildren: 8,
+  defaultMaxParallelPerRoot: 4,
+  defaultMaxTasksPerRoot: 8,
+  defaultMaxSubagentDepth: 1,
+  defaultMaxCorrectionRounds: 3,
+  decisionRetryAttempts: 2,
+  resumePolicy: "preferred",
+  compactBeforeReplace: true,
+};
+const MAX_MANAGED_AGENT_INTEGER = 1024;
 
 export function validateRuntimeConfig(value: unknown): RuntimeConfig {
   const missing = requiredFields.filter((field) => getConfigValue(value, field) === undefined);
@@ -151,6 +179,7 @@ export function validateRuntimeConfig(value: unknown): RuntimeConfig {
       maxRecoveryAttempts: nonNegativeIntegerField(value, "runtime.max_recovery_attempts"),
       autoRelease: booleanField(value, "runtime.auto_release"),
       sessionScope,
+      managedAgents: normalizeManagedAgents(value),
     },
     workflow: {
       package: stringField(value, "workflow.package"),
@@ -200,6 +229,56 @@ function normalizeWorkflowOverrides(value: unknown): RuntimeConfig["workflowOver
   return value as RuntimeConfig["workflowOverrides"];
 }
 
+function normalizeManagedAgents(value: unknown): ManagedAgentsRuntimeConfig {
+  const managedAgents = {
+    enabled: booleanFieldOrDefault(value, "runtime.managed_agents.enabled", DEFAULT_MANAGED_AGENTS.enabled),
+    maxActiveRoots: positiveBoundedIntegerField(value, "runtime.managed_agents.max_active_roots", DEFAULT_MANAGED_AGENTS.maxActiveRoots),
+    maxActiveChildren: positiveBoundedIntegerField(value, "runtime.managed_agents.max_active_children", DEFAULT_MANAGED_AGENTS.maxActiveChildren),
+    defaultMaxParallelPerRoot: positiveBoundedIntegerField(
+      value,
+      "runtime.managed_agents.default_max_parallel_per_root",
+      DEFAULT_MANAGED_AGENTS.defaultMaxParallelPerRoot,
+    ),
+    defaultMaxTasksPerRoot: positiveBoundedIntegerField(
+      value,
+      "runtime.managed_agents.default_max_tasks_per_root",
+      DEFAULT_MANAGED_AGENTS.defaultMaxTasksPerRoot,
+    ),
+    defaultMaxSubagentDepth: positiveBoundedIntegerField(
+      value,
+      "runtime.managed_agents.default_max_subagent_depth",
+      DEFAULT_MANAGED_AGENTS.defaultMaxSubagentDepth,
+    ),
+    defaultMaxCorrectionRounds: positiveBoundedIntegerField(
+      value,
+      "runtime.managed_agents.default_max_correction_rounds",
+      DEFAULT_MANAGED_AGENTS.defaultMaxCorrectionRounds,
+    ),
+    decisionRetryAttempts: positiveBoundedIntegerField(
+      value,
+      "runtime.managed_agents.decision_retry_attempts",
+      DEFAULT_MANAGED_AGENTS.decisionRetryAttempts,
+    ),
+    resumePolicy: enumFieldOrDefault(
+      value,
+      "runtime.managed_agents.resume_policy",
+      DEFAULT_MANAGED_AGENTS.resumePolicy,
+      ["preferred"] as const,
+    ),
+    compactBeforeReplace: booleanFieldOrDefault(
+      value,
+      "runtime.managed_agents.compact_before_replace",
+      DEFAULT_MANAGED_AGENTS.compactBeforeReplace,
+    ),
+  };
+
+  if (managedAgents.defaultMaxParallelPerRoot > managedAgents.maxActiveChildren) {
+    throw new Error("default_max_parallel_per_root must be <= runtime.managed_agents.max_active_children");
+  }
+
+  return managedAgents;
+}
+
 function stringField(value: unknown, field: string): string {
   const fieldValue = getConfigValue(value, field);
   if (typeof fieldValue !== "string" || fieldValue.length === 0) {
@@ -235,9 +314,31 @@ function nonNegativeIntegerField(value: unknown, field: string): number {
   return fieldValue as number;
 }
 
+function positiveBoundedIntegerField(value: unknown, field: string, defaultValue: number): number {
+  const fieldValue = getConfigValue(value, field);
+  if (fieldValue === undefined) {
+    return defaultValue;
+  }
+  if (!Number.isInteger(fieldValue) || (fieldValue as number) < 1 || (fieldValue as number) > MAX_MANAGED_AGENT_INTEGER) {
+    throw new Error(`${field} must be a positive integer <= ${MAX_MANAGED_AGENT_INTEGER}`);
+  }
+  return fieldValue as number;
+}
+
 function enumField<T extends string>(value: unknown, field: string, allowed: readonly T[]): T {
   const fieldValue = stringField(value, field);
   if (!(allowed as readonly string[]).includes(fieldValue)) {
+    throw new Error(`${field} must be ${allowed.slice(0, -1).join(", ")}, or ${allowed.at(-1)}`);
+  }
+  return fieldValue as T;
+}
+
+function enumFieldOrDefault<T extends string>(value: unknown, field: string, defaultValue: T, allowed: readonly T[]): T {
+  const fieldValue = getConfigValue(value, field);
+  if (fieldValue === undefined) {
+    return defaultValue;
+  }
+  if (typeof fieldValue !== "string" || !(allowed as readonly string[]).includes(fieldValue)) {
     throw new Error(`${field} must be ${allowed.slice(0, -1).join(", ")}, or ${allowed.at(-1)}`);
   }
   return fieldValue as T;

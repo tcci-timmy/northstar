@@ -81,6 +81,12 @@ const projectViewsRequiredConsumerConfig = projectConsumerConfig.replace(
   "  quarantine_requires_operator: true",
   "  quarantine_requires_operator: true\n  github_project_views_required: true",
 );
+const workflowV3NonPiConsumerConfig = validConsumerConfig
+  .replace('  host_adapter: codex', "  host_adapter: opencode")
+  .replace('  version: "1.0"', '  version: "3.0"');
+const workflowV3PiConsumerConfig = validConsumerConfig
+  .replace('  host_adapter: codex', "  host_adapter: pi")
+  .replace('  version: "1.0"', '  version: "3.0"');
 
 const consumerConfigMissingHardeningFields = [
   'schema_version: "1.1"',
@@ -377,6 +383,66 @@ test("northstar skill doctor rejects invalid runtime hardening values", async ()
   }
 });
 
+test("northstar skill doctor rejects workflow v3 when the selected host is not pi", async () => {
+  const { runDoctor } = await import(doctorLib);
+
+  const result = await runDoctor({
+    cwd: "/consumer",
+    env: { GITHUB_TOKEN: "ghp_secret-token", NORTHSTAR_ROOT: "/northstar" },
+    importModule: async () => ({}),
+    fileExists: async (path: string) => path === "/northstar/package.json" || path === "/consumer/.northstar.yaml",
+    readFile: async () => workflowV3NonPiConsumerConfig,
+    runCommand: async (spec: CommandSpec) => {
+      if (spec.command === "gh" && spec.args?.[0] === "repo") {
+        return { exitCode: 0, stdout: '{"nameWithOwner":"owner/repo"}', stderr: "" };
+      }
+      if (spec.command === "gh" && spec.args?.[0] === "label") {
+        return { exitCode: 0, stdout: '[{"name":"northstar:ready"},{"name":"northstar:blocked"},{"name":"northstar:quarantined"}]', stderr: "" };
+      }
+      return { exitCode: 0, stdout: "ok", stderr: "" };
+    },
+  });
+
+  const managedHost = byId(result, "managed_host");
+  assert.equal(managedHost.status, "missing");
+  assert.equal(managedHost.code, "MANAGED_AGENT_HOST_NOT_QUALIFIED");
+  assert.match(managedHost.message, /workflow 3\.0 currently requires pi/);
+  assert.equal(result.ready, false);
+});
+
+test("northstar skill doctor reports workflow v3 Pi managed-host readiness", async () => {
+  const { runDoctor } = await import(doctorLib);
+
+  const result = await runDoctor({
+    cwd: "/consumer",
+    env: { GITHUB_TOKEN: "ghp_secret-token", NORTHSTAR_ROOT: "/northstar" },
+    importModule: async () => ({}),
+    fileExists: async (path: string) => path === "/northstar/package.json" || path === "/consumer/.northstar.yaml",
+    readFile: async () => workflowV3PiConsumerConfig,
+    runCommand: async (spec: CommandSpec) => {
+      if (spec.command === "gh" && spec.args?.[0] === "repo") {
+        return { exitCode: 0, stdout: '{"nameWithOwner":"owner/repo"}', stderr: "" };
+      }
+      if (spec.command === "gh" && spec.args?.[0] === "label") {
+        return { exitCode: 0, stdout: '[{"name":"northstar:ready"},{"name":"northstar:blocked"},{"name":"northstar:quarantined"}]', stderr: "" };
+      }
+      return { exitCode: 0, stdout: "ok", stderr: "" };
+    },
+  });
+
+  const managedHost = byId(result, "managed_host");
+  assert.equal(managedHost.status, "ok");
+  assert.deepEqual(managedHost.requiredCapabilities, [
+    "durable_session",
+    "fork_child",
+    "resume_session",
+    "abort_run",
+    "structured_decision",
+    "parallel_children",
+  ]);
+  assert.equal(result.ready, true);
+});
+
 test("northstar skill doctor verifies configured GitHub Project access", async () => {
   const { runDoctor } = await import(doctorLib);
   const commands: Array<CommandSpec> = [];
@@ -646,6 +712,29 @@ test("northstar skill doctor wrapper exits nonzero with --require-ready when che
     assert.equal(parsed.requireReady, true);
     assert.equal(result.ready, false);
     assert.ok(result.checks.some((check: { status: string }) => check.status !== "ok"));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("northstar skill doctor wrapper exits nonzero for workflow v3 managed-host readiness failures", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-doctor-managed-host-"));
+  const configPath = join(dir, ".northstar.yaml");
+
+  try {
+    await execFileAsync("mkdir", ["-p", dir]);
+    await execFileAsync("python3", ["-c", `from pathlib import Path; Path(${JSON.stringify(configPath)}).write_text(${JSON.stringify(workflowV3NonPiConsumerConfig)})`]);
+    await assert.rejects(
+      execFileAsync("node", [doctorWrapper, "--config", configPath, "--require-ready"], {
+        cwd: dir,
+        env: isolatedDoctorEnv(dir),
+      }),
+      (error: NodeJS.ErrnoException & { stdout?: string; stderr?: string }) => {
+        assert.equal(error.code, 1);
+        assert.match(String(error.stdout ?? ""), /MANAGED_AGENT_HOST_NOT_QUALIFIED/);
+        return true;
+      },
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

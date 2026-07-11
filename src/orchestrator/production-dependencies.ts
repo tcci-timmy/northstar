@@ -99,6 +99,7 @@ export async function createProductionDependencies(input: {
   const sdkWorkerTimeoutMs = input.config.runtime.childTimeoutSeconds * 1000;
   const workerFactory = new HostWorkerFactory({
     defaultHost: input.config.runtime.hostAdapter,
+    workflowVersion: input.config.workflow.version,
     roleOverrides: input.config.workflowOverrides?.roles ?? {},
     codexWorker: input.sdkWorkers?.codex ?? (() => new CodexSdkSoftwareDevWorker({
       workingDirectory: input.config.project.root,

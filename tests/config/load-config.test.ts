@@ -105,6 +105,51 @@ test("runtime config accepts pi host adapter and credentials", () => {
   assert.equal(config.credentials?.hostSdk.pi.mode, "sdk_default");
 });
 
+test("runtime config normalizes managed-agent defaults", () => {
+  const config = validateRuntimeConfig(baseConfig({
+    runtime: {
+      managed_agents: {
+        enabled: true,
+        max_active_roots: 2,
+        max_active_children: 8,
+        default_max_parallel_per_root: 4,
+        default_max_tasks_per_root: 8,
+        default_max_subagent_depth: 1,
+        default_max_correction_rounds: 3,
+        decision_retry_attempts: 2,
+        resume_policy: "preferred",
+        compact_before_replace: true,
+      },
+    },
+  }));
+
+  assert.deepEqual(config.runtime.managedAgents, {
+    enabled: true,
+    maxActiveRoots: 2,
+    maxActiveChildren: 8,
+    defaultMaxParallelPerRoot: 4,
+    defaultMaxTasksPerRoot: 8,
+    defaultMaxSubagentDepth: 1,
+    defaultMaxCorrectionRounds: 3,
+    decisionRetryAttempts: 2,
+    resumePolicy: "preferred",
+    compactBeforeReplace: true,
+  });
+});
+
+test("runtime config rejects managed-agent limits above project capacity", () => {
+  assert.throws(() => validateRuntimeConfig(baseConfig({
+    runtime: {
+      managed_agents: {
+        enabled: true,
+        max_active_roots: 2,
+        max_active_children: 2,
+        default_max_parallel_per_root: 4,
+      },
+    },
+  })), /default_max_parallel_per_root must be <= runtime.managed_agents.max_active_children/);
+});
+
 test("runtime config accepts watch lock recovery and cleanup policy", () => {
   const config = validateRuntimeConfig({
     schema_version: "1",

@@ -78,6 +78,14 @@ const ENUM_CONFIG_FIELDS = Object.freeze({
   "cleanup.failed_or_quarantined": ["keep", "archive"],
 });
 const DEFAULT_MANAGED_LABELS = Object.freeze(["northstar:blocked", "northstar:quarantined"]);
+const MANAGED_WORKFLOW_V3_REQUIRED_CAPABILITIES = Object.freeze([
+  "durable_session",
+  "fork_child",
+  "resume_session",
+  "abort_run",
+  "structured_decision",
+  "parallel_children",
+]);
 
 function sensitiveEnvValues(env) {
   return Object.entries(env)
@@ -264,6 +272,9 @@ export async function runDoctor(options = {}) {
 
   const config = await checkNorthstarConfig({ configPath, fileExists, readFile, redact });
   checks.push(config.check);
+  if (config.config) {
+    checks.push(checkManagedHost({ config: config.config, redact }));
+  }
   checks.push(await checkGitHubRepoAccess({ config: config.config, credentialOk: githubCredential.available, runCommand, redact }));
   checks.push(await checkGitHubManagedLabels({ config: config.config, credentialOk: githubCredential.available, runCommand, redact }));
   checks.push(await checkGitHubProject({
@@ -564,10 +575,45 @@ function validateNorthstarConfig(content) {
   return {
     githubRepo: stringConfigValue(parsed, "github.repo"),
     readyLabel: stringConfigValue(parsed, "github.intake.label"),
+    hostAdapter,
+    workflowVersion: stringConfigValue(parsed, "workflow.version"),
     projectEnabled: projectEnabled === true,
     projectId,
     projectViewsRequired: projectViewsRequired === true,
   };
+}
+
+function checkManagedHost({ config, redact }) {
+  const requiredCapabilities = [...MANAGED_WORKFLOW_V3_REQUIRED_CAPABILITIES];
+  if (config.workflowVersion !== "3.0") {
+    return skippedCheck("managed_host", `managed host capability check is not required for workflow ${config.workflowVersion}`, {
+      hostAdapter: config.hostAdapter,
+      workflowVersion: config.workflowVersion,
+      requiredCapabilities,
+    }, redact);
+  }
+
+  if (config.hostAdapter !== "pi") {
+    return problemCheck(
+      "managed_host",
+      "missing",
+      "MANAGED_AGENT_HOST_NOT_QUALIFIED: workflow 3.0 currently requires pi",
+      {
+        code: "MANAGED_AGENT_HOST_NOT_QUALIFIED",
+        hostAdapter: config.hostAdapter,
+        workflowVersion: config.workflowVersion,
+        requiredCapabilities,
+      },
+      redact,
+    );
+  }
+
+  return okCheck("managed_host", "workflow 3.0 managed host is ready on pi", {
+    hostAdapter: config.hostAdapter,
+    workflowVersion: config.workflowVersion,
+    capabilities: requiredCapabilities,
+    requiredCapabilities,
+  }, redact);
 }
 
 function parseYamlSubset(content) {
