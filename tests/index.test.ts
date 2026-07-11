@@ -5,6 +5,7 @@ import "./cli/manual-orchestrator-cli.test.ts";
 import "./workflow/workflow.test.ts";
 import "./workflow/workflow-validation.test.ts";
 import "./workflow/domain-workflow.test.ts";
+import "./workflow/managed-agent-workflow.test.ts";
 import "./runtime/artifacts.test.ts";
 import "./runtime/state-machine.test.ts";
 import "./runtime/security.test.ts";

@@ -1,6 +1,13 @@
 import { readFileSync } from "node:fs";
 import { parseYamlSubset } from "../config/load-config.ts";
 import { lifecycleStates } from "./control-plane.ts";
+import {
+  managedHostCapabilityNames,
+  type AgentProfileDefinition,
+  type DelegationPolicyDefinition,
+  type ManagedHostCapabilityName,
+  type SessionPolicyDefinition,
+} from "./managed-agent.ts";
 import { WorkflowValidationError, workflowValidationError } from "./workflow-validation.ts";
 
 export { WorkflowValidationError } from "./workflow-validation.ts";
@@ -12,6 +19,8 @@ const builtInArtifactSchemas = new Set([
   "verification_result",
   "release_result",
   "acceptance_packet",
+  "root_decision",
+  "task_result",
 ]);
 
 const exceptionMatchFields = new Set([
@@ -34,8 +43,20 @@ const exceptionActionTypes = new Set([
   "fail",
 ]);
 
-const validRunModes = new Set(["root", "background_child", "manual_gate"]);
-const hostCapabilityRoleFields = new Set(["agent", "model", "load_skills", "timeout_seconds", "retry_policy", "prompt_template"]);
+const validRunModes = new Set(["root", "background_child", "manual_gate", "managed_root"]);
+const hostCapabilityRoleFields = new Set([
+  "agent",
+  "model",
+  "load_skills",
+  "timeout_seconds",
+  "retry_policy",
+  "prompt_template",
+  "decision_artifact",
+  "delegation",
+  "session_policy",
+]);
+const workspaceModes = new Set(["read_only", "isolated_worktree", "release_root"]);
+const managedHostCapabilityNameSet = new Set<string>(managedHostCapabilityNames);
 
 export interface RetryPolicy {
   max_attempts: number;
@@ -49,8 +70,11 @@ export interface RoleDefinition {
   load_skills: string[];
   prompt_template?: string;
   artifact?: string;
+  decision_artifact?: "root_decision";
   timeout_seconds: number;
   retry_policy?: RetryPolicy;
+  delegation?: DelegationPolicyDefinition;
+  session_policy?: SessionPolicyDefinition;
 }
 
 export interface StageDefinition {
@@ -129,6 +153,8 @@ export interface WorkflowDefinition {
   domain?: string;
   roles: Record<string, RoleDefinition>;
   stages: Record<string, StageDefinition>;
+  agent_profiles?: Record<string, AgentProfileDefinition>;
+  required_host_capabilities?: ManagedHostCapabilityName[];
   artifact_schemas?: Record<string, ArtifactSchemaDefinition>;
   event_mappings?: Record<string, EventMappingDefinition>;
   effects?: Record<string, EffectDefinition>;
@@ -140,6 +166,7 @@ export interface WorkflowValidationOptions {
   hostCapabilities?: {
     run_modes?: string[];
     role_fields?: string[];
+    managed_capabilities?: string[];
   };
 }
 
@@ -160,6 +187,11 @@ export function validateWorkflow(value: unknown, options: WorkflowValidationOpti
   const domain = optionalStringValue(workflow.domain, "workflow.domain");
   const roles = getRecordValue(workflow.roles, "workflow.roles");
   const stages = getRecordValue(workflow.stages, "workflow.stages");
+  const agentProfiles = normalizeAgentProfiles(workflow.agent_profiles);
+  const requiredHostCapabilities = normalizeManagedHostCapabilities(
+    workflow.required_host_capabilities,
+    "workflow.required_host_capabilities",
+  );
   const artifactSchemas = normalizeArtifactSchemas(workflow.artifact_schemas);
   const eventMappings = normalizeRecordOfRecords<EventMappingDefinition>(workflow.event_mappings, "workflow.event_mappings");
   const effects = normalizeRecordOfRecords<EffectDefinition>(workflow.effects, "workflow.effects");
@@ -175,6 +207,20 @@ export function validateWorkflow(value: unknown, options: WorkflowValidationOpti
   const normalizedRoles: Record<string, RoleDefinition> = {};
   const supportedRunModes = new Set(options.hostCapabilities?.run_modes ?? [...validRunModes]);
   const supportedRoleFields = new Set(options.hostCapabilities?.role_fields ?? [...hostCapabilityRoleFields]);
+  const supportedManagedCapabilities = options.hostCapabilities?.managed_capabilities === undefined
+    ? undefined
+    : new Set(options.hostCapabilities.managed_capabilities);
+  if (supportedManagedCapabilities) {
+    for (const [index, capability] of requiredHostCapabilities.entries()) {
+      if (!supportedManagedCapabilities.has(capability)) {
+        throw workflowValidationError(
+          "WORKFLOW_UNSUPPORTED_HOST_CAPABILITY",
+          `workflow.required_host_capabilities[${index}]`,
+          `selected host adapter does not support required capability ${capability}`,
+        );
+      }
+    }
+  }
   for (const [name, role] of Object.entries(roles)) {
     const roleRecord = getRecordValue(role, `workflow.roles.${name}`);
     for (const key of Object.keys(roleRecord)) {
@@ -209,6 +255,26 @@ export function validateWorkflow(value: unknown, options: WorkflowValidationOpti
         `artifact schema ${artifact} is not declared`,
       );
     }
+    const timeoutSeconds = numberValue(roleRecord.timeout_seconds, `workflow.roles.${name}.timeout_seconds`);
+    const decisionArtifact = normalizeDecisionArtifact(
+      roleRecord.decision_artifact,
+      `workflow.roles.${name}.decision_artifact`,
+      version,
+      runMode,
+    );
+    const delegation = normalizeDelegationPolicy(
+      roleRecord.delegation,
+      `workflow.roles.${name}.delegation`,
+      version,
+      runMode,
+      agentProfiles,
+    );
+    const sessionPolicy = normalizeSessionPolicy(
+      roleRecord.session_policy,
+      `workflow.roles.${name}.session_policy`,
+      version,
+      runMode,
+    );
     normalizedRoles[name] = {
       run_mode: runMode,
       agent: stringValue(roleRecord.agent, `workflow.roles.${name}.agent`),
@@ -216,8 +282,11 @@ export function validateWorkflow(value: unknown, options: WorkflowValidationOpti
       load_skills: stringArrayValue(roleRecord.load_skills, `workflow.roles.${name}.load_skills`),
       prompt_template: optionalStringValue(roleRecord.prompt_template, `workflow.roles.${name}.prompt_template`),
       artifact,
-      timeout_seconds: numberValue(roleRecord.timeout_seconds, `workflow.roles.${name}.timeout_seconds`),
+      decision_artifact: decisionArtifact,
+      timeout_seconds: timeoutSeconds,
       retry_policy: normalizeRetryPolicy(roleRecord.retry_policy, `workflow.roles.${name}.retry_policy`),
+      delegation,
+      session_policy: sessionPolicy,
     };
   }
 
@@ -263,6 +332,8 @@ export function validateWorkflow(value: unknown, options: WorkflowValidationOpti
     domain,
     roles: normalizedRoles,
     stages: normalizedStages,
+    agent_profiles: Object.keys(agentProfiles).length > 0 ? agentProfiles : undefined,
+    required_host_capabilities: requiredHostCapabilities.length > 0 ? requiredHostCapabilities : undefined,
     artifact_schemas: Object.keys(artifactSchemas).length > 0 ? artifactSchemas : undefined,
     event_mappings: Object.keys(eventMappings).length > 0 ? eventMappings : undefined,
     effects: Object.keys(effects).length > 0 ? effects : undefined,
@@ -304,9 +375,201 @@ function normalizeRetryPolicy(value: unknown, field: string): RetryPolicy | unde
   };
 }
 
+function normalizeAgentProfiles(value: unknown): Record<string, AgentProfileDefinition> {
+  if (value === undefined) {
+    return {};
+  }
+  const profiles = getRecordValue(value, "workflow.agent_profiles");
+  const normalized: Record<string, AgentProfileDefinition> = {};
+  for (const [name, profile] of Object.entries(profiles)) {
+    const field = `workflow.agent_profiles.${name}`;
+    const record = getRecordValue(profile, field);
+    const workspaceMode = stringValue(record.workspace_mode, `${field}.workspace_mode`);
+    if (!workspaceModes.has(workspaceMode)) {
+      throw workflowValidationError(
+        "WORKFLOW_FIELD_TYPE",
+        `${field}.workspace_mode`,
+        `${field}.workspace_mode must be one of ${[...workspaceModes].join(", ")}`,
+      );
+    }
+    normalized[name] = {
+      model: stringValue(record.model, `${field}.model`),
+      tools: stringArrayValue(record.tools, `${field}.tools`),
+      workspace_mode: workspaceMode as AgentProfileDefinition["workspace_mode"],
+      load_skills: optionalStringArrayValue(record.load_skills, `${field}.load_skills`),
+    };
+  }
+  return normalized;
+}
+
+function normalizeManagedHostCapabilities(value: unknown, field: string): ManagedHostCapabilityName[] {
+  if (value === undefined) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    throw workflowValidationError("WORKFLOW_FIELD_TYPE", field, `${field} must be an array of strings`);
+  }
+  const normalized: ManagedHostCapabilityName[] = [];
+  for (const [index, item] of value.entries()) {
+    const itemField = `${field}[${index}]`;
+    if (typeof item !== "string" || !managedHostCapabilityNameSet.has(item)) {
+      throw workflowValidationError(
+        "WORKFLOW_FIELD_TYPE",
+        itemField,
+        `${itemField} must be one of ${managedHostCapabilityNames.join(", ")}`,
+      );
+    }
+    normalized.push(item as ManagedHostCapabilityName);
+  }
+  return normalized;
+}
+
+function normalizeDecisionArtifact(
+  value: unknown,
+  field: string,
+  version: string,
+  runMode: string,
+): "root_decision" | undefined {
+  if (version === "3.0" && runMode === "managed_root" && value === undefined) {
+    throw workflowValidationError("WORKFLOW_FIELD_REQUIRED", field, `${field} must be a non-empty string`);
+  }
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value !== "root_decision") {
+    throw workflowValidationError("WORKFLOW_FIELD_TYPE", field, `${field} must be root_decision`);
+  }
+  return "root_decision";
+}
+
+function normalizeDelegationPolicy(
+  value: unknown,
+  field: string,
+  version: string,
+  runMode: string,
+  agentProfiles: Record<string, AgentProfileDefinition>,
+): DelegationPolicyDefinition | undefined {
+  if (value === undefined) {
+    if (version === "3.0" && runMode === "managed_root") {
+      throw workflowValidationError(
+        "WORKFLOW_INVALID_DELEGATION_POLICY",
+        field,
+        `${field} must be declared for workflow 3.0 managed_root roles`,
+      );
+    }
+    return undefined;
+  }
+  const record = getRecordValueWithCode(value, field, "WORKFLOW_INVALID_DELEGATION_POLICY");
+  const strategy = stringValueWithCode(record.strategy, `${field}.strategy`, "WORKFLOW_INVALID_DELEGATION_POLICY");
+  if (strategy !== "root_planned") {
+    throw workflowValidationError(
+      "WORKFLOW_INVALID_DELEGATION_POLICY",
+      `${field}.strategy`,
+      `${field}.strategy must be root_planned`,
+    );
+  }
+  const allowedProfiles = stringArrayValueWithCode(
+    record.allowed_profiles,
+    `${field}.allowed_profiles`,
+    "WORKFLOW_INVALID_DELEGATION_POLICY",
+  );
+  for (const [index, profile] of allowedProfiles.entries()) {
+    if (!agentProfiles[profile]) {
+      throw workflowValidationError(
+        "WORKFLOW_UNKNOWN_AGENT_PROFILE",
+        `${field}.allowed_profiles[${index}]`,
+        `unknown agent profile ${profile}`,
+      );
+    }
+  }
+  const maxDepth = positiveIntegerValueWithCode(
+    record.max_depth,
+    `${field}.max_depth`,
+    "WORKFLOW_INVALID_DELEGATION_POLICY",
+  );
+  if (version === "3.0" && maxDepth !== 1) {
+    throw workflowValidationError(
+      "WORKFLOW_INVALID_DELEGATION_POLICY",
+      `${field}.max_depth`,
+      `${field}.max_depth must be 1 for workflow 3.0`,
+    );
+  }
+  return {
+    strategy,
+    allowed_profiles: allowedProfiles,
+    max_tasks: positiveIntegerValueWithCode(
+      record.max_tasks,
+      `${field}.max_tasks`,
+      "WORKFLOW_INVALID_DELEGATION_POLICY",
+    ),
+    max_parallel: positiveIntegerValueWithCode(
+      record.max_parallel,
+      `${field}.max_parallel`,
+      "WORKFLOW_INVALID_DELEGATION_POLICY",
+    ),
+    max_depth: maxDepth,
+    max_correction_rounds: positiveIntegerValueWithCode(
+      record.max_correction_rounds,
+      `${field}.max_correction_rounds`,
+      "WORKFLOW_INVALID_DELEGATION_POLICY",
+    ),
+    required_outcomes: stringArrayValueWithCode(
+      record.required_outcomes,
+      `${field}.required_outcomes`,
+      "WORKFLOW_INVALID_DELEGATION_POLICY",
+    ),
+  };
+}
+
+function normalizeSessionPolicy(
+  value: unknown,
+  field: string,
+  version: string,
+  runMode: string,
+): SessionPolicyDefinition | undefined {
+  if (value === undefined) {
+    if (version === "3.0" && runMode === "managed_root") {
+      throw workflowValidationError(
+        "WORKFLOW_INVALID_SESSION_POLICY",
+        field,
+        `${field} must be declared for workflow 3.0 managed_root roles`,
+      );
+    }
+    return undefined;
+  }
+  const record = getRecordValueWithCode(value, field, "WORKFLOW_INVALID_SESSION_POLICY");
+  const resume = stringValueWithCode(record.resume, `${field}.resume`, "WORKFLOW_INVALID_SESSION_POLICY");
+  if (resume !== "preferred") {
+    throw workflowValidationError(
+      "WORKFLOW_INVALID_SESSION_POLICY",
+      `${field}.resume`,
+      `${field}.resume must be preferred`,
+    );
+  }
+  return {
+    resume,
+    compact_before_replace: booleanValueWithCode(
+      record.compact_before_replace,
+      `${field}.compact_before_replace`,
+      "WORKFLOW_INVALID_SESSION_POLICY",
+    ),
+  };
+}
+
 function getRecord(value: unknown, key: string): Record<string, unknown> {
   const record = getRecordValue(value);
   return getRecordValue(record[key], key);
+}
+
+function getRecordValueWithCode(
+  value: unknown,
+  field: string,
+  code: WorkflowValidationError["code"],
+): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw workflowValidationError(code, field, `${field} must be a mapping`);
+  }
+  return value as Record<string, unknown>;
 }
 
 function getRecordValue(value: unknown, field = "value"): Record<string, unknown> {
@@ -327,6 +590,10 @@ function optionalStringValue(value: unknown, field: string): string | undefined 
   return value === undefined ? undefined : stringValue(value, field);
 }
 
+function optionalStringArrayValue(value: unknown, field: string): string[] | undefined {
+  return value === undefined ? undefined : stringArrayValue(value, field);
+}
+
 function numberValue(value: unknown, field: string): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     throw workflowValidationError("WORKFLOW_FIELD_TYPE", field, `${field} must be a number`);
@@ -339,6 +606,50 @@ function stringArrayValue(value: unknown, field: string): string[] {
     throw workflowValidationError("WORKFLOW_FIELD_TYPE", field, `${field} must be an array of strings`);
   }
   return value;
+}
+
+function stringValueWithCode(
+  value: unknown,
+  field: string,
+  code: WorkflowValidationError["code"],
+): string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw workflowValidationError(code, field, `${field} must be a non-empty string`);
+  }
+  return value;
+}
+
+function stringArrayValueWithCode(
+  value: unknown,
+  field: string,
+  code: WorkflowValidationError["code"],
+): string[] {
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) {
+    throw workflowValidationError(code, field, `${field} must be an array of strings`);
+  }
+  return value;
+}
+
+function booleanValueWithCode(
+  value: unknown,
+  field: string,
+  code: WorkflowValidationError["code"],
+): boolean {
+  if (typeof value !== "boolean") {
+    throw workflowValidationError(code, field, `${field} must be a boolean`);
+  }
+  return value;
+}
+
+function positiveIntegerValueWithCode(
+  value: unknown,
+  field: string,
+  code: WorkflowValidationError["code"],
+): number {
+  if (!Number.isInteger(value) || (value as number) <= 0) {
+    throw workflowValidationError(code, field, `${field} must be a positive integer`);
+  }
+  return value as number;
 }
 
 function numberArrayValue(value: unknown, field: string): number[] {

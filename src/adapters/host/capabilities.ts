@@ -1,4 +1,8 @@
 import type { RoleDefinition } from "../../types/workflow.ts";
+export {
+  managedHostCapabilityNames,
+  type ManagedHostCapabilityName,
+} from "../../types/managed-agent.ts";
 
 export const productionHostNames = ["codex", "opencode", "pi"] as const;
 export type ProductionHostName = typeof productionHostNames[number];
