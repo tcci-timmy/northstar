@@ -81,6 +81,7 @@ export type ManagedStageRuntimeEvent =
 export interface ManagedStageEventContext {
   snapshot: IssueSnapshot;
   workflow: WorkflowDefinition;
+  managedChildTimeoutSeconds?: number;
   appendHistory: (eventType: string, payload: Record<string, unknown>) => void;
   addMessage: (code: string, message: string) => void;
 }
@@ -230,7 +231,8 @@ function recordRootDecision(context: ManagedStageEventContext, event: Extract<Ma
   }
   const role = context.workflow.roles[session.role_name];
   const profiles = context.workflow.agent_profiles ?? {};
-  if (!role?.delegation || event.decision.tasks.length > role.delegation.max_tasks) {
+  const runtimeChildTimeout = context.managedChildTimeoutSeconds;
+  if (!role?.delegation || !positiveInteger(role.timeout_seconds) || !positiveInteger(runtimeChildTimeout) || event.decision.tasks.length > role.delegation.max_tasks) {
     reject(context, "managed_stage_invalid_decision", "Managed decision exceeds delegation policy.");
     return;
   }
@@ -245,6 +247,10 @@ function recordRootDecision(context: ManagedStageEventContext, event: Extract<Ma
     const profileDigest = profileDigests[definition.profile];
     if (!profile || !role.delegation.allowed_profiles.includes(definition.profile) || !digest(profileDigest)) {
       reject(context, "managed_stage_revision_mismatch", "Managed task profile or revision digest is not authorized.");
+      return;
+    }
+    if (!positiveInteger(definition.timeout_seconds) || definition.timeout_seconds > role.timeout_seconds || definition.timeout_seconds > runtimeChildTimeout) {
+      reject(context, "managed_stage_invalid_decision", "Managed task timeout exceeds its root or runtime limit.");
       return;
     }
     tasks[definition.task_id] = {
@@ -484,6 +490,10 @@ function digest(value: unknown): value is string {
 }
 
 function positiveGeneration(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0;
+}
+
+function positiveInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value > 0;
 }
 

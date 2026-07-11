@@ -148,6 +148,10 @@ export type RuntimeEvent =
   | { type: "operator_quarantine"; reason: string }
   | ManagedStageRuntimeEvent;
 
+export interface ApplyRuntimeEventsOptions {
+  managedChildTimeoutSeconds?: number;
+}
+
 export function newIssueSnapshot(
   issueId: string,
   overrides: Partial<IssueSnapshot> & {
@@ -204,6 +208,7 @@ export function applyRuntimeEvents(
   snapshot: IssueSnapshot,
   workflow: WorkflowDefinition,
   events: RuntimeEvent[],
+  options: ApplyRuntimeEventsOptions = {},
 ): StateMachineResult {
   const next = cloneSnapshot(snapshot);
   const result: StateMachineResult = {
@@ -214,7 +219,7 @@ export function applyRuntimeEvents(
   };
 
   for (const event of events) {
-    applyRuntimeEvent(result, workflow, event);
+    applyRuntimeEvent(result, workflow, event, options);
   }
 
   return result;
@@ -281,6 +286,7 @@ type RuntimeEventHandlers = {
     result: StateMachineResult,
     workflow: WorkflowDefinition,
     event: Extract<RuntimeEvent, { type: K }>,
+    options: ApplyRuntimeEventsOptions,
   ) => void;
 };
 
@@ -351,47 +357,47 @@ const runtimeEventHandlers: RuntimeEventHandlers = {
   operator_quarantine: (result, _workflow, event) => {
     quarantineIssue(result, event.reason);
   },
-  managed_stage_root_created: (result, workflow, event) => {
-    applyManagedStageRuntimeEvent(result, workflow, event);
+  managed_stage_root_created: (result, workflow, event, options) => {
+    applyManagedStageRuntimeEvent(result, workflow, event, options);
   },
-  managed_stage_root_resumed: (result, workflow, event) => {
-    applyManagedStageRuntimeEvent(result, workflow, event);
+  managed_stage_root_resumed: (result, workflow, event, options) => {
+    applyManagedStageRuntimeEvent(result, workflow, event, options);
   },
-  managed_stage_root_suspended: (result, workflow, event) => {
-    applyManagedStageRuntimeEvent(result, workflow, event);
+  managed_stage_root_suspended: (result, workflow, event, options) => {
+    applyManagedStageRuntimeEvent(result, workflow, event, options);
   },
-  managed_stage_root_replaced: (result, workflow, event) => {
-    applyManagedStageRuntimeEvent(result, workflow, event);
+  managed_stage_root_replaced: (result, workflow, event, options) => {
+    applyManagedStageRuntimeEvent(result, workflow, event, options);
   },
-  managed_root_decision: (result, workflow, event) => {
-    applyManagedStageRuntimeEvent(result, workflow, event);
+  managed_root_decision: (result, workflow, event, options) => {
+    applyManagedStageRuntimeEvent(result, workflow, event, options);
   },
-  managed_task_ready: (result, workflow, event) => {
-    applyManagedStageRuntimeEvent(result, workflow, event);
+  managed_task_ready: (result, workflow, event, options) => {
+    applyManagedStageRuntimeEvent(result, workflow, event, options);
   },
-  managed_child_spawned: (result, workflow, event) => {
-    applyManagedStageRuntimeEvent(result, workflow, event);
+  managed_child_spawned: (result, workflow, event, options) => {
+    applyManagedStageRuntimeEvent(result, workflow, event, options);
   },
-  managed_child_observed: (result, workflow, event) => {
-    applyManagedStageRuntimeEvent(result, workflow, event);
+  managed_child_observed: (result, workflow, event, options) => {
+    applyManagedStageRuntimeEvent(result, workflow, event, options);
   },
-  managed_child_result: (result, workflow, event) => {
-    applyManagedStageRuntimeEvent(result, workflow, event);
+  managed_child_result: (result, workflow, event, options) => {
+    applyManagedStageRuntimeEvent(result, workflow, event, options);
   },
-  managed_root_assessed: (result, workflow, event) => {
-    applyManagedStageRuntimeEvent(result, workflow, event);
+  managed_root_assessed: (result, workflow, event, options) => {
+    applyManagedStageRuntimeEvent(result, workflow, event, options);
   },
-  managed_root_corrected: (result, workflow, event) => {
-    applyManagedStageRuntimeEvent(result, workflow, event);
+  managed_root_corrected: (result, workflow, event, options) => {
+    applyManagedStageRuntimeEvent(result, workflow, event, options);
   },
-  managed_stage_barrier: (result, workflow, event) => {
-    applyManagedStageRuntimeEvent(result, workflow, event);
+  managed_stage_barrier: (result, workflow, event, options) => {
+    applyManagedStageRuntimeEvent(result, workflow, event, options);
   },
-  managed_stage_cancelled: (result, workflow, event) => {
-    applyManagedStageRuntimeEvent(result, workflow, event);
+  managed_stage_cancelled: (result, workflow, event, options) => {
+    applyManagedStageRuntimeEvent(result, workflow, event, options);
   },
-  managed_stage_reconciled: (result, workflow, event) => {
-    applyManagedStageRuntimeEvent(result, workflow, event);
+  managed_stage_reconciled: (result, workflow, event, options) => {
+    applyManagedStageRuntimeEvent(result, workflow, event, options);
   },
 };
 
@@ -399,23 +405,27 @@ function applyRuntimeEvent(
   result: StateMachineResult,
   workflow: WorkflowDefinition,
   event: RuntimeEvent,
+  options: ApplyRuntimeEventsOptions,
 ): void {
   const handler = runtimeEventHandlers[event.type] as (
     result: StateMachineResult,
     workflow: WorkflowDefinition,
     event: RuntimeEvent,
+    options: ApplyRuntimeEventsOptions,
   ) => void;
-  handler(result, workflow, event);
+  handler(result, workflow, event, options);
 }
 
 function applyManagedStageRuntimeEvent(
   result: StateMachineResult,
   workflow: WorkflowDefinition,
   event: ManagedStageRuntimeEvent,
+  options: ApplyRuntimeEventsOptions,
 ): void {
   applyManagedStageEvent({
     snapshot: result.snapshot,
     workflow,
+    managedChildTimeoutSeconds: options.managedChildTimeoutSeconds,
     appendHistory: (eventType, payload) => appendHistory(result, eventType, payload),
     addMessage: (code, message) => addMessage(result, code, message),
   }, event);

@@ -12,6 +12,7 @@ const now = "2026-07-11T10:00:00.000Z";
 const workflowDigest = "a".repeat(64);
 const rootRoleDigest = "b".repeat(64);
 const scoutProfileDigest = "c".repeat(64);
+const managedRuntimeOptions = { managedChildTimeoutSeconds: 300 };
 
 const workflow = validateWorkflow({
   id: "issue_to_pr_release",
@@ -50,6 +51,7 @@ test("managed stage events persist revision-pinned roots, tasks, and runs", () =
     snapshot(),
     workflow,
     managedEvents(),
+    managedRuntimeOptions,
   );
 
   const context = result.snapshot.runtime_context_json;
@@ -98,7 +100,7 @@ test("managed stage events reject cross-session and revision digest mismatches",
     profile_digests: { scout: scoutProfileDigest },
     decision: rootDecision(),
     at: now,
-  }]);
+  }], managedRuntimeOptions);
 
   assert.equal(result.snapshot.runtime_context_json.managed_tasks, undefined);
   assert.deepEqual(result.operatorMessages.map((message) => message.code), ["managed_stage_identity_mismatch"]);
@@ -170,11 +172,56 @@ test("managed decisions reject unrecognized profile digest keys", () => {
   const result = applyRuntimeEvents(created.snapshot, workflow, [{
     ...managedEvents()[1],
     profile_digests: { scout: scoutProfileDigest, unknown: "d".repeat(64) },
-  }]);
+  }], managedRuntimeOptions);
 
   assert.equal(result.snapshot.runtime_context_json.managed_tasks, undefined);
   assert.deepEqual(result.operatorMessages.map((message) => message.code), ["managed_stage_invalid_decision"]);
   assert.equal(result.history.length, 0);
+});
+
+test("managed decisions accept a task timeout equal to both root and runtime limits", () => {
+  const equalLimitWorkflow = structuredClone(workflow);
+  equalLimitWorkflow.roles.implementation_root.timeout_seconds = 300;
+  const result = applyRuntimeEvents(snapshot(), equalLimitWorkflow, [{
+    ...managedEvents()[0],
+  }, {
+    ...managedEvents()[1],
+    decision: rootDecisionWithTimeout(300),
+  }], managedRuntimeOptions);
+
+  assert.equal(result.snapshot.runtime_context_json.managed_tasks?.diagnose.timeout_seconds, 300);
+  assert.equal(result.operatorMessages.length, 0);
+});
+
+test("managed decisions reject task timeouts above the active root role limit", () => {
+  const result = applyRuntimeEvents(snapshot(), workflow, [{
+    ...managedEvents()[0],
+  }, {
+    ...managedEvents()[1],
+    decision: rootDecisionWithTimeout(1801),
+  }], { managedChildTimeoutSeconds: 2000 });
+
+  assert.equal(result.snapshot.runtime_context_json.managed_tasks, undefined);
+  assert.deepEqual(result.operatorMessages.map((message) => message.code), ["managed_stage_invalid_decision"]);
+});
+
+test("managed decisions reject task timeouts above the runtime child limit", () => {
+  const result = applyRuntimeEvents(snapshot(), workflow, [{
+    ...managedEvents()[0],
+  }, {
+    ...managedEvents()[1],
+    decision: rootDecisionWithTimeout(301),
+  }], managedRuntimeOptions);
+
+  assert.equal(result.snapshot.runtime_context_json.managed_tasks, undefined);
+  assert.deepEqual(result.operatorMessages.map((message) => message.code), ["managed_stage_invalid_decision"]);
+});
+
+test("managed decisions reject a missing runtime child timeout limit", () => {
+  const result = applyRuntimeEvents(snapshot(), workflow, [managedEvents()[0], managedEvents()[1]]);
+
+  assert.equal(result.snapshot.runtime_context_json.managed_tasks, undefined);
+  assert.deepEqual(result.operatorMessages.map((message) => message.code), ["managed_stage_invalid_decision"]);
 });
 
 test("managed root and task artifacts validate their identities without raw profile material", () => {
@@ -207,7 +254,7 @@ test("managed root and task artifacts validate their identities without raw prof
 });
 
 test("managed stage events reject cancellation for a task outside the stage session", () => {
-  const started = applyRuntimeEvents(snapshot(), workflow, managedEvents());
+  const started = applyRuntimeEvents(snapshot(), workflow, managedEvents(), managedRuntimeOptions);
   const result = applyRuntimeEvents(started.snapshot, workflow, [{
     type: "managed_stage_cancelled",
     stage_session_id: "stage:123:implementation:1",
@@ -229,7 +276,7 @@ test("managed stage events survive a real SQLite close and reopen atomically", (
   try {
     store.createIssue(snapshot());
     const issue = store.getIssue("github:123");
-    const result = applyRuntimeEvents(issue, workflow, managedEvents());
+    const result = applyRuntimeEvents(issue, workflow, managedEvents(), managedRuntimeOptions);
     store.appendHistoryBatchAndUpdateSnapshot(issue.issue_id, result.history, result.snapshot);
   } finally {
     store.close();
@@ -342,6 +389,12 @@ function rootDecision() {
       expected_result: "task_result" as const,
     }],
   };
+}
+
+function rootDecisionWithTimeout(timeoutSeconds: number) {
+  const decision = rootDecision();
+  decision.tasks[0].timeout_seconds = timeoutSeconds;
+  return decision;
 }
 
 function taskResultArtifact() {
