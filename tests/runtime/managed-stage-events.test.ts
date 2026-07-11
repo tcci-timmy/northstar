@@ -143,7 +143,7 @@ test("stale roots cannot submit decisions or stage barriers after replacement", 
     replacement_root_session_id: "pi-root-2",
     replacement_session_file: "/sessions/root-2.jsonl",
     replacement_root_generation: 2,
-    reason: "context replacement",
+    reason: "context_replacement",
     at: now,
   }]);
   const stale = applyRuntimeEvents(replaced.snapshot, workflow, [
@@ -178,7 +178,7 @@ test("stale roots cannot cancel task or run state after replacement", () => {
     replacement_root_session_id: "pi-root-2",
     replacement_session_file: "/sessions/root-2.jsonl",
     replacement_root_generation: 2,
-    reason: "context replacement",
+    reason: "context_replacement",
     at: now,
   }]);
   const stale = applyRuntimeEvents(replaced.snapshot, workflow, [{
@@ -196,6 +196,182 @@ test("stale roots cannot cancel task or run state after replacement", () => {
   assert.equal(stale.snapshot.runtime_context_json.stage_sessions?.implementation.status, "running_root_turn");
   assert.equal(stale.history.length, 0);
   assert.deepEqual(stale.operatorMessages.map((message) => message.code), ["managed_stage_identity_mismatch"]);
+});
+
+test("managed replacement reasons and barrier blockers persist only strict codes", () => {
+  const created = applyRuntimeEvents(snapshot(), workflow, [managedEvents()[0]]);
+  const unsafeReplacement = applyRuntimeEvents(created.snapshot, workflow, [{
+    type: "managed_stage_root_replaced",
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    replacement_root_session_id: "pi-root-2",
+    replacement_session_file: "/sessions/root-2.jsonl",
+    replacement_root_generation: 2,
+    reason: "raw_prompt:do-not-persist",
+    at: now,
+  }]);
+  const unsafeBarrier = applyRuntimeEvents(created.snapshot, workflow, [{
+    type: "managed_stage_barrier",
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    blockers: ["prompt:do-not-persist"],
+    at: now,
+  }]);
+  const replaced = applyRuntimeEvents(created.snapshot, workflow, [{
+    type: "managed_stage_root_replaced",
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    replacement_root_session_id: "pi-root-2",
+    replacement_session_file: "/sessions/root-2.jsonl",
+    replacement_root_generation: 2,
+    reason: "context_replacement",
+    at: now,
+  }]);
+  const barrier = applyRuntimeEvents(replaced.snapshot, workflow, [{
+    type: "managed_stage_barrier",
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root-2",
+    root_generation: 2,
+    blockers: ["active_run:diagnose"],
+    at: now,
+  }]);
+
+  assert.equal(unsafeReplacement.snapshot.runtime_context_json.stage_sessions?.implementation.root_session_id, "pi-root");
+  assert.equal(unsafeReplacement.history.length, 0);
+  assert.equal(unsafeBarrier.snapshot.runtime_context_json.stage_sessions?.implementation.barrier_blockers, undefined);
+  assert.equal(unsafeBarrier.history.length, 0);
+  assert.deepEqual(unsafeReplacement.operatorMessages.map((message) => message.code), ["managed_stage_invalid_durable_fields"]);
+  assert.deepEqual(unsafeBarrier.operatorMessages.map((message) => message.code), ["managed_stage_invalid_durable_fields"]);
+  assert.equal(replaced.snapshot.runtime_context_json.stage_sessions?.implementation.replacement_reason, "context_replacement");
+  assert.equal(replaced.history[0]?.payload.reason, "context_replacement");
+  assert.deepEqual(barrier.snapshot.runtime_context_json.stage_sessions?.implementation.barrier_blockers, ["active_run:diagnose"]);
+  assert.deepEqual(barrier.history[0]?.payload.blockers, ["active_run:diagnose"]);
+});
+
+test("root events require the current stage and root projections", () => {
+  const started = applyRuntimeEvents(snapshot(), workflow, managedEvents(), managedRuntimeOptions);
+  const oldStage = structuredClone(started.snapshot);
+  oldStage.runtime_context_json.stage_cursor = "verification";
+  const rejected = applyRuntimeEvents(oldStage, workflow, [
+    managedEvents()[1],
+    {
+      type: "managed_stage_barrier",
+      stage_session_id: "stage:123:implementation:1",
+      root_session_id: "pi-root",
+      root_generation: 1,
+      blockers: ["active_run:diagnose"],
+      at: now,
+    },
+    {
+      type: "managed_stage_cancelled",
+      stage_session_id: "stage:123:implementation:1",
+      root_session_id: "pi-root",
+      root_generation: 1,
+      task_id: "diagnose",
+      run_id: "run:diagnose:1",
+      at: now,
+    },
+  ], managedRuntimeOptions);
+
+  assert.equal(rejected.snapshot.runtime_context_json.managed_tasks?.diagnose.status, "result_received");
+  assert.equal(rejected.snapshot.runtime_context_json.agent_runs?.["run:diagnose:1"].status, "succeeded");
+  assert.equal(rejected.history.length, 0);
+  assert.deepEqual(rejected.operatorMessages.map((message) => message.code), [
+    "managed_stage_identity_mismatch",
+    "managed_stage_identity_mismatch",
+    "managed_stage_identity_mismatch",
+  ]);
+});
+
+test("suspended roots reject work but allow current resume and replacement recovery", () => {
+  const created = applyRuntimeEvents(snapshot(), workflow, [managedEvents()[0]]);
+  const suspended = applyRuntimeEvents(created.snapshot, workflow, [{
+    type: "managed_stage_root_suspended",
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    root_session_status: "resumable",
+    at: now,
+  }]);
+  const blocked = applyRuntimeEvents(suspended.snapshot, workflow, [
+    managedEvents()[1],
+    {
+      type: "managed_stage_barrier",
+      stage_session_id: "stage:123:implementation:1",
+      root_session_id: "pi-root",
+      root_generation: 1,
+      blockers: ["active_run:diagnose"],
+      at: now,
+    },
+    {
+      type: "managed_stage_cancelled",
+      stage_session_id: "stage:123:implementation:1",
+      root_session_id: "pi-root",
+      root_generation: 1,
+      at: now,
+    },
+  ], managedRuntimeOptions);
+  const resumed = applyRuntimeEvents(suspended.snapshot, workflow, [{
+    type: "managed_stage_root_resumed",
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    at: now,
+  }]);
+  const suspendedAgain = applyRuntimeEvents(resumed.snapshot, workflow, [{
+    type: "managed_stage_root_suspended",
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    root_session_status: "resumable",
+    at: now,
+  }]);
+  const replaced = applyRuntimeEvents(suspendedAgain.snapshot, workflow, [{
+    type: "managed_stage_root_replaced",
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    replacement_root_session_id: "pi-root-2",
+    replacement_session_file: "/sessions/root-2.jsonl",
+    replacement_root_generation: 2,
+    reason: "context_replacement",
+    at: now,
+  }]);
+
+  assert.equal(blocked.snapshot.runtime_context_json.stage_sessions?.implementation.status, "suspended");
+  assert.equal(blocked.history.length, 0);
+  assert.deepEqual(blocked.operatorMessages.map((message) => message.code), [
+    "managed_stage_identity_mismatch",
+    "managed_stage_identity_mismatch",
+    "managed_stage_identity_mismatch",
+  ]);
+  assert.equal(resumed.snapshot.runtime_context_json.stage_sessions?.implementation.status, "running_root_turn");
+  assert.equal(replaced.snapshot.runtime_context_json.stage_sessions?.implementation.root_session_id, "pi-root-2");
+  assert.equal(replaced.snapshot.runtime_context_json.stage_sessions?.implementation.generation, 2);
+});
+
+test("managed stage session ids use canonical delimited issue identity", () => {
+  const canonicalGithub = applyRuntimeEvents(snapshot(), workflow, [{
+    ...managedEvents()[0],
+    stage_session_id: "stage:github:123:implementation:1",
+  }]);
+  const issueTwelve = snapshot();
+  issueTwelve.issue_id = "github:12";
+  issueTwelve.runtime_context_json.issue_packet = {
+    ...issueTwelve.runtime_context_json.issue_packet,
+    issue_number: 12,
+  };
+  const collision = applyRuntimeEvents(issueTwelve, workflow, [{
+    ...managedEvents()[0],
+    stage_session_id: "stage:github:123:implementation:1",
+  }]);
+
+  assert.equal(canonicalGithub.snapshot.runtime_context_json.stage_sessions?.implementation.stage_session_id, "stage:github:123:implementation:1");
+  assert.equal(collision.snapshot.runtime_context_json.stage_sessions, undefined);
+  assert.deepEqual(collision.operatorMessages.map((message) => message.code), ["managed_stage_identity_mismatch"]);
 });
 
 test("managed root decision exact replays preserve in-flight task state", () => {

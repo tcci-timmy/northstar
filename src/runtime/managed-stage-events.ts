@@ -88,37 +88,49 @@ export interface ManagedStageEventContext {
   addMessage: (code: string, message: string) => void;
 }
 
+const activeRootStatuses: readonly ManagedStageSession["status"][] = ["running_root_turn", "waiting_children", "assessing"];
+const cancellableRootStatuses: readonly ManagedStageSession["status"][] = activeRootStatuses;
+const recoverableRootStatuses: readonly ManagedStageSession["status"][] = [...activeRootStatuses, "suspended", "lost"];
+const reconcilableRootStatuses: readonly ManagedStageSession["status"][] = [...recoverableRootStatuses, "blocked", "failed"];
+
 export function applyManagedStageEvent(context: ManagedStageEventContext, event: ManagedStageRuntimeEvent): void {
   switch (event.type) {
     case "managed_stage_root_created":
       createRoot(context, event);
       return;
     case "managed_stage_root_resumed":
-      updateRoot(context, event.stage_session_id, event, (session) => {
+      updateRoot(context, event.stage_session_id, event, ["suspended"], (session) => {
         session.status = "running_root_turn";
         session.resume_requested = true;
         context.snapshot.current_session_id = session.root_session_id;
       });
       return;
     case "managed_stage_root_suspended":
-      updateRoot(context, event.stage_session_id, event, (session) => {
+      updateRoot(context, event.stage_session_id, event, activeRootStatuses, (session) => {
         session.status = "suspended";
         session.root_session_status = event.root_session_status;
       });
       return;
     case "managed_stage_root_replaced":
-      updateRoot(context, event.stage_session_id, event, (session) => {
+      {
+        const reason = normalizeDurableCode(event.reason);
+        if (!reason) {
+          reject(context, "managed_stage_invalid_durable_fields", "Managed replacement contains unsafe durable fields.");
+          return;
+        }
+        updateRoot(context, event.stage_session_id, event, recoverableRootStatuses, (session) => {
         if (!positiveGeneration(event.replacement_root_generation) || event.replacement_root_generation !== session.generation + 1) {
           return "managed_stage_identity_mismatch";
         }
         session.replaced_session_id = session.root_session_id;
         session.root_session_id = event.replacement_root_session_id;
         session.root_session_file = event.replacement_session_file;
-        session.replacement_reason = event.reason;
+        session.replacement_reason = reason;
         session.status = "running_root_turn";
         session.generation = event.replacement_root_generation;
         context.snapshot.current_session_id = event.replacement_root_session_id;
-      });
+        }, rootHistoryPayload(event, { reason }));
+      }
       return;
     case "managed_root_decision":
       recordRootDecision(context, event);
@@ -136,13 +148,13 @@ export function applyManagedStageEvent(context: ManagedStageEventContext, event:
       recordChildResult(context, event);
       return;
     case "managed_root_assessed":
-      updateRoot(context, event.stage_session_id, event, (session) => {
+      updateRoot(context, event.stage_session_id, event, activeRootStatuses, (session) => {
         session.last_assessment_id = event.assessment_id;
         session.status = "assessing";
       });
       return;
     case "managed_root_corrected":
-      updateRoot(context, event.stage_session_id, event, (session) => {
+      updateRoot(context, event.stage_session_id, event, activeRootStatuses, (session) => {
         if (event.actions.length === 0 || event.actions.length > 100) return "managed_stage_invalid_correction";
         for (const action of event.actions) {
           const task = context.snapshot.runtime_context_json.managed_tasks?.[action.task_id];
@@ -156,17 +168,23 @@ export function applyManagedStageEvent(context: ManagedStageEventContext, event:
       });
       return;
     case "managed_stage_barrier":
-      updateRoot(context, event.stage_session_id, event, (session) => {
-        if (event.blockers.length > 100) return "managed_stage_invalid_barrier";
-        session.barrier_blockers = [...event.blockers];
-        session.status = event.blockers.length === 0 ? "assessing" : "waiting_children";
-      });
+      {
+        const blockers = normalizeDurableCodes(event.blockers);
+        if (!blockers) {
+          reject(context, "managed_stage_invalid_durable_fields", "Managed barrier contains unsafe durable fields.");
+          return;
+        }
+        updateRoot(context, event.stage_session_id, event, activeRootStatuses, (session) => {
+          session.barrier_blockers = blockers;
+          session.status = blockers.length === 0 ? "assessing" : "waiting_children";
+        }, rootHistoryPayload(event, { blockers }));
+      }
       return;
     case "managed_stage_cancelled":
       cancelManagedStage(context, event);
       return;
     case "managed_stage_reconciled":
-      updateRoot(context, event.stage_session_id, event, (session) => {
+      updateRoot(context, event.stage_session_id, event, reconcilableRootStatuses, (session) => {
         session.root_session_status = event.root_session_status;
         if (event.root_session_status === "missing" || event.root_session_status === "corrupt") session.status = "lost";
       });
@@ -176,7 +194,7 @@ export function applyManagedStageEvent(context: ManagedStageEventContext, event:
 function createRoot(context: ManagedStageEventContext, event: Extract<ManagedStageRuntimeEvent, { type: "managed_stage_root_created" }>): void {
   const stage = context.workflow.stages[event.stage];
   const role = stage && context.workflow.roles[stage.role];
-  if (!stage || !role || role.run_mode !== "managed_root" || context.snapshot.runtime_context_json.stage_cursor !== event.stage || !matchesIssue(context.snapshot, event.stage_session_id) || !positiveGeneration(event.root_generation)) {
+  if (!stage || !role || role.run_mode !== "managed_root" || context.snapshot.runtime_context_json.stage_cursor !== event.stage || !matchesIssue(context.snapshot, event.stage_session_id, event.stage, event.root_generation) || !positiveGeneration(event.root_generation)) {
     reject(context, "managed_stage_identity_mismatch", "Managed root does not belong to this issue stage.");
     return;
   }
@@ -215,7 +233,7 @@ function createRoot(context: ManagedStageEventContext, event: Extract<ManagedSta
 
 function recordRootDecision(context: ManagedStageEventContext, event: Extract<ManagedStageRuntimeEvent, { type: "managed_root_decision" }>): void {
   const session = sessionForId(context, event.stage_session_id);
-  if (!session || !matchesActiveRoot(session, event) || !sameRootRevision(session, event.workflow_digest, event.root_role_digest) || !sameDecisionIdentity(context.snapshot, session, event.decision)) {
+  if (!session || !matchesActiveRoot(context, session, event) || !hasRootStatus(session, activeRootStatuses) || !sameRootRevision(session, event.workflow_digest, event.root_role_digest) || !sameDecisionIdentity(context.snapshot, session, event.decision)) {
     reject(context, "managed_stage_identity_mismatch", "Managed decision does not match the active issue, stage, or revision.");
     return;
   }
@@ -395,7 +413,7 @@ function cancelManagedStage(context: ManagedStageEventContext, event: Extract<Ma
   const session = sessionForId(context, event.stage_session_id);
   const task = event.task_id ? context.snapshot.runtime_context_json.managed_tasks?.[event.task_id] : undefined;
   const run = event.run_id ? context.snapshot.runtime_context_json.agent_runs?.[event.run_id] : undefined;
-  if (!session || !matchesActiveRoot(session, event) || (event.task_id !== undefined && !task) || (event.run_id !== undefined && !run) || (task && task.stage_session_id !== session.stage_session_id) || (run && run.stage_session_id !== session.stage_session_id)) {
+  if (!session || !matchesActiveRoot(context, session, event) || !hasRootStatus(session, cancellableRootStatuses) || (event.task_id !== undefined && !task) || (event.run_id !== undefined && !run) || (task && task.stage_session_id !== session.stage_session_id) || (run && run.stage_session_id !== session.stage_session_id)) {
     reject(context, "managed_stage_identity_mismatch", "Managed cancellation does not belong to the stage session.");
     return;
   }
@@ -409,10 +427,12 @@ function updateRoot(
   context: ManagedStageEventContext,
   stageSessionId: string,
   event: Extract<ManagedStageRuntimeEvent, { root_session_id: string; root_generation: number }>,
+  allowedStatuses: readonly ManagedStageSession["status"][],
   mutate: (session: ManagedStageSession) => string | undefined,
+  historyPayload = rootHistoryPayload(event),
 ): void {
   const session = sessionForId(context, stageSessionId);
-  if (!session || !matchesActiveRoot(session, event)) {
+  if (!session || !matchesActiveRoot(context, session, event) || !hasRootStatus(session, allowedStatuses)) {
     reject(context, "managed_stage_identity_mismatch", "Managed stage session does not belong to this issue.");
     return;
   }
@@ -421,7 +441,7 @@ function updateRoot(
     reject(context, failure, "Managed stage event failed identity validation.");
     return;
   }
-  context.appendHistory(event.type, compact(event, ["stage_session_id", "root_session_id", "root_generation", "root_session_status", "assessment_id", "reason", "blockers"]));
+  context.appendHistory(event.type, historyPayload);
 }
 
 function sessionForId(context: ManagedStageEventContext, stageSessionId: string): ManagedStageSession | undefined {
@@ -433,10 +453,15 @@ function sameRootRevision(session: ManagedStageSession, workflowDigest: string, 
 }
 
 function matchesActiveRoot(
+  context: ManagedStageEventContext,
   session: ManagedStageSession,
   event: { root_session_id: string; root_generation: number },
 ): boolean {
-  return session.root_session_id === event.root_session_id && session.generation === event.root_generation && positiveGeneration(event.root_generation);
+  return session.stage === context.snapshot.runtime_context_json.stage_cursor &&
+    session.root_session_id === context.snapshot.current_session_id &&
+    session.root_session_id === event.root_session_id &&
+    session.generation === event.root_generation &&
+    positiveGeneration(event.root_generation);
 }
 
 function sameRootCreate(
@@ -489,9 +514,9 @@ function sameTaskResultIdentity(snapshot: IssueSnapshot, run: ManagedAgentRun, t
   return result.issue_number === issueNumber(snapshot) && result.stage === task.stage && result.stage_session_id === task.stage_session_id && result.task_id === task.task_id && result.run_id === run.run_id && result.profile === task.profile;
 }
 
-function matchesIssue(snapshot: IssueSnapshot, stageSessionId: string): boolean {
-  const number = String(issueNumber(snapshot));
-  return stageSessionId.includes(snapshot.issue_id) || stageSessionId.includes(`:${number}:`);
+function matchesIssue(snapshot: IssueSnapshot, stageSessionId: string, stage: string, generation: number): boolean {
+  const match = /^stage:(?:github:)?(\d+):([A-Za-z0-9._-]+):(\d+)$/.exec(stageSessionId);
+  return match !== null && Number(match[1]) === issueNumber(snapshot) && match[2] === stage && Number(match[3]) === generation;
 }
 
 function issueNumber(snapshot: IssueSnapshot): number {
@@ -511,6 +536,36 @@ function runStatus(status: TaskResult["status"]): ManagedAgentRun["status"] {
 
 function compact(event: Record<string, unknown>, keys: string[]): Record<string, unknown> {
   return Object.fromEntries(keys.flatMap((key) => event[key] === undefined ? [] : [[key, event[key]]]));
+}
+
+function rootHistoryPayload(event: Record<string, unknown>, durableFields: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    ...compact(event, ["stage_session_id", "root_session_id", "root_generation", "root_session_status", "assessment_id"]),
+    ...durableFields,
+  };
+}
+
+function hasRootStatus(session: ManagedStageSession, allowedStatuses: readonly ManagedStageSession["status"][]): boolean {
+  return allowedStatuses.includes(session.status);
+}
+
+function normalizeDurableCodes(value: unknown): string[] | undefined {
+  if (!Array.isArray(value) || value.length > 32) return undefined;
+  const codes: string[] = [];
+  for (const entry of value) {
+    const code = normalizeDurableCode(entry);
+    if (!code) return undefined;
+    codes.push(code);
+  }
+  return codes;
+}
+
+function normalizeDurableCode(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length === 0 || value.length > 128 || !/^[A-Za-z][A-Za-z0-9._:-]*$/.test(value) || redactSecrets(value) !== value) {
+    return undefined;
+  }
+  const unsafeParts = new Set(["log", "raw", "prompt", "yaml", "yml", "profile", "transcript", "secret", "token", "password", "authorization", "apikey", "api", "key"]);
+  return value.split(/[._:-]+/).some((part) => unsafeParts.has(part.toLowerCase())) ? undefined : value;
 }
 
 function digest(value: unknown): value is string {
