@@ -156,12 +156,7 @@ interface ManagedStageSupervisor {
 
 Callers and tests cross this interface. Pi-specific session files, process handles, event subscriptions, prompt delivery, and abort behavior remain inside the Pi adapter at an internal seam.
 
-The host execution seam is satisfied by at least two adapters in the first delivery:
-
-- production `PiManagedAgentAdapter`
-- deterministic `FakeManagedAgentAdapter` for state-machine and supervisor tests
-
-Codex will later satisfy the same interface without changing workflow semantics.
+The host execution seam extends Northstar's existing real multi-host seam. Workflow version 3.0 is qualified first by the production `PiManagedAgentAdapter`; the existing Codex and OpenCode paths continue serving workflow version 2.0, and Codex will later satisfy the managed interface without changing workflow semantics. No test-double adapter is used as acceptance evidence for the managed-agent workflow.
 
 ## Stage and Session Model
 
@@ -289,6 +284,7 @@ A task records:
 - workspace mode and optional agent-owned workspace path
 - expected result schema
 - attempt and correction budgets
+- per-task timeout bounded by the root role and runtime timeout policy
 - current status
 - accepted result artifact id
 
@@ -359,6 +355,7 @@ Common envelope:
       "depends_on": [],
       "read_scope": ["src", "tests"],
       "write_scope": [],
+      "timeout_seconds": 300,
       "expected_result": "task_result"
     },
     {
@@ -369,13 +366,14 @@ Common envelope:
       "depends_on": [],
       "read_scope": ["tests"],
       "write_scope": [],
+      "timeout_seconds": 300,
       "expected_result": "task_result"
     }
   ]
 }
 ```
 
-Northstar rejects duplicate ids, dependency cycles, unknown profiles, excess task count, excess depth, invalid scopes, and parallel write conflicts.
+Northstar rejects duplicate ids, dependency cycles, unknown profiles, excess task count, excess depth, non-positive or over-limit task timeouts, invalid scopes, and parallel write conflicts.
 
 ### Correct Decision
 
@@ -1033,11 +1031,13 @@ Pi is the only production adapter that must satisfy the required capabilities in
 
 As observed on 2026-07-11, `npm test` reported 691 tests, 689 passing and 2 failing. Both failures were planning-command tests rejected by `NORTHSTAR_SPEC_PLAN_SECRET_LEAK_DETECTED`.
 
-The managed-agent implementation must not use a failing baseline as regression truth. The two existing failures must be diagnosed and fixed or explicitly isolated with a documented deterministic fixture before implementation milestones claim a green baseline.
+The managed-agent implementation must not use a failing baseline as regression truth. The two existing failures must be diagnosed and fixed before implementation milestones claim a green baseline.
 
 ## Testing Strategy
 
-The `ManagedStageSupervisor` interface is the primary test surface. Tests use `FakeManagedAgentAdapter` for deterministic behavior and Pi contract tests for production behavior.
+The `ManagedStageSupervisor` interface is the primary focused-test surface. Pure policy and state-transition tests call production functions directly with explicit values and a real temporary SQLite store. Managed-agent acceptance is proven only through the production Pi adapter, production CLI, real Pi model sessions, real GitHub issues and pull requests, real git branches and worktrees, persisted Pi session files, and the real control-plane SQLite database.
+
+No managed-agent requirement may be declared complete from fake, mock, smoke, fixture, or seeded-intake coverage. Existing unrelated legacy tests may remain, but they do not count toward workflow version 3.0 acceptance.
 
 ### Workflow Validation Tests
 
@@ -1089,6 +1089,8 @@ The `ManagedStageSupervisor` interface is the primary test surface. Tests use `F
 
 ### End-to-End Pi Tests
 
+Every case below runs through the production CLI and production Pi adapter against approved real GitHub issues, real Pi model sessions, real git branches/worktrees, persisted Pi session files, and the real SQLite control plane. A case fails unless the target runtime event is observed from the real execution; direct event injection and local prepopulation do not qualify.
+
 - real issue happy path reaches completed
 - real bug-fix issue fails verification, corrects, reverifies, and completes
 - daemon restart during parallel children recovers without duplicate work
@@ -1124,14 +1126,14 @@ The `ManagedStageSupervisor` interface is the primary test surface. Tests use `F
 ### Milestone 1: Contracts and workflow schema
 
 - add profile, delegation, session-policy, capability, root-decision, and task-result types
-- add YAML validation and invalid fixtures
+- add YAML validation with direct-value invalid cases
 - preserve version 2.0 behavior
 
 ### Milestone 2: Runtime agent tree and barriers
 
 - add stage sessions, managed tasks, agent runs, decisions, assessments, and events
 - implement pure dependency and stage barrier policy
-- implement deterministic fake adapter tests
+- implement direct pure-policy and real SQLite transition tests
 
 ### Milestone 3: Pi managed adapter
 
@@ -1170,7 +1172,7 @@ The `ManagedStageSupervisor` interface is the primary test surface. Tests use `F
 
 ### Milestone 8: Live Pi qualification
 
-- run happy-path, bug-fix correction, restart, timeout, and malformed-output E2E gates
+- run real happy-path, bug-fix correction, restart, cancellation, timeout, and malformed-output E2E gates
 - publish completion metrics and unresolved risks
 
 ### Deferred Milestone: Codex adapter
@@ -1188,6 +1190,7 @@ The `ManagedStageSupervisor` interface is the primary test surface. Tests use `F
 - Pi owns session execution and does not own workflow policy.
 - Workflow YAML defines allowed profiles and invariants, not every concrete task.
 - Root LLMs generate runtime task instances and dependencies.
+- Root-selected task timeouts are bounded by root-role and runtime policy.
 - Every required child must complete and be accepted before dependent work or stage advancement.
 - Verification failure resumes the original implementation root by default.
 - Same-owner corrections resume the original child by default.
@@ -1198,3 +1201,4 @@ The `ManagedStageSupervisor` interface is the primary test surface. Tests use `F
 - No new lifecycle states or database tables are introduced.
 - Raw transcripts and logs never become control-plane artifacts.
 - Root self-assessment is required but cannot bypass deterministic or independent verification gates.
+- Workflow-v3 acceptance requires real production Pi/GitHub/git/SQLite E2E evidence; test doubles and prepopulated intake do not qualify.
