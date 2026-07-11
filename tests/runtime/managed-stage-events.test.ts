@@ -861,11 +861,15 @@ test("mutable managed events no-op only for exact projected targets", () => {
     stage_session_id: "stage:123:implementation:1",
     root_session_id: "pi-root",
     root_generation: 1,
-    root_session_status: "resumable" as const,
+    root_session_status: "unknown" as const,
     at: now,
   };
   const reconciled = applyRuntimeEvents(barrier.snapshot, workflow, [reconciliationEvent]);
   const reconciliationReplay = applyRuntimeEvents(reconciled.snapshot, workflow, [reconciliationEvent]);
+  const divergentBarrierAfterReconciliation = applyRuntimeEvents(reconciled.snapshot, workflow, [{
+    ...barrierEvent,
+    at: "2026-07-11T10:03:00.000Z",
+  }]);
   const replacementEvent = {
     type: "managed_stage_root_replaced" as const,
     stage_session_id: "stage:123:implementation:1",
@@ -901,6 +905,9 @@ test("mutable managed events no-op only for exact projected targets", () => {
   assert.deepEqual(divergentBarrierReplay.snapshot, barrier.snapshot);
   assert.equal(divergentBarrierReplay.history.length, 0);
   assert.deepEqual(divergentBarrierReplay.operatorMessages.map((message) => message.code), ["managed_stage_identity_mismatch"]);
+  assert.deepEqual(divergentBarrierAfterReconciliation.snapshot, reconciled.snapshot);
+  assert.equal(divergentBarrierAfterReconciliation.history.length, 0);
+  assert.deepEqual(divergentBarrierAfterReconciliation.operatorMessages.map((message) => message.code), ["managed_stage_identity_mismatch"]);
   assert.equal(updatedBarrier.history.length, 1);
   assert.deepEqual(updatedBarrier.snapshot.runtime_context_json.stage_sessions?.implementation.barrier_blockers, ["active_run:follow-up"]);
   assert.equal(laterObservation.history.length, 1);

@@ -242,7 +242,6 @@ export interface ManagedStageSession {
   correction_round: number;
   correction_fingerprint?: string;
   last_mutation_fingerprint?: string;
-  last_mutation_event_type?: string;
   verification_round?: number;
   task_ids: string[];
   last_assessment_id?: string;

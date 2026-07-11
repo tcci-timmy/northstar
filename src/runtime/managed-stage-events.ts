@@ -567,11 +567,9 @@ function updateRoot(
     return;
   }
   if (isExactReplay?.(session)) {
-    if (session.last_mutation_event_type === event.type) {
-      if (session.last_mutation_fingerprint === eventFingerprint) return;
-      reject(context, "managed_stage_identity_mismatch", "Managed stage event replay does not match the active session.");
-      return;
-    }
+    if (session.last_mutation_fingerprint === eventFingerprint) return;
+    reject(context, "managed_stage_identity_mismatch", "Managed stage event replay does not match the active session.");
+    return;
   }
   if (!hasRootStatus(session, allowedStatuses)) {
     reject(context, "managed_stage_identity_mismatch", "Managed stage session does not belong to this issue.");
@@ -583,7 +581,6 @@ function updateRoot(
     return;
   }
   session.last_mutation_fingerprint = eventFingerprint;
-  session.last_mutation_event_type = event.type;
   context.appendHistory(event.type, historyPayload);
 }
 
