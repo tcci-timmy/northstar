@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { validateWorkflow } from "../../src/types/workflow.ts";
+import { validateWorkflow, WorkflowValidationError } from "../../src/types/workflow.ts";
 
 const managedWorkflow = {
   id: "issue_to_pr_release",
@@ -59,63 +59,115 @@ test("workflow v3 accepts a Pi-qualified managed root", () => {
 test("workflow v3 rejects an unknown child profile", () => {
   const invalid = structuredClone(managedWorkflow);
   invalid.roles.implementation_root.delegation.allowed_profiles.push("unknown");
-  assert.throws(() => validateWorkflow(invalid), /WORKFLOW_UNKNOWN_AGENT_PROFILE/);
+  assertWorkflowError(
+    () => validateWorkflow(invalid),
+    "WORKFLOW_UNKNOWN_AGENT_PROFILE",
+    "workflow.roles.implementation_root.delegation.allowed_profiles[2]",
+  );
 });
 
 test("workflow v3 rejects a host missing resume_session", () => {
-  assert.throws(() => validateWorkflow(managedWorkflow, {
-    hostCapabilities: {
-      run_modes: ["managed_root"],
-      role_fields: ["agent", "model", "load_skills", "timeout_seconds", "decision_artifact", "delegation", "session_policy"],
-      managed_capabilities: ["durable_session", "fork_child", "abort_run", "structured_decision", "parallel_children"],
-    },
-  }), /WORKFLOW_UNSUPPORTED_HOST_CAPABILITY/);
+  assertWorkflowError(
+    () => validateWorkflow(managedWorkflow, {
+      hostCapabilities: {
+        run_modes: ["managed_root"],
+        role_fields: ["agent", "model", "load_skills", "timeout_seconds", "decision_artifact", "delegation", "session_policy"],
+        managed_capabilities: ["durable_session", "fork_child", "abort_run", "structured_decision", "parallel_children"],
+      },
+    }),
+    "WORKFLOW_UNSUPPORTED_HOST_CAPABILITY",
+    "workflow.required_host_capabilities[2]",
+  );
 });
 
 test("workflow v2 rejects managed_root run mode", () => {
   const invalid = structuredClone(managedWorkflow);
   invalid.version = "2.0";
-  assert.throws(() => validateWorkflow(invalid, {
-    hostCapabilities: {
-      run_modes: ["managed_root"],
-      role_fields: ["agent", "model", "load_skills", "timeout_seconds", "decision_artifact", "delegation", "session_policy"],
-      managed_capabilities: managedWorkflow.required_host_capabilities,
-    },
-  }), /WORKFLOW_INVALID_RUN_MODE/);
+  assertWorkflowError(
+    () => validateWorkflow(invalid, {
+      hostCapabilities: {
+        run_modes: ["managed_root"],
+        role_fields: ["agent", "model", "load_skills", "timeout_seconds", "decision_artifact", "delegation", "session_policy"],
+        managed_capabilities: managedWorkflow.required_host_capabilities,
+      },
+    }),
+    "WORKFLOW_INVALID_RUN_MODE",
+    "workflow.roles.implementation_root.run_mode",
+  );
 });
 
 test("workflow v3 requires decision_artifact for managed_root", () => {
   const invalid = structuredClone(managedWorkflow);
   delete invalid.roles.implementation_root.decision_artifact;
-  assert.throws(() => validateWorkflow(invalid), /WORKFLOW_FIELD_REQUIRED/);
+  assertWorkflowError(
+    () => validateWorkflow(invalid),
+    "WORKFLOW_FIELD_REQUIRED",
+    "workflow.roles.implementation_root.decision_artifact",
+  );
 });
 
 test("workflow v3 requires delegation for managed_root", () => {
   const invalid = structuredClone(managedWorkflow);
   delete invalid.roles.implementation_root.delegation;
-  assert.throws(() => validateWorkflow(invalid), /WORKFLOW_INVALID_DELEGATION_POLICY/);
+  assertWorkflowError(
+    () => validateWorkflow(invalid),
+    "WORKFLOW_INVALID_DELEGATION_POLICY",
+    "workflow.roles.implementation_root.delegation",
+  );
 });
 
 test("workflow v3 rejects malformed delegation for managed_root", () => {
   const invalid = structuredClone(managedWorkflow);
   invalid.roles.implementation_root.delegation.max_depth = 2;
-  assert.throws(() => validateWorkflow(invalid), /WORKFLOW_INVALID_DELEGATION_POLICY/);
+  assertWorkflowError(
+    () => validateWorkflow(invalid),
+    "WORKFLOW_INVALID_DELEGATION_POLICY",
+    "workflow.roles.implementation_root.delegation.max_depth",
+  );
 });
 
 test("workflow v3 requires session_policy for managed_root", () => {
   const invalid = structuredClone(managedWorkflow);
   delete invalid.roles.implementation_root.session_policy;
-  assert.throws(() => validateWorkflow(invalid), /WORKFLOW_INVALID_SESSION_POLICY/);
+  assertWorkflowError(
+    () => validateWorkflow(invalid),
+    "WORKFLOW_INVALID_SESSION_POLICY",
+    "workflow.roles.implementation_root.session_policy",
+  );
 });
 
 test("workflow v3 rejects malformed session_policy for managed_root", () => {
   const invalid = structuredClone(managedWorkflow);
   invalid.roles.implementation_root.session_policy.resume = "required";
-  assert.throws(() => validateWorkflow(invalid), /WORKFLOW_INVALID_SESSION_POLICY/);
+  assertWorkflowError(
+    () => validateWorkflow(invalid),
+    "WORKFLOW_INVALID_SESSION_POLICY",
+    "workflow.roles.implementation_root.session_policy.resume",
+  );
 });
 
 test("workflow v3 rejects unknown required_host_capabilities entries", () => {
   const invalid = structuredClone(managedWorkflow);
   invalid.required_host_capabilities.push("unknown_capability");
-  assert.throws(() => validateWorkflow(invalid), /WORKFLOW_FIELD_TYPE/);
+  assertWorkflowError(
+    () => validateWorkflow(invalid),
+    "WORKFLOW_FIELD_TYPE",
+    "workflow.required_host_capabilities[6]",
+  );
 });
+
+function assertWorkflowError(
+  act: () => unknown,
+  code: WorkflowValidationError["code"],
+  path: string,
+): void {
+  assert.throws(
+    act,
+    (error) => {
+      assert.ok(error instanceof WorkflowValidationError);
+      assert.equal(error.code, code);
+      assert.equal(error.path, path);
+      return true;
+    },
+  );
+}

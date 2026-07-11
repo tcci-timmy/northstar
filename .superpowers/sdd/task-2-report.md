@@ -125,3 +125,46 @@ Follow-up self-review:
 - Verified the review fix stayed within Task 2 files.
 - Verified `src/runtime/artifacts.ts` remains untouched and explicitly deferred to Task 5.
 - Verified the added tests directly exercise controller-decided validation semantics without mocks or fixtures.
+
+## Stable-Code Test Proof Follow-Up
+
+Updated the direct managed-agent workflow tests to assert `WorkflowValidationError.code` and `path` using the same callback style as `tests/workflow/workflow-validation.test.ts`, instead of regex-matching thrown messages.
+
+Stable-code scenarios covered directly:
+
+- workflow version `2.0` rejects `run_mode: "managed_root"` with `WORKFLOW_INVALID_RUN_MODE`
+- missing `decision_artifact` uses `WORKFLOW_FIELD_REQUIRED`
+- missing `delegation` uses `WORKFLOW_INVALID_DELEGATION_POLICY`
+- malformed `delegation` uses `WORKFLOW_INVALID_DELEGATION_POLICY`
+- missing `session_policy` uses `WORKFLOW_INVALID_SESSION_POLICY`
+- malformed `session_policy` uses `WORKFLOW_INVALID_SESSION_POLICY`
+- unknown `required_host_capabilities` entry uses `WORKFLOW_FIELD_TYPE`
+- known but unsupported required capability uses `WORKFLOW_UNSUPPORTED_HOST_CAPABILITY`
+
+Focused verification after the test-proof upgrade:
+
+```bash
+node --disable-warning=ExperimentalWarning tests/workflow/managed-agent-workflow.test.ts
+```
+
+Result:
+
+- 10 tests passed
+- 0 tests failed
+
+Full suite verification after the test-proof upgrade:
+
+```bash
+npm test
+```
+
+Result:
+
+- 703 tests passed
+- 0 tests failed
+
+Test-proof self-review:
+
+- Verified this follow-up changes only the direct workflow-v3 test file and the task report.
+- Verified production code remained unchanged because the stronger assertions exposed no behavioral discrepancy.
+- Verified the managed-agent validation tests now check stable machine-readable `code` and `path` values for every review-requested scenario.
