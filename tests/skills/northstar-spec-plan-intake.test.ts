@@ -426,6 +426,21 @@ test("northstar spec plan intake rejects secret-shaped values", async () => {
   );
 });
 
+test("northstar spec plan intake rejects OpenAI-style secret-shaped values", async () => {
+  const { generateIssueDraftsFromSpecPlan } = await import(intakeModule);
+
+  assert.throws(
+    () => generateIssueDraftsFromSpecPlan({
+      specText,
+      planText: `${planText}\n\n## Task 3: Never Leak sk-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN123456\n\nFiles:\n- Modify: src/leak.ts\n\nTDD Steps:\n- [ ] Step 1 (RED): write failing test.\n\nCode Snippets:\n- export const leaked = true;`,
+      specPath: "docs/specs/search.md",
+      planPath: "docs/plans/search.md",
+      repo: "owner/repo",
+    }),
+    (error) => error?.code === "NORTHSTAR_SPEC_PLAN_SECRET_LEAK_DETECTED",
+  );
+});
+
 test("northstar spec plan intake accepts long non-secret prose", async () => {
   const { generateIssueDraftsFromSpecPlan } = await import(intakeModule);
 
