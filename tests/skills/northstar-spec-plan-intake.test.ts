@@ -425,3 +425,17 @@ test("northstar spec plan intake rejects secret-shaped values", async () => {
     (error) => error?.code === "NORTHSTAR_SPEC_PLAN_SECRET_LEAK_DETECTED",
   );
 });
+
+test("northstar spec plan intake accepts long non-secret prose", async () => {
+  const { generateIssueDraftsFromSpecPlan } = await import(intakeModule);
+
+  const result = generateIssueDraftsFromSpecPlan({
+    specText,
+    planText: `${planText}\n\nImplementation note: abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN is a public correlation label, not a credential.`,
+    specPath: "docs/specs/search.md",
+    planPath: "docs/plans/search.md",
+    repo: "owner/repo",
+  });
+
+  assert.equal(result.issueDrafts.length > 0, true);
+});

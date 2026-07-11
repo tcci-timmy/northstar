@@ -27,7 +27,6 @@ const secretPatterns = Object.freeze([
   /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/,
   /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
   /\bsk-[A-Za-z0-9_-]{20,}\b/,
-  /\b[A-Za-z0-9+/]{40,}={0,2}\b/,
 ]);
 
 export function generateIssueDraftsFromSpecPlan(input = {}) {
