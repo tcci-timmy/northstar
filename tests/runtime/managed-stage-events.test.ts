@@ -728,6 +728,189 @@ test("managed stage events reject cancellation for a task outside the stage sess
   assert.equal(result.history.length, 0);
 });
 
+test("managed cancellation preserves terminal state and requires paired task-run identity", () => {
+  const events = managedEvents();
+  const spawned = applyRuntimeEvents(snapshot(), workflow, events.slice(0, 4), managedRuntimeOptions);
+  const cancellation = {
+    type: "managed_stage_cancelled" as const,
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    task_id: "diagnose",
+    run_id: "run:diagnose:1",
+    at: now,
+  };
+  const cancelled = applyRuntimeEvents(spawned.snapshot, workflow, [cancellation]);
+  const replay = applyRuntimeEvents(cancelled.snapshot, workflow, [cancellation]);
+  const mismatchedSnapshot = structuredClone(spawned.snapshot);
+  mismatchedSnapshot.runtime_context_json.agent_runs!["run:diagnose:1"].task_id = "different-task";
+  const mismatched = applyRuntimeEvents(mismatchedSnapshot, workflow, [cancellation]);
+  const completed = applyRuntimeEvents(snapshot(), workflow, events, managedRuntimeOptions);
+  const terminal = applyRuntimeEvents(completed.snapshot, workflow, [cancellation]);
+  const wholeStage = applyRuntimeEvents(spawned.snapshot, workflow, [{
+    type: "managed_stage_cancelled",
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    at: now,
+  }]);
+  const wholeStageReplay = applyRuntimeEvents(wholeStage.snapshot, workflow, [{
+    type: "managed_stage_cancelled",
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    at: now,
+  }]);
+
+  assert.equal(cancelled.snapshot.runtime_context_json.managed_tasks?.diagnose.status, "cancelled");
+  assert.equal(cancelled.snapshot.runtime_context_json.agent_runs?.["run:diagnose:1"].status, "cancelled");
+  assert.equal(replay.history.length, 0);
+  assert.equal(replay.operatorMessages.length, 0);
+  assert.equal(mismatched.snapshot.runtime_context_json.managed_tasks?.diagnose.status, "queued");
+  assert.equal(mismatched.snapshot.runtime_context_json.agent_runs?.["run:diagnose:1"].status, "queued");
+  assert.equal(mismatched.history.length, 0);
+  assert.deepEqual(mismatched.operatorMessages.map((message) => message.code), ["managed_stage_identity_mismatch"]);
+  assert.equal(terminal.snapshot.runtime_context_json.managed_tasks?.diagnose.status, "result_received");
+  assert.equal(terminal.snapshot.runtime_context_json.agent_runs?.["run:diagnose:1"].status, "succeeded");
+  assert.equal(terminal.history.length, 0);
+  assert.deepEqual(terminal.operatorMessages.map((message) => message.code), ["managed_stage_invalid_child_state"]);
+  assert.equal(wholeStage.snapshot.runtime_context_json.stage_sessions?.implementation.status, "blocked");
+  assert.equal(wholeStageReplay.history.length, 0);
+  assert.equal(wholeStageReplay.operatorMessages.length, 0);
+});
+
+test("later delegate decisions cannot replace current-session task ids", () => {
+  const events = managedEvents();
+  const started = applyRuntimeEvents(snapshot(), workflow, events.slice(0, 5), managedRuntimeOptions);
+  const collision = applyRuntimeEvents(started.snapshot, workflow, [{
+    ...events[1],
+    decision: rootDecisionWithIdentity("decision:implementation:2", 2),
+  }], managedRuntimeOptions);
+
+  assert.equal(collision.snapshot.runtime_context_json.stage_sessions?.implementation.decision_round, 1);
+  assert.equal(collision.snapshot.runtime_context_json.managed_tasks?.diagnose.status, "running");
+  assert.equal(collision.snapshot.runtime_context_json.agent_runs?.["run:diagnose:1"].status, "running");
+  assert.equal(collision.history.length, 0);
+  assert.deepEqual(collision.operatorMessages.map((message) => message.code), ["managed_stage_invalid_decision"]);
+});
+
+test("mutable managed events no-op only for exact projected targets", () => {
+  const created = applyRuntimeEvents(snapshot(), workflow, [managedEvents()[0]]);
+  const suspendEvent = {
+    type: "managed_stage_root_suspended" as const,
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    root_session_status: "resumable" as const,
+    at: now,
+  };
+  const suspended = applyRuntimeEvents(created.snapshot, workflow, [suspendEvent]);
+  const suspendReplay = applyRuntimeEvents(suspended.snapshot, workflow, [suspendEvent]);
+  const resumeEvent = {
+    type: "managed_stage_root_resumed" as const,
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    at: now,
+  };
+  const resumed = applyRuntimeEvents(suspended.snapshot, workflow, [resumeEvent]);
+  const resumeReplay = applyRuntimeEvents(resumed.snapshot, workflow, [resumeEvent]);
+  const assessmentEvent = {
+    type: "managed_root_assessed" as const,
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    assessment_id: "assessment:ready",
+    at: now,
+  };
+  const assessed = applyRuntimeEvents(resumed.snapshot, workflow, [assessmentEvent]);
+  const assessmentReplay = applyRuntimeEvents(assessed.snapshot, workflow, [assessmentEvent]);
+  const barrierEvent = {
+    type: "managed_stage_barrier" as const,
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    blockers: ["active_run:diagnose"],
+    at: now,
+  };
+  const barrier = applyRuntimeEvents(assessed.snapshot, workflow, [barrierEvent]);
+  const barrierReplay = applyRuntimeEvents(barrier.snapshot, workflow, [barrierEvent]);
+  const reconciliationEvent = {
+    type: "managed_stage_reconciled" as const,
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    root_session_status: "resumable" as const,
+    at: now,
+  };
+  const reconciled = applyRuntimeEvents(barrier.snapshot, workflow, [reconciliationEvent]);
+  const reconciliationReplay = applyRuntimeEvents(reconciled.snapshot, workflow, [reconciliationEvent]);
+  const replacementEvent = {
+    type: "managed_stage_root_replaced" as const,
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    replacement_root_session_id: "pi-root-2",
+    replacement_session_file: "/sessions/root-2.jsonl",
+    replacement_root_generation: 2,
+    reason: "context_replacement",
+    at: now,
+  };
+  const replaced = applyRuntimeEvents(created.snapshot, workflow, [replacementEvent]);
+  const replacementReplay = applyRuntimeEvents(replaced.snapshot, workflow, [replacementEvent]);
+  const observed = applyRuntimeEvents(snapshot(), workflow, managedEvents().slice(0, 4), managedRuntimeOptions);
+  const observationEvent = {
+    type: "managed_child_observed" as const,
+    run_id: "run:diagnose:1",
+    status: "running" as const,
+    telemetry: { duration_ms: 12, token_usage: { input: 2, output: 3 } },
+    at: now,
+  };
+  const observation = applyRuntimeEvents(observed.snapshot, workflow, [observationEvent]);
+  const observationReplay = applyRuntimeEvents(observation.snapshot, workflow, [observationEvent]);
+  const laterObservation = applyRuntimeEvents(observation.snapshot, workflow, [{
+    ...observationEvent,
+    at: "2026-07-11T10:01:00.000Z",
+  }]);
+
+  for (const replay of [suspendReplay, resumeReplay, assessmentReplay, barrierReplay, reconciliationReplay, replacementReplay, observationReplay]) {
+    assert.equal(replay.history.length, 0);
+    assert.equal(replay.operatorMessages.length, 0);
+  }
+  assert.equal(laterObservation.history.length, 1);
+});
+
+test("managed correction replays use an opaque action fingerprint", () => {
+  const started = applyRuntimeEvents(snapshot(), workflow, managedEvents().slice(0, 5), managedRuntimeOptions);
+  const correction = {
+    type: "managed_root_corrected" as const,
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    actions: [{
+      task_id: "diagnose",
+      target_run_id: "run:diagnose:1",
+      mode: "resume" as const,
+      reason: "resume_child",
+      required_corrections: ["continue"],
+      evidence_refs: ["evidence:diagnose:1"],
+    }],
+    at: now,
+  };
+  const corrected = applyRuntimeEvents(started.snapshot, workflow, [correction]);
+  const replay = applyRuntimeEvents(corrected.snapshot, workflow, [correction]);
+  const conflict = applyRuntimeEvents(corrected.snapshot, workflow, [{
+    ...correction,
+    actions: [{ ...correction.actions[0], reason: "replace_child" }],
+  }]);
+
+  assert.match(String(corrected.snapshot.runtime_context_json.stage_sessions?.implementation.correction_fingerprint), /^[a-f0-9]{64}$/);
+  assert.equal(replay.history.length, 0);
+  assert.equal(replay.operatorMessages.length, 0);
+  assert.equal(conflict.history.length, 0);
+  assert.deepEqual(conflict.operatorMessages.map((message) => message.code), ["managed_stage_invalid_correction"]);
+});
+
 test("managed stage events survive a real SQLite close and reopen atomically", () => {
   const directory = mkdtempSync(join(tmpdir(), "northstar-managed-events-"));
   const dbPath = join(directory, "control-plane.sqlite3");

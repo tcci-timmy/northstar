@@ -234,6 +234,7 @@ export interface ManagedStageSession {
   decision_fingerprint?: string;
   decision_round: number;
   correction_round: number;
+  correction_fingerprint?: string;
   verification_round?: number;
   task_ids: string[];
   last_assessment_id?: string;
