@@ -1,17 +1,19 @@
 import type { IssueSnapshot } from "../types/control-plane.ts";
-import type {
-  ManagedAgentRun,
-  ManagedCapabilitySnapshot,
-  ManagedRunTelemetry,
-  ManagedStageSession,
-  ManagedTask,
-  RootCorrectionAction,
-  RootDecision,
-  TaskResult,
+import {
+  managedHostCapabilityNames,
+  type ManagedAgentRun,
+  type ManagedCapabilitySnapshot,
+  type ManagedRunTelemetry,
+  type ManagedStageSession,
+  type ManagedTask,
+  type RootCorrectionAction,
+  type RootDecision,
+  type TaskResult,
 } from "../types/managed-agent.ts";
 import type { WorkflowDefinition } from "../types/workflow.ts";
 import { validateArtifactPayload } from "./artifacts.ts";
 import { readyManagedTaskIds, validateManagedTaskDag, validateParallelWriteScopes } from "./managed-stage-policy.ts";
+import { redactSecrets } from "./redaction.ts";
 
 export type ManagedStageRuntimeEvent =
   | {
@@ -217,6 +219,13 @@ function recordRootDecision(context: ManagedStageEventContext, event: Extract<Ma
     reject(context, "managed_stage_identity_mismatch", "Managed decision does not match the active issue, stage, or revision.");
     return;
   }
+  if (isExactDecisionReplay(session, event.decision)) {
+    return;
+  }
+  if (!isNextDecision(session, event.decision)) {
+    reject(context, "managed_stage_invalid_decision", "Managed decision id and round must advance together.");
+    return;
+  }
   try {
     validateArtifactPayload({ ...event.decision, workflow_digest: event.workflow_digest, root_role_digest: event.root_role_digest }, context.workflow);
   } catch {
@@ -225,6 +234,7 @@ function recordRootDecision(context: ManagedStageEventContext, event: Extract<Ma
   }
   if (event.decision.kind !== "delegate") {
     context.appendHistory(event.type, compact(event, ["stage_session_id", "workflow_digest", "root_role_digest"]));
+    session.decision_id = event.decision.decision_id;
     session.decision_round = event.decision.decision_round;
     session.status = event.decision.kind === "pass" ? "assessing" : event.decision.kind === "blocked" ? "blocked" : "waiting_children";
     return;
@@ -266,7 +276,7 @@ function recordRootDecision(context: ManagedStageEventContext, event: Extract<Ma
     };
   }
   try {
-    validateManagedTaskDag(tasks);
+    validateManagedTaskDag(tasks, role.delegation);
     validateParallelWriteScopes(Object.values(tasks));
   } catch {
     reject(context, "managed_stage_invalid_decision", "Managed task graph violates its delegation policy.");
@@ -283,6 +293,7 @@ function recordRootDecision(context: ManagedStageEventContext, event: Extract<Ma
   });
   context.snapshot.runtime_context_json.managed_tasks = { ...context.snapshot.runtime_context_json.managed_tasks, ...tasks };
   session.task_ids = Object.keys(tasks).sort();
+  session.decision_id = event.decision.decision_id;
   session.decision_round = event.decision.decision_round;
   session.status = "waiting_children";
 }
@@ -335,11 +346,20 @@ function observeChild(context: ManagedStageEventContext, event: Extract<ManagedS
     reject(context, "managed_stage_identity_mismatch", "Managed child observation does not match a run.");
     return;
   }
+  let telemetry: ManagedRunTelemetry | undefined;
+  let capabilityReport: ManagedCapabilitySnapshot | undefined;
+  try {
+    telemetry = normalizeTelemetry(event.telemetry);
+    capabilityReport = normalizeCapabilitySnapshot(event.capability_report);
+  } catch {
+    reject(context, "managed_stage_invalid_observation", "Managed child observation contains untrusted persistence data.");
+    return;
+  }
   context.appendHistory(event.type, compact(event, ["run_id", "status"]));
   run.status = event.status;
   run.last_observed_at = event.at;
-  if (event.telemetry) run.telemetry = event.telemetry;
-  if (event.capability_report) run.capability_report = event.capability_report;
+  if (telemetry) run.telemetry = telemetry;
+  if (capabilityReport) run.capability_report = capabilityReport;
   const task = context.snapshot.runtime_context_json.managed_tasks?.[run.task_id];
   if (task && event.status === "running") task.status = "running";
 }
@@ -375,7 +395,7 @@ function cancelManagedStage(context: ManagedStageEventContext, event: Extract<Ma
   const session = sessionForId(context, event.stage_session_id);
   const task = event.task_id ? context.snapshot.runtime_context_json.managed_tasks?.[event.task_id] : undefined;
   const run = event.run_id ? context.snapshot.runtime_context_json.agent_runs?.[event.run_id] : undefined;
-  if (!session || (event.task_id !== undefined && !task) || (event.run_id !== undefined && !run) || (task && task.stage_session_id !== session.stage_session_id) || (run && run.stage_session_id !== session.stage_session_id)) {
+  if (!session || !matchesActiveRoot(session, event) || (event.task_id !== undefined && !task) || (event.run_id !== undefined && !run) || (task && task.stage_session_id !== session.stage_session_id) || (run && run.stage_session_id !== session.stage_session_id)) {
     reject(context, "managed_stage_identity_mismatch", "Managed cancellation does not belong to the stage session.");
     return;
   }
@@ -457,6 +477,14 @@ function sameDecisionIdentity(snapshot: IssueSnapshot, session: ManagedStageSess
   return decision.stage === session.stage && decision.stage_session_id === session.stage_session_id && decision.issue_number === issueNumber(snapshot);
 }
 
+function isExactDecisionReplay(session: ManagedStageSession, decision: RootDecision): boolean {
+  return session.decision_id === decision.decision_id && session.decision_round === decision.decision_round;
+}
+
+function isNextDecision(session: ManagedStageSession, decision: RootDecision): boolean {
+  return decision.decision_round === session.decision_round + 1 && session.decision_id !== decision.decision_id;
+}
+
 function sameTaskResultIdentity(snapshot: IssueSnapshot, run: ManagedAgentRun, task: ManagedTask, result: TaskResult): boolean {
   return result.issue_number === issueNumber(snapshot) && result.stage === task.stage && result.stage_session_id === task.stage_session_id && result.task_id === task.task_id && result.run_id === run.run_id && result.profile === task.profile;
 }
@@ -495,6 +523,92 @@ function positiveGeneration(value: unknown): value is number {
 
 function positiveInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value > 0;
+}
+
+function normalizeTelemetry(value: unknown): ManagedRunTelemetry | undefined {
+  if (value === undefined) return undefined;
+  rejectUnsafeObservationValue(value);
+  const record = recordWithOnly(value, ["duration_ms", "error_count", "token_usage", "cost"]);
+  const telemetry: ManagedRunTelemetry = {};
+  if (record.duration_ms !== undefined) telemetry.duration_ms = nonnegativeFinite(record.duration_ms);
+  if (record.error_count !== undefined) telemetry.error_count = nonnegativeFinite(record.error_count);
+  if (record.token_usage !== undefined) {
+    const usage = recordWithOnly(record.token_usage, ["input", "output", "cache_read", "cache_write", "total"]);
+    const normalized: NonNullable<ManagedRunTelemetry["token_usage"]> = {};
+    for (const key of ["input", "output", "cache_read", "cache_write", "total"] as const) {
+      if (usage[key] !== undefined) normalized[key] = nonnegativeFinite(usage[key]);
+    }
+    telemetry.token_usage = normalized;
+  }
+  if (record.cost !== undefined) {
+    const cost = recordWithOnly(record.cost, ["estimated_usd", "known"]);
+    const normalized: NonNullable<ManagedRunTelemetry["cost"]> = {};
+    if (cost.estimated_usd !== undefined) normalized.estimated_usd = nonnegativeFinite(cost.estimated_usd);
+    if (cost.known !== undefined) {
+      if (typeof cost.known !== "boolean") throw new Error("invalid cost known flag");
+      normalized.known = cost.known;
+    }
+    telemetry.cost = normalized;
+  }
+  return telemetry;
+}
+
+function normalizeCapabilitySnapshot(value: unknown): ManagedCapabilitySnapshot | undefined {
+  if (value === undefined) return undefined;
+  rejectUnsafeObservationValue(value);
+  const record = recordWithOnly(value, ["host", "capabilities", "observed_at"]);
+  if (record.host !== "pi") throw new Error("invalid managed capability host");
+  if (!Array.isArray(record.capabilities) || record.capabilities.length > managedHostCapabilityNames.length) {
+    throw new Error("invalid managed capabilities");
+  }
+  const knownCapabilities = new Set<string>(managedHostCapabilityNames);
+  const capabilities = record.capabilities.map((capability) => {
+    if (typeof capability !== "string" || !knownCapabilities.has(capability)) throw new Error("unknown managed capability");
+    return capability;
+  });
+  if (new Set(capabilities).size !== capabilities.length || typeof record.observed_at !== "string" || record.observed_at.length > 100 || Number.isNaN(Date.parse(record.observed_at))) {
+    throw new Error("invalid managed capability snapshot");
+  }
+  return { host: "pi", capabilities, observed_at: record.observed_at };
+}
+
+function recordWithOnly(value: unknown, allowedKeys: string[]): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("invalid observation object");
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length > allowedKeys.length || keys.some((key) => !allowedKeys.includes(key))) throw new Error("unknown observation field");
+  return record;
+}
+
+function nonnegativeFinite(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error("invalid observation number");
+  return value;
+}
+
+function rejectUnsafeObservationValue(value: unknown): void {
+  if (typeof value === "string") {
+    if (value.length > 5_000 || redactSecrets(value) !== value) throw new Error("unsafe observation string");
+    return;
+  }
+  if (Array.isArray(value)) {
+    if (value.length > 32) throw new Error("oversized observation array");
+    value.forEach(rejectUnsafeObservationValue);
+    return;
+  }
+  if (typeof value !== "object" || value === null) return;
+  const forbiddenKeys = new Set([
+    "log", "raw_log", "raw_transcript", "transcript", "raw_browser_trace", "terminal_log", "full_log",
+    "raw_yaml", "raw_yml", "yaml", "yml", "profile", "raw_profile", "profile_yaml", "workflow_yaml", "raw_profile_yaml",
+    "prompt", "prompt_template", "raw_prompt", "system_prompt", "user_prompt",
+    "token", "access_token", "refresh_token",
+  ]);
+  for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+    const normalizedKey = key.toLowerCase();
+    if (forbiddenKeys.has(normalizedKey) || /secret|password|authorization|api[_-]?key|access[_-]?key/.test(normalizedKey)) {
+      throw new Error("unsafe observation key");
+    }
+    rejectUnsafeObservationValue(nested);
+  }
 }
 
 function reject(context: ManagedStageEventContext, code: string, message: string): void {

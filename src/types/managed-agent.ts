@@ -230,6 +230,7 @@ export interface ManagedStageSession {
   root_role_digest: string;
   status: ManagedStageSessionStatus;
   generation: number;
+  decision_id?: string;
   decision_round: number;
   correction_round: number;
   verification_round?: number;

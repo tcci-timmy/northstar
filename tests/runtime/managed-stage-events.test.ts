@@ -67,6 +67,7 @@ test("managed stage events persist revision-pinned roots, tasks, and runs", () =
     root_role_digest: rootRoleDigest,
     status: "waiting_children",
     generation: 1,
+    decision_id: "decision:implementation:1",
     decision_round: 1,
     correction_round: 0,
     task_ids: ["diagnose"],
@@ -167,6 +168,68 @@ test("stale roots cannot submit decisions or stage barriers after replacement", 
   ]);
 });
 
+test("stale roots cannot cancel task or run state after replacement", () => {
+  const started = applyRuntimeEvents(snapshot(), workflow, managedEvents(), managedRuntimeOptions);
+  const replaced = applyRuntimeEvents(started.snapshot, workflow, [{
+    type: "managed_stage_root_replaced",
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    replacement_root_session_id: "pi-root-2",
+    replacement_session_file: "/sessions/root-2.jsonl",
+    replacement_root_generation: 2,
+    reason: "context replacement",
+    at: now,
+  }]);
+  const stale = applyRuntimeEvents(replaced.snapshot, workflow, [{
+    type: "managed_stage_cancelled",
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    task_id: "diagnose",
+    run_id: "run:diagnose:1",
+    at: now,
+  }]);
+
+  assert.equal(stale.snapshot.runtime_context_json.managed_tasks?.diagnose.status, "result_received");
+  assert.equal(stale.snapshot.runtime_context_json.agent_runs?.["run:diagnose:1"].status, "succeeded");
+  assert.equal(stale.snapshot.runtime_context_json.stage_sessions?.implementation.status, "running_root_turn");
+  assert.equal(stale.history.length, 0);
+  assert.deepEqual(stale.operatorMessages.map((message) => message.code), ["managed_stage_identity_mismatch"]);
+});
+
+test("managed root decision exact replays preserve in-flight task state", () => {
+  const events = managedEvents();
+  const started = applyRuntimeEvents(snapshot(), workflow, events.slice(0, 5), managedRuntimeOptions);
+  const replay = applyRuntimeEvents(started.snapshot, workflow, [events[1]], managedRuntimeOptions);
+
+  assert.equal(replay.snapshot.runtime_context_json.stage_sessions?.implementation.decision_id, "decision:implementation:1");
+  assert.equal(replay.snapshot.runtime_context_json.managed_tasks?.diagnose.status, "running");
+  assert.equal(replay.snapshot.runtime_context_json.agent_runs?.["run:diagnose:1"].status, "running");
+  assert.equal(replay.history.length, 0);
+  assert.equal(replay.operatorMessages.length, 0);
+});
+
+test("managed root decisions reject conflicting and non-monotonic identities", () => {
+  const events = managedEvents();
+  const started = applyRuntimeEvents(snapshot(), workflow, events.slice(0, 5), managedRuntimeOptions);
+  const rejected = applyRuntimeEvents(started.snapshot, workflow, [{
+    ...events[1],
+    decision: rootDecisionWithIdentity("decision:conflict", 1),
+  }, {
+    ...events[1],
+    decision: rootDecisionWithIdentity("decision:old", 0),
+  }], managedRuntimeOptions);
+
+  assert.equal(rejected.snapshot.runtime_context_json.managed_tasks?.diagnose.status, "running");
+  assert.equal(rejected.snapshot.runtime_context_json.stage_sessions?.implementation.decision_id, "decision:implementation:1");
+  assert.equal(rejected.history.length, 0);
+  assert.deepEqual(rejected.operatorMessages.map((message) => message.code), [
+    "managed_stage_invalid_decision",
+    "managed_stage_invalid_decision",
+  ]);
+});
+
 test("managed decisions reject unrecognized profile digest keys", () => {
   const created = applyRuntimeEvents(snapshot(), workflow, [managedEvents()[0]]);
   const result = applyRuntimeEvents(created.snapshot, workflow, [{
@@ -222,6 +285,86 @@ test("managed decisions reject a missing runtime child timeout limit", () => {
 
   assert.equal(result.snapshot.runtime_context_json.managed_tasks, undefined);
   assert.deepEqual(result.operatorMessages.map((message) => message.code), ["managed_stage_invalid_decision"]);
+});
+
+test("managed observations persist only normalized telemetry and capability snapshots", () => {
+  const spawned = applyRuntimeEvents(snapshot(), workflow, managedEvents().slice(0, 4), managedRuntimeOptions);
+  const observed = applyRuntimeEvents(spawned.snapshot, workflow, [{
+    type: "managed_child_observed",
+    run_id: "run:diagnose:1",
+    status: "running",
+    telemetry: {
+      duration_ms: 125,
+      error_count: 0,
+      token_usage: { input: 10, output: 20, total: 30 },
+      cost: { estimated_usd: 0.04, known: true },
+    },
+    capability_report: {
+      host: "pi",
+      capabilities: ["durable_session", "resume_session"],
+      observed_at: now,
+    },
+    at: now,
+  }]);
+
+  assert.deepEqual(observed.snapshot.runtime_context_json.agent_runs?.["run:diagnose:1"].telemetry, {
+    duration_ms: 125,
+    error_count: 0,
+    token_usage: { input: 10, output: 20, total: 30 },
+    cost: { estimated_usd: 0.04, known: true },
+  });
+  assert.deepEqual(observed.snapshot.runtime_context_json.agent_runs?.["run:diagnose:1"].capability_report, {
+    host: "pi",
+    capabilities: ["durable_session", "resume_session"],
+    observed_at: now,
+  });
+});
+
+test("managed observations reject nested raw log material without persisting it", () => {
+  const spawned = applyRuntimeEvents(snapshot(), workflow, managedEvents().slice(0, 4), managedRuntimeOptions);
+  const rejected = applyRuntimeEvents(spawned.snapshot, workflow, [{
+    type: "managed_child_observed",
+    run_id: "run:diagnose:1",
+    status: "running",
+    telemetry: {
+      duration_ms: 10,
+      token_usage: { input: 1, nested: { log: "do not persist" } },
+    } as never,
+    at: now,
+  }]);
+
+  assert.equal(rejected.snapshot.runtime_context_json.agent_runs?.["run:diagnose:1"].status, "queued");
+  assert.equal(rejected.snapshot.runtime_context_json.agent_runs?.["run:diagnose:1"].telemetry, undefined);
+  assert.equal(rejected.history.length, 0);
+  assert.deepEqual(rejected.operatorMessages.map((message) => message.code), ["managed_stage_invalid_observation"]);
+});
+
+test("managed decisions enforce the selected delegation depth policy", () => {
+  const zeroDepthWorkflow = structuredClone(workflow);
+  zeroDepthWorkflow.roles.implementation_root.delegation!.max_depth = 0;
+  const zeroDepth = applyRuntimeEvents(snapshot(), zeroDepthWorkflow, [managedEvents()[0], {
+    ...managedEvents()[1],
+    decision: rootDecisionWithTasks([
+      delegatedTask("root", []),
+      delegatedTask("child", ["root"]),
+    ]),
+  }], managedRuntimeOptions);
+
+  const depthTwoWorkflow = structuredClone(workflow);
+  depthTwoWorkflow.roles.implementation_root.delegation!.max_depth = 2;
+  const depthTwo = applyRuntimeEvents(snapshot(), depthTwoWorkflow, [managedEvents()[0], {
+    ...managedEvents()[1],
+    decision: rootDecisionWithTasks([
+      delegatedTask("root", []),
+      delegatedTask("child", ["root"]),
+      delegatedTask("grandchild", ["child"]),
+    ]),
+  }], managedRuntimeOptions);
+
+  assert.equal(zeroDepth.snapshot.runtime_context_json.managed_tasks, undefined);
+  assert.deepEqual(zeroDepth.operatorMessages.map((message) => message.code), ["managed_stage_invalid_decision"]);
+  assert.equal(depthTwo.snapshot.runtime_context_json.managed_tasks?.grandchild.depends_on[0], "child");
+  assert.equal(depthTwo.operatorMessages.length, 0);
 });
 
 test("managed root and task artifacts validate their identities without raw profile material", () => {
@@ -395,6 +538,28 @@ function rootDecisionWithTimeout(timeoutSeconds: number) {
   const decision = rootDecision();
   decision.tasks[0].timeout_seconds = timeoutSeconds;
   return decision;
+}
+
+function rootDecisionWithIdentity(decisionId: string, decisionRound: number) {
+  const decision = rootDecision();
+  decision.decision_id = decisionId;
+  decision.decision_round = decisionRound;
+  return decision;
+}
+
+function rootDecisionWithTasks(tasks: ReturnType<typeof rootDecision>["tasks"]) {
+  const decision = rootDecision();
+  decision.tasks = tasks;
+  return decision;
+}
+
+function delegatedTask(taskId: string, dependsOn: string[]) {
+  return {
+    ...rootDecision().tasks[0],
+    task_id: taskId,
+    title: taskId,
+    depends_on: dependsOn,
+  };
 }
 
 function taskResultArtifact() {
