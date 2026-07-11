@@ -55,7 +55,11 @@ export interface NormalizedArtifact {
   payload: Record<string, unknown>;
 }
 
-const rawLogFields = new Set(["raw_transcript", "raw_browser_trace", "terminal_log", "full_log", "raw_yaml", "prompt", "prompt_template", "transcript"]);
+const rawLogFields = new Set([
+  "log", "raw_log", "raw_transcript", "transcript", "raw_browser_trace", "terminal_log", "full_log",
+  "raw_yaml", "raw_yml", "yaml", "yml", "profile_yaml", "workflow_yaml", "raw_profile_yaml",
+  "prompt", "prompt_template", "raw_prompt", "system_prompt", "user_prompt",
+]);
 const allowedKinds = new Set([
   "worker_result",
   "evidence_packet",

@@ -19,6 +19,7 @@ export type ManagedStageRuntimeEvent =
       stage: string;
       stage_session_id: string;
       root_session_id: string;
+      root_generation: number;
       session_file: string;
       workflow_id: string;
       workflow_version: string;
@@ -26,12 +27,24 @@ export type ManagedStageRuntimeEvent =
       root_role_digest: string;
       at: string;
     }
-  | { type: "managed_stage_root_resumed"; stage_session_id: string; root_session_id: string; at: string }
-  | { type: "managed_stage_root_suspended"; stage_session_id: string; root_session_status: "resumable" | "missing" | "corrupt" | "unknown"; at: string }
-  | { type: "managed_stage_root_replaced"; stage_session_id: string; root_session_id: string; session_file: string; reason: string; at: string }
+  | { type: "managed_stage_root_resumed"; stage_session_id: string; root_session_id: string; root_generation: number; at: string }
+  | { type: "managed_stage_root_suspended"; stage_session_id: string; root_session_id: string; root_generation: number; root_session_status: "resumable" | "missing" | "corrupt" | "unknown"; at: string }
+  | {
+      type: "managed_stage_root_replaced";
+      stage_session_id: string;
+      root_session_id: string;
+      root_generation: number;
+      replacement_root_session_id: string;
+      replacement_session_file: string;
+      replacement_root_generation: number;
+      reason: string;
+      at: string;
+    }
   | {
       type: "managed_root_decision";
       stage_session_id: string;
+      root_session_id: string;
+      root_generation: number;
       workflow_digest: string;
       root_role_digest: string;
       profile_digests: Record<string, string>;
@@ -59,11 +72,11 @@ export type ManagedStageRuntimeEvent =
       at: string;
     }
   | { type: "managed_child_result"; run_id: string; task_id: string; artifact_id: string; result: TaskResult; at: string }
-  | { type: "managed_root_assessed"; stage_session_id: string; assessment_id: string; at: string }
-  | { type: "managed_root_corrected"; stage_session_id: string; actions: RootCorrectionAction[]; at: string }
-  | { type: "managed_stage_barrier"; stage_session_id: string; blockers: string[]; at: string }
-  | { type: "managed_stage_cancelled"; stage_session_id: string; task_id?: string; run_id?: string; at: string }
-  | { type: "managed_stage_reconciled"; stage_session_id: string; root_session_status: "resumable" | "missing" | "corrupt" | "unknown"; at: string };
+  | { type: "managed_root_assessed"; stage_session_id: string; root_session_id: string; root_generation: number; assessment_id: string; at: string }
+  | { type: "managed_root_corrected"; stage_session_id: string; root_session_id: string; root_generation: number; actions: RootCorrectionAction[]; at: string }
+  | { type: "managed_stage_barrier"; stage_session_id: string; root_session_id: string; root_generation: number; blockers: string[]; at: string }
+  | { type: "managed_stage_cancelled"; stage_session_id: string; root_session_id: string; root_generation: number; task_id?: string; run_id?: string; at: string }
+  | { type: "managed_stage_reconciled"; stage_session_id: string; root_session_id: string; root_generation: number; root_session_status: "resumable" | "missing" | "corrupt" | "unknown"; at: string };
 
 export interface ManagedStageEventContext {
   snapshot: IssueSnapshot;
@@ -79,7 +92,6 @@ export function applyManagedStageEvent(context: ManagedStageEventContext, event:
       return;
     case "managed_stage_root_resumed":
       updateRoot(context, event.stage_session_id, event, (session) => {
-        if (session.root_session_id !== event.root_session_id) return "managed_stage_identity_mismatch";
         session.status = "running_root_turn";
         session.resume_requested = true;
         context.snapshot.current_session_id = session.root_session_id;
@@ -93,13 +105,16 @@ export function applyManagedStageEvent(context: ManagedStageEventContext, event:
       return;
     case "managed_stage_root_replaced":
       updateRoot(context, event.stage_session_id, event, (session) => {
+        if (!positiveGeneration(event.replacement_root_generation) || event.replacement_root_generation !== session.generation + 1) {
+          return "managed_stage_identity_mismatch";
+        }
         session.replaced_session_id = session.root_session_id;
-        session.root_session_id = event.root_session_id;
-        session.root_session_file = event.session_file;
+        session.root_session_id = event.replacement_root_session_id;
+        session.root_session_file = event.replacement_session_file;
         session.replacement_reason = event.reason;
         session.status = "running_root_turn";
-        session.generation += 1;
-        context.snapshot.current_session_id = event.root_session_id;
+        session.generation = event.replacement_root_generation;
+        context.snapshot.current_session_id = event.replacement_root_session_id;
       });
       return;
     case "managed_root_decision":
@@ -158,7 +173,7 @@ export function applyManagedStageEvent(context: ManagedStageEventContext, event:
 function createRoot(context: ManagedStageEventContext, event: Extract<ManagedStageRuntimeEvent, { type: "managed_stage_root_created" }>): void {
   const stage = context.workflow.stages[event.stage];
   const role = stage && context.workflow.roles[stage.role];
-  if (!stage || !role || role.run_mode !== "managed_root" || !matchesIssue(context.snapshot, event.stage_session_id)) {
+  if (!stage || !role || role.run_mode !== "managed_root" || context.snapshot.runtime_context_json.stage_cursor !== event.stage || !matchesIssue(context.snapshot, event.stage_session_id) || !positiveGeneration(event.root_generation)) {
     reject(context, "managed_stage_identity_mismatch", "Managed root does not belong to this issue stage.");
     return;
   }
@@ -167,11 +182,14 @@ function createRoot(context: ManagedStageEventContext, event: Extract<ManagedSta
     return;
   }
   const existing = context.snapshot.runtime_context_json.stage_sessions?.[event.stage];
-  if (existing && existing.stage_session_id !== event.stage_session_id) {
+  if (existing && sameRootCreate(existing, event)) {
+    return;
+  }
+  if (existing) {
     reject(context, "managed_stage_identity_mismatch", "Stage already belongs to a different managed session.");
     return;
   }
-  context.appendHistory(event.type, compact(event, ["stage", "stage_session_id", "root_session_id", "workflow_id", "workflow_version", "workflow_digest", "root_role_digest"]));
+  context.appendHistory(event.type, compact(event, ["stage", "stage_session_id", "root_session_id", "root_generation", "workflow_id", "workflow_version", "workflow_digest", "root_role_digest"]));
   const session: ManagedStageSession = {
     stage_session_id: event.stage_session_id,
     stage: event.stage,
@@ -183,7 +201,7 @@ function createRoot(context: ManagedStageEventContext, event: Extract<ManagedSta
     workflow_digest: event.workflow_digest,
     root_role_digest: event.root_role_digest,
     status: "running_root_turn",
-    generation: existing?.generation ?? 1,
+    generation: event.root_generation,
     decision_round: 0,
     correction_round: 0,
     task_ids: [],
@@ -194,15 +212,12 @@ function createRoot(context: ManagedStageEventContext, event: Extract<ManagedSta
 
 function recordRootDecision(context: ManagedStageEventContext, event: Extract<ManagedStageRuntimeEvent, { type: "managed_root_decision" }>): void {
   const session = sessionForId(context, event.stage_session_id);
-  if (!session || !sameRootRevision(session, event.workflow_digest, event.root_role_digest) || !sameDecisionIdentity(context.snapshot, session, event.decision)) {
+  if (!session || !matchesActiveRoot(session, event) || !sameRootRevision(session, event.workflow_digest, event.root_role_digest) || !sameDecisionIdentity(context.snapshot, session, event.decision)) {
     reject(context, "managed_stage_identity_mismatch", "Managed decision does not match the active issue, stage, or revision.");
     return;
   }
   try {
     validateArtifactPayload({ ...event.decision, workflow_digest: event.workflow_digest, root_role_digest: event.root_role_digest }, context.workflow);
-    for (const value of Object.values(event.profile_digests)) {
-      if (!digest(value)) throw new Error("invalid profile digest");
-    }
   } catch {
     reject(context, "managed_stage_invalid_decision", "Managed root decision failed validation.");
     return;
@@ -219,10 +234,15 @@ function recordRootDecision(context: ManagedStageEventContext, event: Extract<Ma
     reject(context, "managed_stage_invalid_decision", "Managed decision exceeds delegation policy.");
     return;
   }
+  const profileDigests = validatedProfileDigests(event.profile_digests, event.decision.tasks, profiles);
+  if (!profileDigests) {
+    reject(context, "managed_stage_invalid_decision", "Managed task profile digests do not exactly match delegated task profiles.");
+    return;
+  }
   const tasks: Record<string, ManagedTask> = {};
   for (const definition of event.decision.tasks) {
     const profile = profiles[definition.profile];
-    const profileDigest = event.profile_digests[definition.profile];
+    const profileDigest = profileDigests[definition.profile];
     if (!profile || !role.delegation.allowed_profiles.includes(definition.profile) || !digest(profileDigest)) {
       reject(context, "managed_stage_revision_mismatch", "Managed task profile or revision digest is not authorized.");
       return;
@@ -253,7 +273,7 @@ function recordRootDecision(context: ManagedStageEventContext, event: Extract<Ma
     task_ids: Object.keys(tasks).sort(),
     workflow_digest: event.workflow_digest,
     root_role_digest: event.root_role_digest,
-    profile_digests: event.profile_digests,
+    profile_digests: profileDigests,
   });
   context.snapshot.runtime_context_json.managed_tasks = { ...context.snapshot.runtime_context_json.managed_tasks, ...tasks };
   session.task_ids = Object.keys(tasks).sort();
@@ -362,11 +382,11 @@ function cancelManagedStage(context: ManagedStageEventContext, event: Extract<Ma
 function updateRoot(
   context: ManagedStageEventContext,
   stageSessionId: string,
-  event: ManagedStageRuntimeEvent,
+  event: Extract<ManagedStageRuntimeEvent, { root_session_id: string; root_generation: number }>,
   mutate: (session: ManagedStageSession) => string | undefined,
 ): void {
   const session = sessionForId(context, stageSessionId);
-  if (!session) {
+  if (!session || !matchesActiveRoot(session, event)) {
     reject(context, "managed_stage_identity_mismatch", "Managed stage session does not belong to this issue.");
     return;
   }
@@ -375,7 +395,7 @@ function updateRoot(
     reject(context, failure, "Managed stage event failed identity validation.");
     return;
   }
-  context.appendHistory(event.type, compact(event, ["stage_session_id", "root_session_id", "root_session_status", "assessment_id", "reason", "blockers"]));
+  context.appendHistory(event.type, compact(event, ["stage_session_id", "root_session_id", "root_generation", "root_session_status", "assessment_id", "reason", "blockers"]));
 }
 
 function sessionForId(context: ManagedStageEventContext, stageSessionId: string): ManagedStageSession | undefined {
@@ -384,6 +404,47 @@ function sessionForId(context: ManagedStageEventContext, stageSessionId: string)
 
 function sameRootRevision(session: ManagedStageSession, workflowDigest: string, rootRoleDigest: string): boolean {
   return session.workflow_digest === workflowDigest && session.root_role_digest === rootRoleDigest && digest(workflowDigest) && digest(rootRoleDigest);
+}
+
+function matchesActiveRoot(
+  session: ManagedStageSession,
+  event: { root_session_id: string; root_generation: number },
+): boolean {
+  return session.root_session_id === event.root_session_id && session.generation === event.root_generation && positiveGeneration(event.root_generation);
+}
+
+function sameRootCreate(
+  session: ManagedStageSession,
+  event: Extract<ManagedStageRuntimeEvent, { type: "managed_stage_root_created" }>,
+): boolean {
+  return session.stage_session_id === event.stage_session_id &&
+    session.root_session_id === event.root_session_id &&
+    session.root_session_file === event.session_file &&
+    session.generation === event.root_generation &&
+    session.workflow_id === event.workflow_id &&
+    session.workflow_version === event.workflow_version &&
+    session.workflow_digest === event.workflow_digest &&
+    session.root_role_digest === event.root_role_digest;
+}
+
+function validatedProfileDigests(
+  value: unknown,
+  definitions: Extract<RootDecision, { kind: "delegate" }>["tasks"],
+  profiles: NonNullable<WorkflowDefinition["agent_profiles"]>,
+): Record<string, string> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const entries = Object.entries(value);
+  if (entries.length > 100) return undefined;
+  const expectedProfiles = new Set(definitions.map((definition) => definition.profile));
+  if (entries.length !== expectedProfiles.size) return undefined;
+  const validated: Record<string, string> = {};
+  for (const [name, value] of entries) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(name) || !expectedProfiles.has(name) || !profiles[name] || !digest(value)) {
+      return undefined;
+    }
+    validated[name] = value;
+  }
+  return Object.keys(validated).length === expectedProfiles.size ? validated : undefined;
 }
 
 function sameDecisionIdentity(snapshot: IssueSnapshot, session: ManagedStageSession, decision: RootDecision): boolean {
@@ -420,6 +481,10 @@ function compact(event: Record<string, unknown>, keys: string[]): Record<string,
 
 function digest(value: unknown): value is string {
   return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+}
+
+function positiveGeneration(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0;
 }
 
 function reject(context: ManagedStageEventContext, code: string, message: string): void {

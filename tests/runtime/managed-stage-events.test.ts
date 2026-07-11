@@ -91,6 +91,8 @@ test("managed stage events reject cross-session and revision digest mismatches",
   const result = applyRuntimeEvents(started.snapshot, workflow, [{
     type: "managed_root_decision",
     stage_session_id: "stage:999:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
     workflow_digest: workflowDigest,
     root_role_digest: rootRoleDigest,
     profile_digests: { scout: scoutProfileDigest },
@@ -100,6 +102,78 @@ test("managed stage events reject cross-session and revision digest mismatches",
 
   assert.equal(result.snapshot.runtime_context_json.managed_tasks, undefined);
   assert.deepEqual(result.operatorMessages.map((message) => message.code), ["managed_stage_identity_mismatch"]);
+  assert.equal(result.history.length, 0);
+});
+
+test("managed roots can only be created for the active stage", () => {
+  const inactive = snapshot();
+  inactive.runtime_context_json.stage_cursor = "verification";
+  const result = applyRuntimeEvents(inactive, workflow, [managedEvents()[0]]);
+
+  assert.equal(result.snapshot.runtime_context_json.stage_sessions, undefined);
+  assert.deepEqual(result.operatorMessages.map((message) => message.code), ["managed_stage_identity_mismatch"]);
+  assert.equal(result.history.length, 0);
+});
+
+test("managed root creation is idempotent only for the exact root identity", () => {
+  const created = applyRuntimeEvents(snapshot(), workflow, [managedEvents()[0]]);
+  const replay = applyRuntimeEvents(created.snapshot, workflow, [managedEvents()[0]]);
+  const changed = applyRuntimeEvents(created.snapshot, workflow, [{
+    ...managedEvents()[0],
+    root_session_id: "pi-other-root",
+  }]);
+
+  assert.deepEqual(replay.snapshot, created.snapshot);
+  assert.equal(replay.history.length, 0);
+  assert.equal(changed.snapshot.runtime_context_json.stage_sessions?.implementation.root_session_id, "pi-root");
+  assert.deepEqual(changed.operatorMessages.map((message) => message.code), ["managed_stage_identity_mismatch"]);
+  assert.equal(changed.history.length, 0);
+});
+
+test("stale roots cannot submit decisions or stage barriers after replacement", () => {
+  const created = applyRuntimeEvents(snapshot(), workflow, [managedEvents()[0]]);
+  const replaced = applyRuntimeEvents(created.snapshot, workflow, [{
+    type: "managed_stage_root_replaced",
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    replacement_root_session_id: "pi-root-2",
+    replacement_session_file: "/sessions/root-2.jsonl",
+    replacement_root_generation: 2,
+    reason: "context replacement",
+    at: now,
+  }]);
+  const stale = applyRuntimeEvents(replaced.snapshot, workflow, [
+    managedEvents()[1],
+    {
+      type: "managed_stage_barrier",
+      stage_session_id: "stage:123:implementation:1",
+      root_session_id: "pi-root",
+      root_generation: 1,
+      blockers: ["stale"],
+      at: now,
+    },
+  ]);
+
+  assert.equal(replaced.snapshot.runtime_context_json.stage_sessions?.implementation.root_session_id, "pi-root-2");
+  assert.equal(replaced.snapshot.runtime_context_json.stage_sessions?.implementation.generation, 2);
+  assert.equal(stale.snapshot.runtime_context_json.managed_tasks, undefined);
+  assert.equal(stale.snapshot.runtime_context_json.stage_sessions?.implementation.barrier_blockers, undefined);
+  assert.deepEqual(stale.operatorMessages.map((message) => message.code), [
+    "managed_stage_identity_mismatch",
+    "managed_stage_identity_mismatch",
+  ]);
+});
+
+test("managed decisions reject unrecognized profile digest keys", () => {
+  const created = applyRuntimeEvents(snapshot(), workflow, [managedEvents()[0]]);
+  const result = applyRuntimeEvents(created.snapshot, workflow, [{
+    ...managedEvents()[1],
+    profile_digests: { scout: scoutProfileDigest, unknown: "d".repeat(64) },
+  }]);
+
+  assert.equal(result.snapshot.runtime_context_json.managed_tasks, undefined);
+  assert.deepEqual(result.operatorMessages.map((message) => message.code), ["managed_stage_invalid_decision"]);
   assert.equal(result.history.length, 0);
 });
 
@@ -126,6 +200,10 @@ test("managed root and task artifacts validate their identities without raw prof
     ...taskResultArtifact(),
     command_metadata: { raw_yaml: "profile: do-not-persist" },
   }, workflow), /ARTIFACT_RAW_LOG_REJECTED/);
+  assert.throws(() => validateArtifactPayload({
+    ...taskResultArtifact(),
+    command_metadata: { log: "do not persist" },
+  }, workflow), /ARTIFACT_RAW_LOG_REJECTED/);
 });
 
 test("managed stage events reject cancellation for a task outside the stage session", () => {
@@ -133,6 +211,8 @@ test("managed stage events reject cancellation for a task outside the stage sess
   const result = applyRuntimeEvents(started.snapshot, workflow, [{
     type: "managed_stage_cancelled",
     stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
     task_id: "other-task",
     at: now,
   }]);
@@ -190,6 +270,7 @@ function managedEvents() {
       stage: "implementation",
       stage_session_id: "stage:123:implementation:1",
       root_session_id: "pi-root",
+      root_generation: 1,
       session_file: "/sessions/root.jsonl",
       workflow_id: "issue_to_pr_release",
       workflow_version: "3.0",
@@ -200,6 +281,8 @@ function managedEvents() {
     {
       type: "managed_root_decision" as const,
       stage_session_id: "stage:123:implementation:1",
+      root_session_id: "pi-root",
+      root_generation: 1,
       workflow_digest: workflowDigest,
       root_role_digest: rootRoleDigest,
       profile_digests: { scout: scoutProfileDigest },
