@@ -103,7 +103,9 @@ export function validateParallelWriteScopes(tasks: ManagedTask[]): void {
     }
     for (let rightIndex = leftIndex + 1; rightIndex < writers.length; rightIndex += 1) {
       const right = writers[rightIndex];
-      if (workspaceKey(left) !== workspaceKey(right)) continue;
+      const leftWorkspace = workspaceKey(left);
+      const rightWorkspace = workspaceKey(right);
+      if (leftWorkspace === undefined || rightWorkspace === undefined || leftWorkspace !== rightWorkspace) continue;
       for (const leftPath of left.write_scope) {
         for (const rightPath of right.write_scope) {
           if (pathsOverlap(leftPath, rightPath)) {
@@ -197,6 +199,9 @@ function passDecisionRejectionReasons(input: ManagedStageBarrierInput): string[]
   }
 
   const reasons: string[] = [];
+  if (decision.assessment.requirements.length === 0) {
+    reasons.push("ASSESSMENT_REQUIREMENTS_EMPTY");
+  }
   const reviewedTaskIds = new Set(decision.assessment.task_results_reviewed);
   for (const taskId of [...reviewedTaskIds].sort()) {
     const task = input.tasks[taskId];
@@ -208,11 +213,18 @@ function passDecisionRejectionReasons(input: ManagedStageBarrierInput): string[]
   }
   for (const requirement of decision.assessment.requirements) {
     if (requirement.status !== "pass") reasons.push(`REQUIREMENT_NOT_PASSED:${requirement.id}`);
+    if (requirement.evidence_refs.length === 0) reasons.push(`REQUIREMENT_EVIDENCE_EMPTY:${requirement.id}`);
     reasons.push(...unknownEvidence(requirement.evidence_refs, input.evidenceIds));
+  }
+  if (decision.stage_artifact.evidence_refs.length === 0) {
+    reasons.push("STAGE_ARTIFACT_EVIDENCE_EMPTY");
   }
   reasons.push(...unknownEvidence(decision.stage_artifact.evidence_refs, input.evidenceIds));
   if (decision.stage_artifact.artifact_kind !== expectedArtifactKind(decision.stage)) {
     reasons.push(`STAGE_ARTIFACT_KIND_MISMATCH:${decision.stage_artifact.artifact_kind}`);
+  }
+  if (stageArtifactTransition(decision) === "advance" && decision.assessment.recommendation !== "advance") {
+    reasons.push("ADVANCE_RECOMMENDATION_REQUIRED");
   }
   return [...new Set(reasons)];
 }
@@ -242,8 +254,10 @@ function unknownEvidence(evidenceRefs: string[], evidenceIds: ReadonlySet<string
     .map((evidenceId) => `UNKNOWN_EVIDENCE:${evidenceId}`);
 }
 
-function workspaceKey(task: ManagedTask): string {
-  return task.workspace_path ?? "<shared-workspace>";
+function workspaceKey(task: ManagedTask): string | undefined {
+  if (task.workspace_path !== undefined) return task.workspace_path;
+  if (task.workspace_mode === "isolated_worktree") return undefined;
+  return "<shared-workspace>";
 }
 
 function pathsOverlap(left: string, right: string): boolean {

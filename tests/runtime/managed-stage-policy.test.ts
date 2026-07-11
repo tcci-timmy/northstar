@@ -61,6 +61,22 @@ test("parallel writes allow the same path in isolated workspaces", () => {
   ]));
 });
 
+test("parallel writes treat missing isolated workspace paths as distinct", () => {
+  assert.doesNotThrow(() => validateParallelWriteScopes([
+    task("a", [], "ready", ["src/todo.ts"]),
+    task("b", [], "ready", ["src/todo.ts"]),
+  ]));
+});
+
+test("parallel writes keep missing non-isolated workspace paths shared", () => {
+  const a = task("a", [], "ready", ["src/todo.ts"]);
+  const b = task("b", [], "ready", ["src/todo.ts"]);
+  a.workspace_mode = "release_root";
+  b.workspace_mode = "release_root";
+
+  assert.throws(() => validateParallelWriteScopes([a, b]), /MANAGED_TASK_WRITE_SCOPE_CONFLICT/);
+});
+
 test("stage barrier waits for one running required child", () => {
   const result = evaluateManagedStageBarrier({
     tasks: { implement: task("implement", [], "accepted", [], undefined, "evidence:1") },
@@ -82,6 +98,57 @@ test("stage barrier rejects a pass with unresolved evidence", () => {
   assert.deepEqual(result, {
     status: "reject_root_decision",
     reasons: ["UNKNOWN_EVIDENCE:evidence:missing"],
+  });
+});
+
+test("stage barrier rejects a pass with no assessment requirements", () => {
+  const decision = passDecision();
+  decision.assessment.requirements = [];
+
+  const result = evaluateManagedStageBarrier({
+    tasks: { implement: task("implement", [], "accepted", [], undefined, "evidence:1") },
+    runs: {},
+    rootDecision: decision,
+    evidenceIds: new Set(["evidence:1"]),
+  });
+
+  assert.deepEqual(result, {
+    status: "reject_root_decision",
+    reasons: ["ASSESSMENT_REQUIREMENTS_EMPTY"],
+  });
+});
+
+test("stage barrier rejects a requirement with no evidence", () => {
+  const decision = passDecision();
+  decision.assessment.requirements[0].evidence_refs = [];
+
+  const result = evaluateManagedStageBarrier({
+    tasks: { implement: task("implement", [], "accepted", [], undefined, "evidence:1") },
+    runs: {},
+    rootDecision: decision,
+    evidenceIds: new Set(["evidence:1"]),
+  });
+
+  assert.deepEqual(result, {
+    status: "reject_root_decision",
+    reasons: ["REQUIREMENT_EVIDENCE_EMPTY:AC-1"],
+  });
+});
+
+test("stage barrier rejects a stage artifact with no evidence", () => {
+  const decision = passDecision();
+  decision.stage_artifact.evidence_refs = [];
+
+  const result = evaluateManagedStageBarrier({
+    tasks: { implement: task("implement", [], "accepted", [], undefined, "evidence:1") },
+    runs: {},
+    rootDecision: decision,
+    evidenceIds: new Set(["evidence:1"]),
+  });
+
+  assert.deepEqual(result, {
+    status: "reject_root_decision",
+    reasons: ["STAGE_ARTIFACT_EVIDENCE_EMPTY"],
   });
 });
 
@@ -130,6 +197,23 @@ test("a successful stage artifact advances after all required tasks are accepted
   });
 
   assert.deepEqual(result, { status: "accept_stage_artifact", transition: "advance" });
+});
+
+test("a successful stage artifact cannot advance with a retry recommendation", () => {
+  const decision = passDecision();
+  decision.assessment.recommendation = "retry";
+
+  const result = evaluateManagedStageBarrier({
+    tasks: { implement: task("implement", [], "accepted", [], undefined, "evidence:1") },
+    runs: {},
+    rootDecision: decision,
+    evidenceIds: new Set(["evidence:1"]),
+  });
+
+  assert.deepEqual(result, {
+    status: "reject_root_decision",
+    reasons: ["ADVANCE_RECOMMENDATION_REQUIRED"],
+  });
 });
 
 function task(
