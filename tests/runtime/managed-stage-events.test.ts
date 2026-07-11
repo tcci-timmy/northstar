@@ -55,7 +55,8 @@ test("managed stage events persist revision-pinned roots, tasks, and runs", () =
   );
 
   const context = result.snapshot.runtime_context_json;
-  assert.deepEqual(context.stage_sessions?.implementation, {
+  const { decision_fingerprint, ...session } = context.stage_sessions?.implementation ?? {};
+  assert.deepEqual(session, {
     stage_session_id: "stage:123:implementation:1",
     stage: "implementation",
     role_name: "implementation_root",
@@ -72,6 +73,7 @@ test("managed stage events persist revision-pinned roots, tasks, and runs", () =
     correction_round: 0,
     task_ids: ["diagnose"],
   });
+  assert.match(String(decision_fingerprint), /^[a-f0-9]{64}$/);
   assert.equal(context.managed_tasks?.diagnose.profile_digest, scoutProfileDigest);
   assert.equal(context.managed_tasks?.diagnose.status, "result_received");
   assert.equal(context.agent_runs?.["run:diagnose:1"].workflow_digest, workflowDigest);
@@ -384,6 +386,144 @@ test("managed root decision exact replays preserve in-flight task state", () => 
   assert.equal(replay.snapshot.runtime_context_json.agent_runs?.["run:diagnose:1"].status, "running");
   assert.equal(replay.history.length, 0);
   assert.equal(replay.operatorMessages.length, 0);
+});
+
+test("managed root decision replays require the accepted decision fingerprint", () => {
+  const events = managedEvents();
+  const started = applyRuntimeEvents(snapshot(), workflow, events.slice(0, 2), managedRuntimeOptions);
+  const changedBody = rootDecision();
+  changedBody.tasks[0].objective = "A different bounded objective";
+  const rejected = applyRuntimeEvents(started.snapshot, workflow, [{
+    ...events[1],
+    decision: changedBody,
+  }], managedRuntimeOptions);
+
+  assert.match(String(started.snapshot.runtime_context_json.stage_sessions?.implementation.decision_fingerprint), /^[a-f0-9]{64}$/);
+  assert.deepEqual(rejected.snapshot.runtime_context_json.managed_tasks, started.snapshot.runtime_context_json.managed_tasks);
+  assert.equal(rejected.history.length, 0);
+  assert.deepEqual(rejected.operatorMessages.map((message) => message.code), ["managed_stage_invalid_decision"]);
+});
+
+test("delegate task contracts reject extra or raw-shaped fields before persistence", () => {
+  for (const [field, value] of [
+    ["Profile", "raw-profile"],
+    ["Prompt", "do not persist"],
+    ["Raw_YAML", "profile: do-not-persist"],
+  ] as const) {
+    const decision = rootDecision();
+    Object.assign(decision.tasks[0], { [field]: value });
+    assert.throws(() => validateArtifactPayload(decision, workflow), /ARTIFACT_(RAW_LOG_REJECTED|FIELD_TYPE)/);
+  }
+
+  const result = applyRuntimeEvents(snapshot(), workflow, [managedEvents()[0], {
+    ...managedEvents()[1],
+    decision: {
+      ...rootDecision(),
+      tasks: [{
+        ...rootDecision().tasks[0],
+        untrusted_metadata: { nested: "must not persist" },
+      }],
+    } as never,
+  }], managedRuntimeOptions);
+
+  assert.equal(result.snapshot.runtime_context_json.managed_tasks, undefined);
+  assert.equal(result.history.length, 1);
+  assert.deepEqual(result.operatorMessages.map((message) => message.code), ["managed_stage_invalid_decision"]);
+});
+
+test("managed assessments persist only bounded durable identifiers", () => {
+  const created = applyRuntimeEvents(snapshot(), workflow, [managedEvents()[0]]);
+  const unsafe = applyRuntimeEvents(created.snapshot, workflow, [{
+    type: "managed_root_assessed",
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    assessment_id: "raw_prompt:do-not-persist",
+    at: now,
+  }]);
+  const accepted = applyRuntimeEvents(created.snapshot, workflow, [{
+    type: "managed_root_assessed",
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    assessment_id: "assessment:ready",
+    at: now,
+  }]);
+
+  assert.equal(unsafe.snapshot.runtime_context_json.stage_sessions?.implementation.last_assessment_id, undefined);
+  assert.equal(unsafe.history.length, 0);
+  assert.deepEqual(unsafe.operatorMessages.map((message) => message.code), ["managed_stage_invalid_durable_fields"]);
+  assert.equal(accepted.snapshot.runtime_context_json.stage_sessions?.implementation.last_assessment_id, "assessment:ready");
+  assert.equal(accepted.history[0]?.payload.assessment_id, "assessment:ready");
+});
+
+test("managed child transitions are current-session fenced and replay-safe", () => {
+  const events = managedEvents();
+  const planned = applyRuntimeEvents(snapshot(), workflow, events.slice(0, 2), managedRuntimeOptions);
+  const ready = applyRuntimeEvents(planned.snapshot, workflow, [events[2]], managedRuntimeOptions);
+  const readyReplay = applyRuntimeEvents(ready.snapshot, workflow, [events[2]], managedRuntimeOptions);
+  const spawned = applyRuntimeEvents(ready.snapshot, workflow, [events[3]], managedRuntimeOptions);
+  const spawnReplay = applyRuntimeEvents(spawned.snapshot, workflow, [events[3]], managedRuntimeOptions);
+  const spawnConflict = applyRuntimeEvents(spawned.snapshot, workflow, [{
+    ...events[3],
+    session_file: "/sessions/conflicting-child.jsonl",
+  }], managedRuntimeOptions);
+  const oldStage = structuredClone(spawned.snapshot);
+  oldStage.runtime_context_json.stage_cursor = "verification";
+  const delayed = applyRuntimeEvents(oldStage, workflow, [events[4], events[5]], managedRuntimeOptions);
+  const terminalRoot = structuredClone(spawned.snapshot);
+  terminalRoot.runtime_context_json.stage_sessions!.implementation.status = "completed";
+  const terminal = applyRuntimeEvents(terminalRoot, workflow, [events[4]], managedRuntimeOptions);
+
+  assert.equal(ready.snapshot.runtime_context_json.managed_tasks?.diagnose.status, "ready");
+  assert.equal(readyReplay.history.length, 0);
+  assert.equal(readyReplay.operatorMessages.length, 0);
+  assert.equal(spawnReplay.history.length, 0);
+  assert.equal(spawnReplay.operatorMessages.length, 0);
+  assert.deepEqual(spawnConflict.operatorMessages.map((message) => message.code), ["managed_stage_identity_mismatch"]);
+  assert.equal(spawnConflict.history.length, 0);
+  assert.equal(delayed.snapshot.runtime_context_json.agent_runs?.["run:diagnose:1"].status, "queued");
+  assert.equal(delayed.snapshot.runtime_context_json.managed_tasks?.diagnose.status, "queued");
+  assert.equal(delayed.history.length, 0);
+  assert.deepEqual(delayed.operatorMessages.map((message) => message.code), [
+    "managed_stage_identity_mismatch",
+    "managed_stage_identity_mismatch",
+  ]);
+  assert.equal(terminal.snapshot.runtime_context_json.agent_runs?.["run:diagnose:1"].status, "queued");
+  assert.equal(terminal.history.length, 0);
+  assert.deepEqual(terminal.operatorMessages.map((message) => message.code), ["managed_stage_identity_mismatch"]);
+});
+
+test("managed child execution survives suspension but rejects terminal revival and result conflicts", () => {
+  const events = managedEvents();
+  const spawned = applyRuntimeEvents(snapshot(), workflow, events.slice(0, 4), managedRuntimeOptions);
+  const suspended = applyRuntimeEvents(spawned.snapshot, workflow, [{
+    type: "managed_stage_root_suspended",
+    stage_session_id: "stage:123:implementation:1",
+    root_session_id: "pi-root",
+    root_generation: 1,
+    root_session_status: "resumable",
+    at: now,
+  }]);
+  const completed = applyRuntimeEvents(suspended.snapshot, workflow, [events[4], events[5]], managedRuntimeOptions);
+  const replay = applyRuntimeEvents(completed.snapshot, workflow, [events[5]], managedRuntimeOptions);
+  const rejected = applyRuntimeEvents(completed.snapshot, workflow, [events[4], {
+    ...events[5],
+    artifact_id: "artifact:diagnose:conflict",
+  }], managedRuntimeOptions);
+  const readyAfterTerminal = applyRuntimeEvents(completed.snapshot, workflow, [events[2]], managedRuntimeOptions);
+
+  assert.equal(completed.snapshot.runtime_context_json.stage_sessions?.implementation.status, "suspended");
+  assert.equal(completed.snapshot.runtime_context_json.agent_runs?.["run:diagnose:1"].status, "succeeded");
+  assert.equal(replay.history.length, 0);
+  assert.equal(replay.operatorMessages.length, 0);
+  assert.equal(rejected.history.length, 0);
+  assert.deepEqual(rejected.operatorMessages.map((message) => message.code), [
+    "managed_stage_invalid_child_state",
+    "managed_stage_invalid_child_state",
+  ]);
+  assert.equal(readyAfterTerminal.history.length, 0);
+  assert.deepEqual(readyAfterTerminal.operatorMessages.map((message) => message.code), ["managed_stage_invalid_child_state"]);
 });
 
 test("managed root decisions reject conflicting and non-monotonic identities", () => {

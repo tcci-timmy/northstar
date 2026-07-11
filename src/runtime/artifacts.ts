@@ -364,6 +364,9 @@ function validateManagedRootDecision(record: Record<string, unknown>): Normalize
     const taskIds = new Set<string>();
     tasks.forEach((value, index) => {
       const task = objectValue(value, `tasks[${index}]`);
+      requireExactKeys(task, [
+        "task_id", "title", "objective", "profile", "required", "depends_on", "read_scope", "write_scope", "timeout_seconds", "expected_result",
+      ], `tasks[${index}]`);
       const taskId = compactStringValue(task.task_id, `tasks[${index}].task_id`, 500);
       if (taskIds.has(taskId)) {
         throw new ArtifactValidationError("ARTIFACT_FIELD_TYPE", `tasks[${index}].task_id`, "task ids must be unique");
@@ -588,10 +591,16 @@ function rejectRawFields(value: unknown, path: string): void {
   if (typeof value !== "object" || value === null) return;
   for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
     const keyPath = path === "artifact" ? key : `${path}.${key}`;
-    if (rawLogFields.has(key)) {
+    if (rawLogFields.has(key.toLowerCase())) {
       throw new ArtifactValidationError("ARTIFACT_RAW_LOG_REJECTED", keyPath, `${key} is not allowed in artifact payloads`);
     }
     rejectRawFields(nested, keyPath);
+  }
+}
+
+function requireExactKeys(record: Record<string, unknown>, allowedKeys: string[], path: string): void {
+  if (Object.keys(record).some((key) => !allowedKeys.includes(key))) {
+    throw new ArtifactValidationError("ARTIFACT_FIELD_TYPE", path, `${path} contains unknown fields`);
   }
 }
 

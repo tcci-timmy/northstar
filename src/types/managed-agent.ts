@@ -231,6 +231,7 @@ export interface ManagedStageSession {
   status: ManagedStageSessionStatus;
   generation: number;
   decision_id?: string;
+  decision_fingerprint?: string;
   decision_round: number;
   correction_round: number;
   verification_round?: number;
