@@ -240,6 +240,13 @@ export function validateWorkflow(value: unknown, options: WorkflowValidationOpti
         `unsupported run mode ${runMode}`,
       );
     }
+    if (runMode === "managed_root" && version !== "3.0") {
+      throw workflowValidationError(
+        "WORKFLOW_INVALID_RUN_MODE",
+        `workflow.roles.${name}.run_mode`,
+        `run mode ${runMode} requires workflow.version 3.0`,
+      );
+    }
     if (!supportedRunModes.has(runMode)) {
       throw workflowValidationError(
         "WORKFLOW_UNSUPPORTED_HOST_CAPABILITY",
