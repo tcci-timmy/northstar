@@ -176,6 +176,94 @@ test("invalid terminating observations persist a stable rejection and retry with
   });
 });
 
+for (const malformed of [
+  { kind: "delegate", missing: "tasks" },
+  { kind: "correct", missing: "actions" },
+  { kind: "pass", missing: "assessment" },
+  { kind: "blocked", missing: "retryable" },
+] as const) {
+  test(`schema-invalid ${malformed.kind} root decisions are rejected without throwing`, async () => {
+    await withStore(async (store) => {
+      store.createIssue(issueSnapshot());
+      const decision = {
+        schema_version: "1.0",
+        artifact_kind: "root_decision",
+        issue_number: 123,
+        stage: "implementation",
+        stage_session_id: "stage:github:123:implementation:1",
+        observed_at: now,
+        decision_id: `invalid-${malformed.kind}`,
+        decision_round: 1,
+        kind: malformed.kind,
+      };
+      const host = hostAdapter({
+        runRootTurn: async () => ({
+          sessionId: rootHandle.sessionId,
+          decision: decision as unknown as RootDecision,
+          startedAt: now,
+          endedAt: now,
+          telemetry: {},
+        }),
+      });
+      const supervisor = supervisorFor(store, host);
+      await supervisor.reconcile("github:123");
+
+      const result = await supervisor.reconcile("github:123");
+
+      assert.equal(result.runtime_context_json.stage_sessions?.implementation.decision_round, 0);
+      assert.equal(supervisorState(result).rootDecisionRetries["stage:github:123:implementation:1"], 1);
+      const rejection = store.listHistory("github:123").at(-1);
+      assert.equal(rejection?.event_type, "root_decision_rejected");
+      assert.equal(rejection?.payload.reason_code, "managed_root_decision_schema_invalid");
+    });
+  });
+}
+
+test("cancel persists planned and cancelled state before aborting the host tree", async () => {
+  await withStore(async (store) => {
+    store.createIssue(issueSnapshot());
+    const host = hostAdapter({
+      abortTree: async () => {
+        assert.equal(store.getIssue("github:123").runtime_context_json.stage_sessions?.implementation.status, "blocked");
+        assert.deepEqual(store.listHistory("github:123").slice(-2).map((entry) => entry.event_type), [
+          "managed_command_planned",
+          "managed_stage_cancelled",
+        ]);
+        return { root: { ...rootHandle, executionStatus: "terminated" }, children: [], observedAt: now };
+      },
+    });
+    const supervisor = supervisorFor(store, host);
+    await supervisor.reconcile("github:123");
+
+    const result = await supervisor.cancel("github:123", "operator_cancel");
+
+    assert.equal(result.runtime_context_json.stage_sessions?.implementation.status, "blocked");
+    assert.equal(store.listHistory("github:123").at(-1)?.event_type, "managed_stage_reconciled");
+  });
+});
+
+test("cancel intent survives a host abort failure", async () => {
+  await withStore(async (store) => {
+    store.createIssue(issueSnapshot());
+    const host = hostAdapter({
+      abortTree: async () => { throw new Error("abort unavailable"); },
+    });
+    const supervisor = supervisorFor(store, host);
+    await supervisor.reconcile("github:123");
+
+    await assert.rejects(supervisor.cancel("github:123", "operator_cancel"), /abort unavailable/);
+
+    assert.equal(store.getIssue("github:123").runtime_context_json.stage_sessions?.implementation.status, "blocked");
+    assert.equal(store.listHistory("github:123").at(-1)?.event_type, "managed_stage_cancelled");
+    assert.deepEqual(nextManagedStageCommand({
+      snapshot: store.getIssue("github:123"),
+      stage: "implementation",
+      role: rolePolicy,
+      availableChildSlots: 4,
+    }), { type: "none" });
+  });
+});
+
 test("child observations are accepted in the Store and a valid root pass advances the workflow", async () => {
   await withStore(async (store) => {
     store.createIssue(issueSnapshot());

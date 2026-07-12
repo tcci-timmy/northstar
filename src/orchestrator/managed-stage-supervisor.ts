@@ -6,6 +6,7 @@ import type {
   ManagedRootDecisionObservation,
   ManagedTaskResultObservation,
 } from "../adapters/host/managed-agent.ts";
+import { validateArtifactPayload } from "../runtime/artifacts.ts";
 import { evaluateManagedStageBarrier, readyManagedTaskIds } from "../runtime/managed-stage-policy.ts";
 import { applyRuntimeEvents, isLifecycleState, type RuntimeEvent } from "../runtime/state-machine.ts";
 import { SqliteControlPlaneStore } from "../runtime/store.ts";
@@ -234,23 +235,36 @@ export class ManagedStageSupervisor {
     const session = stage ? snapshot.runtime_context_json.stage_sessions?.[stage] : undefined;
     if (!stage || !session) return snapshot;
     const idempotencyKey = `managed-tree-abort:${session.stage_session_id}:${session.generation}`;
-    const planned = this.persistCustom(snapshot, "managed_command_planned", {
-      command_type: "abort_tree",
-      stage_session_id: session.stage_session_id,
-      idempotency_key: idempotencyKey,
-    });
-    const observation = await this.host.abortTree({
-      root: rootHandle(session),
-      issueId,
-      stageSessionId: session.stage_session_id,
-      reason: boundedCode(reason),
-      idempotencyKey,
-    });
-    const result = this.apply(planned, [{
+    const reasonCode = boundedCode(reason);
+    const cancelled = this.apply(snapshot, [{
       type: "managed_stage_cancelled",
       stage_session_id: session.stage_session_id,
       root_session_id: session.root_session_id,
       root_generation: session.generation,
+      at: this.now(),
+    }]);
+    cancelled.history.unshift(history("managed_command_planned", this.now(), {
+      command_type: "abort_tree",
+      stage_session_id: session.stage_session_id,
+      idempotency_key: idempotencyKey,
+      reason: reasonCode,
+    }));
+    const planned = this.persistResult(issueId, cancelled);
+    const observation = await this.host.abortTree({
+      root: rootHandle(session),
+      issueId,
+      stageSessionId: session.stage_session_id,
+      reason: reasonCode,
+      idempotencyKey,
+    });
+    validateSessionHandle(observation.root);
+    if (observation.root.sessionId !== session.root_session_id) throw new Error("Managed abort observation root identity is invalid");
+    const result = this.apply(planned, [{
+      type: "managed_stage_reconciled",
+      stage_session_id: session.stage_session_id,
+      root_session_id: session.root_session_id,
+      root_generation: session.generation,
+      root_session_status: observation.root.sessionStatus,
       at: observation.observedAt,
     }]);
     return this.persistResult(issueId, result);
@@ -336,7 +350,7 @@ export class ManagedStageSupervisor {
           expectedDecisionRound: session.decision_round + 1,
           idempotencyKey: command.idempotencyKey,
         });
-    const rejection = classifyRootObservation(observation, snapshot, session);
+    const rejection = classifyRootObservation(observation, snapshot, session, this.workflow, this.workflowDigest);
     if (rejection) return this.rejectRootDecision(snapshot, session, rejection);
     const rootObservation = observation as ManagedRootDecisionObservation;
     const profiles = rootObservation.decision.kind === "delegate"
@@ -584,12 +598,6 @@ export class ManagedStageSupervisor {
     });
   }
 
-  private persistCustom(snapshot: IssueSnapshot, eventType: string, payload: Record<string, unknown>): IssueSnapshot {
-    const next = structuredClone(snapshot);
-    this.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, [history(eventType, this.now(), payload)], next);
-    return next;
-  }
-
   private persistResult(issueId: string, result: ReturnType<typeof applyRuntimeEvents>): IssueSnapshot {
     this.store.appendHistoryBatchAndUpdateSnapshot(issueId, result.history, result.snapshot);
     return result.snapshot;
@@ -709,9 +717,20 @@ function classifyRootObservation(
   observation: ManagedHostTurnObservation | undefined,
   snapshot: IssueSnapshot,
   session: ManagedStageSession,
+  workflow: WorkflowDefinition,
+  workflowDigest: string,
 ): string | undefined {
   if (observation === undefined || observation === null) return "managed_root_decision_missing";
   if (!isRecord(observation) || !("decision" in observation) || !isRecord(observation.decision)) return "managed_root_decision_schema_invalid";
+  try {
+    validateArtifactPayload({
+      ...observation.decision,
+      workflow_digest: workflowDigest,
+      root_role_digest: session.root_role_digest,
+    }, workflow);
+  } catch {
+    return "managed_root_decision_schema_invalid";
+  }
   const decision = observation.decision as unknown as RootDecision;
   if (observation.sessionId !== session.root_session_id || decision.issue_number !== issueNumberOf(snapshot) || decision.stage !== session.stage || decision.stage_session_id !== session.stage_session_id) {
     return "managed_root_decision_identity_invalid";
