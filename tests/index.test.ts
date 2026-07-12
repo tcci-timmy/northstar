@@ -27,6 +27,7 @@ import "./orchestrator/host-dispatch.test.ts";
 import "./orchestrator/inspect.test.ts";
 import "./orchestrator/issue-flow.test.ts";
 import "./orchestrator/software-dev-contract.test.ts";
+import "./orchestrator/managed-stage-supervisor.test.ts";
 import "./orchestrator/scheduler.test.ts";
 import "./orchestrator/workflow-generality.test.ts";
 import "./intake/intake.test.ts";
