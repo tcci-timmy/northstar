@@ -1,4 +1,5 @@
 import type { RoleDefinition } from "../../types/workflow.ts";
+import type { ManagedHostCapabilityName } from "../../types/managed-agent.ts";
 export {
   managedHostCapabilityNames,
   type ManagedHostCapabilityName,
@@ -6,6 +7,16 @@ export {
 
 export const productionHostNames = ["codex", "opencode", "pi"] as const;
 export type ProductionHostName = typeof productionHostNames[number];
+
+export const piManagedHostCapabilities = [
+  "durable_session",
+  "fork_child",
+  "resume_session",
+  "abort_run",
+  "structured_decision",
+  "parallel_children",
+  "session_inspection",
+] as const satisfies readonly ManagedHostCapabilityName[];
 
 export const hostCapabilityNames = [
   "agent",

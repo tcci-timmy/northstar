@@ -1,8 +1,10 @@
 import {
   isProductionHostName,
+  piManagedHostCapabilities,
   type ManagedHostCapabilityName,
   type ProductionHostName,
 } from "./capabilities.ts";
+import type { ManagedAgentHostAdapter } from "./managed-agent.ts";
 import type { SoftwareDevWorker } from "../../orchestrator/software-dev-driver.ts";
 
 export const MANAGED_WORKFLOW_V3_REQUIRED_CAPABILITIES = [
@@ -36,6 +38,7 @@ export class HostWorkerFactory {
     codexWorker: () => SoftwareDevWorker;
     opencodeWorker: () => SoftwareDevWorker;
     piWorker?: () => SoftwareDevWorker;
+    piManagedAgent?: () => ManagedAgentHostAdapter;
   };
 
   constructor(input: {
@@ -45,6 +48,7 @@ export class HostWorkerFactory {
     codexWorker: () => SoftwareDevWorker;
     opencodeWorker: () => SoftwareDevWorker;
     piWorker?: () => SoftwareDevWorker;
+    piManagedAgent?: () => ManagedAgentHostAdapter;
   }) {
     this.input = {
       ...input,
@@ -66,7 +70,7 @@ export class HostWorkerFactory {
     assertManagedWorkflowHostReady({
       workflowVersion: this.input.workflowVersion,
       host,
-      capabilities: host === "pi" ? MANAGED_WORKFLOW_V3_REQUIRED_CAPABILITIES : [],
+      capabilities: host === "pi" ? piManagedHostCapabilities : [],
       required: MANAGED_WORKFLOW_V3_REQUIRED_CAPABILITIES,
     });
     if (host === "pi") {
@@ -75,5 +79,18 @@ export class HostWorkerFactory {
     }
     if (host === "opencode") return this.input.opencodeWorker();
     return this.input.codexWorker();
+  }
+
+  managedAgentForRole(roleName: string): ManagedAgentHostAdapter {
+    const host = this.resolveHostForRole(roleName);
+    const adapter = host === "pi" ? this.input.piManagedAgent?.() : undefined;
+    assertManagedWorkflowHostReady({
+      workflowVersion: this.input.workflowVersion,
+      host,
+      capabilities: adapter?.capabilities() ?? [],
+      required: MANAGED_WORKFLOW_V3_REQUIRED_CAPABILITIES,
+    });
+    if (adapter) return adapter;
+    throw new Error(`HOST_ADAPTER_NOT_CONFIGURED: ${host} managed agent is not configured`);
   }
 }
