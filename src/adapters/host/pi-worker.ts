@@ -65,7 +65,7 @@ export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
   ): Promise<SoftwareDevWorkerResult> {
     const { timeoutMs, workingDirectory } = runContext;
     const skillLoad = applyRoleSkillsToPrompt(input.prompt, input.role?.load_skills);
-    const sdk = adaptPiSdk(await this.loader());
+    const sdk = requirePiSdk(await this.loader());
     const modelResolution = resolvePiModel(sdk, input.role?.model);
     const startedAt = Date.now();
     let tokenUsage: NonNullable<SoftwareDevWorkerResult["telemetry"]>["tokenUsage"] | undefined;
@@ -202,14 +202,15 @@ interface PiSessionAdapter {
   dispose(): void;
 }
 
-function adaptPiSdk(raw: unknown): PiSdkAdapter {
+export function requirePiSdk(raw: unknown): PiSdkAdapter {
   const sdk = raw as Partial<PiSdkAdapter>;
   if (
     typeof sdk.SessionManager?.create !== "function"
+    || typeof sdk.SessionManager?.open !== "function"
     || typeof sdk.SessionManager?.forkFrom !== "function"
     || typeof sdk.createAgentSession !== "function"
   ) {
-    throw new Error("HOST_SDK_CONFIG_INVALID: Pi SDK missing SessionManager.create, SessionManager.forkFrom, or createAgentSession");
+    throw new Error("HOST_SDK_CONFIG_INVALID: Pi SDK missing SessionManager.create, SessionManager.open, SessionManager.forkFrom, or createAgentSession");
   }
   return sdk as PiSdkAdapter;
 }
@@ -275,7 +276,7 @@ async function readSessionHeaderState(sessionFile: string): Promise<
   }
 }
 
-function adaptPiSession(raw: unknown): PiSessionAdapter {
+export function adaptPiSession(raw: unknown): PiSessionAdapter {
   const session = (raw as { session?: Partial<PiSessionAdapter> }).session;
   if (
     !session
@@ -287,9 +288,9 @@ function adaptPiSession(raw: unknown): PiSessionAdapter {
     throw new Error("HOST_SDK_CONFIG_INVALID: Pi SDK agent session response missing session APIs");
   }
   return {
-    sessionId: session.sessionId,
-    ...(typeof session.sessionFile === "string" ? { sessionFile: session.sessionFile } : {}),
-    isStreaming: session.isStreaming === true,
+    get sessionId() { return session.sessionId!; },
+    get sessionFile() { return session.sessionFile; },
+    get isStreaming() { return session.isStreaming === true; },
     subscribe: session.subscribe.bind(session),
     prompt: session.prompt.bind(session),
     steer: bindPiSessionMethod(session, "steer"),

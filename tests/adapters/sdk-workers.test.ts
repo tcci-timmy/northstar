@@ -12,6 +12,7 @@ import {
 } from "../../src/adapters/host/capabilities.ts";
 import { OpenCodeSdkSoftwareDevWorker } from "../../src/adapters/host/opencode-worker.ts";
 import { PiSdkSoftwareDevWorker } from "../../src/adapters/host/pi-worker.ts";
+import * as piWorkerModule from "../../src/adapters/host/pi-worker.ts";
 import { piLoader, piSdkPackageName } from "../../src/adapters/host/sdk-loaders.ts";
 
 test("host capability helpers normalize model references and reports", () => {
@@ -35,6 +36,101 @@ test("host capability helpers normalize model references and reports", () => {
 test("pi SDK loader pins concrete package name behind dynamic import boundary", () => {
   assert.equal(piSdkPackageName(), "@earendil-works/pi-coding-agent");
   assert.match(piLoader.toString(), /import\("@earendil-works\/pi-coding-agent"\)/);
+});
+
+test("pi session adaptation forwards live state and session methods", async () => {
+  const adaptPiSession = (piWorkerModule as Record<string, unknown>).adaptPiSession as undefined | ((raw: unknown) => {
+    sessionId: string;
+    sessionFile?: string;
+    isStreaming: boolean;
+    subscribe(next: (event: unknown) => void): () => void;
+    prompt(prompt: string): Promise<void>;
+    steer(prompt: string): Promise<void>;
+    followUp(prompt: string): Promise<void>;
+    abort(): Promise<void>;
+    dispose(): void;
+  });
+  assert.equal(typeof adaptPiSession, "function");
+
+  const calls: string[] = [];
+  const backingSession = {
+    sessionId: "pi-session-1",
+    sessionFile: "/sessions/one.jsonl",
+    isStreaming: false,
+    subscribe(next: (event: unknown) => void) {
+      calls.push("subscribe");
+      next({ type: "ready" });
+      return () => calls.push("unsubscribe");
+    },
+    async prompt(prompt: string) { calls.push(`prompt:${prompt}`); },
+    async steer(prompt: string) { calls.push(`steer:${prompt}`); },
+    async followUp(prompt: string) { calls.push(`followUp:${prompt}`); },
+    async abort() { calls.push("abort"); },
+    dispose() { calls.push("dispose"); },
+  };
+  const session = adaptPiSession!({ session: backingSession });
+
+  backingSession.sessionId = "pi-session-2";
+  backingSession.sessionFile = "/sessions/two.jsonl";
+  backingSession.isStreaming = true;
+  assert.equal(session.sessionId, "pi-session-2");
+  assert.equal(session.sessionFile, "/sessions/two.jsonl");
+  assert.equal(session.isStreaming, true);
+
+  let event: unknown;
+  const unsubscribe = session.subscribe((value) => { event = value; });
+  await session.prompt("implement");
+  await session.steer("adjust");
+  await session.followUp("continue");
+  await session.abort();
+  session.dispose();
+  unsubscribe();
+  assert.deepEqual(event, { type: "ready" });
+  assert.deepEqual(calls, [
+    "subscribe",
+    "prompt:implement",
+    "steer:adjust",
+    "followUp:continue",
+    "abort",
+    "dispose",
+    "unsubscribe",
+  ]);
+});
+
+test("requirePiSdk rejects missing SessionManager.open and forwards its full signature", () => {
+  const requirePiSdk = (piWorkerModule as Record<string, unknown>).requirePiSdk as undefined | ((raw: unknown) => {
+    SessionManager: {
+      open(path: string, sessionDir?: string, cwdOverride?: string): unknown;
+    };
+  });
+  assert.equal(typeof requirePiSdk, "function");
+
+  const manager = { getSessionId: () => "session", getSessionFile: () => "/session.jsonl" };
+  const baseSdk = {
+    SessionManager: {
+      create: () => manager,
+      forkFrom: () => manager,
+    },
+    createAgentSession: async () => ({}),
+  };
+  assert.throws(
+    () => requirePiSdk!(baseSdk),
+    /SessionManager\.create, SessionManager\.open, SessionManager\.forkFrom, or createAgentSession/,
+  );
+
+  const openArguments: unknown[][] = [];
+  const sdk = requirePiSdk!({
+    ...baseSdk,
+    SessionManager: {
+      ...baseSdk.SessionManager,
+      open(...args: unknown[]) {
+        openArguments.push(args);
+        return manager;
+      },
+    },
+  });
+  assert.equal(sdk.SessionManager.open("/session.jsonl", "/sessions", "/repo"), manager);
+  assert.deepEqual(openArguments, [["/session.jsonl", "/sessions", "/repo"]]);
 });
 
 test("codex sdk worker starts a thread and returns implementation output", async () => {
@@ -1493,6 +1589,17 @@ function fakePiSessionManagers(rootSessionFile = createPiSessionFile("pi-root-se
         },
       };
     },
+    open() {
+      return {
+        id: "pi-open-session",
+        getSessionId() {
+          return "pi-open-session";
+        },
+        getSessionFile() {
+          return rootSessionFile;
+        },
+      };
+    },
     forkFrom() {
       return {
         id: "pi-child-session",
@@ -1533,6 +1640,19 @@ function fakePiSdk(input: {
           },
           getSessionFile() {
             return rootSessionFile;
+          },
+        };
+      },
+      open(path: string, _sessionDir?: string, cwdOverride?: string) {
+        return {
+          cwd: cwdOverride,
+          id: "pi-open-session",
+          sessionFile: path,
+          getSessionId() {
+            return "pi-open-session";
+          },
+          getSessionFile() {
+            return path;
           },
         };
       },
