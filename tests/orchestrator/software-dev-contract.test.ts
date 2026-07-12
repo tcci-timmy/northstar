@@ -5,6 +5,21 @@ import {
   buildSoftwareDevAgentTask,
   parseSoftwareDevAgentResult,
 } from "../../src/orchestrator/software-dev-contract.ts";
+import { describeProductionComposition } from "../../src/orchestrator/production-factory.ts";
+
+test("production factory selects managed supervisor only for workflow v3 Pi", () => {
+  assert.deepEqual(describeProductionComposition({ host: "pi", workflowVersion: "3.0" }), {
+    execution: "managed_stage_supervisor",
+    host: "pi",
+  });
+});
+
+test("workflow v2 keeps the existing software-dev worker path", () => {
+  assert.deepEqual(describeProductionComposition({ host: "codex", workflowVersion: "2.0" }), {
+    execution: "software_dev_worker",
+    host: "codex",
+  });
+});
 
 test("builds implementation task envelope with agent-owned git boundary", () => {
   const task = buildSoftwareDevAgentTask({

@@ -158,7 +158,7 @@ export type ManagedAgentRunStatus =
 
 export type ManagedStageSessionStatus =
   | "planned" | "running_root_turn" | "waiting_children" | "assessing"
-  | "suspended" | "completed" | "blocked" | "failed" | "lost";
+  | "cancelling" | "suspended" | "completed" | "blocked" | "failed" | "lost";
 
 export interface ManagedRunTelemetry {
   duration_ms?: number;

@@ -10,6 +10,8 @@ import type {
 
 export interface ManagedAgentHostAdapter {
   capabilities(): readonly ManagedHostCapabilityName[];
+  prepareRoot?(input: CreateManagedRootInput): Promise<ManagedHostSessionHandle>;
+  activateRoot?(input: ActivateManagedRootInput): Promise<ManagedHostSessionHandle>;
   createRoot(input: CreateManagedRootInput): Promise<ManagedHostSessionHandle>;
   runRootTurn(input: RunManagedRootTurnInput): Promise<ManagedRootDecisionObservation>;
   forkChildren(input: ForkManagedChildrenInput): Promise<ManagedHostChildHandle[]>;
@@ -17,6 +19,11 @@ export interface ManagedAgentHostAdapter {
   resumeSession(input: ResumeManagedSessionInput): Promise<ManagedHostTurnObservation>;
   inspectTree(input: InspectManagedTreeInput): Promise<ManagedHostTreeObservation>;
   abortTree(input: AbortManagedTreeInput): Promise<ManagedHostTreeObservation>;
+}
+
+export interface ActivateManagedRootInput {
+  root: ManagedHostSessionHandle;
+  idempotencyKey: string;
 }
 
 export interface CreateManagedRootInput {

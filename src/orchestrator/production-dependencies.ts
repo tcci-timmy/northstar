@@ -8,7 +8,13 @@ import { GitHubSoftwareDevGateway } from "../adapters/github/software-dev-gatewa
 import { CodexSdkSoftwareDevWorker } from "../adapters/host/codex-worker.ts";
 import { OpenCodeSdkSoftwareDevWorker } from "../adapters/host/opencode-worker.ts";
 import { PiSdkSoftwareDevWorker } from "../adapters/host/pi-worker.ts";
-import { HostWorkerFactory } from "../adapters/host/worker-factory.ts";
+import { PiManagedAgentAdapter } from "../adapters/host/pi-managed-agent.ts";
+import type { ManagedAgentHostAdapter } from "../adapters/host/managed-agent.ts";
+import {
+  assertManagedWorkflowHostReady,
+  HostWorkerFactory,
+  MANAGED_WORKFLOW_V3_REQUIRED_CAPABILITIES,
+} from "../adapters/host/worker-factory.ts";
 import type { RuntimeConfig } from "../config/schema.ts";
 import type { CommandRunner } from "../runtime/credential-provider.ts";
 import { resolveGitHubToken } from "../runtime/credential-provider.ts";
@@ -41,8 +47,10 @@ export async function createProductionDependencies(input: {
     opencode?: () => SoftwareDevWorker;
     pi?: () => SoftwareDevWorker;
   };
+  piManagedAgent?: () => ManagedAgentHostAdapter;
 }): Promise<{
   host: QueuedHostSessionBridge;
+  managedAgent?: ManagedAgentHostAdapter;
   registry: DomainDriverRegistry;
   issueIntake: GitHubIssueIntakeAdapter;
   githubGateway: GitHubSoftwareDevGateway;
@@ -54,6 +62,13 @@ export async function createProductionDependencies(input: {
   metrics: ProductionDependencyMetrics;
   softwareMetrics: SoftwareDevMetrics;
 }> {
+  if (input.config.workflow.version === "3.0" && input.config.runtime.hostAdapter !== "pi") {
+    throw new Error("MANAGED_AGENT_HOST_NOT_QUALIFIED: workflow 3.0 currently requires pi");
+  }
+  if (input.config.workflow.version === "3.0" && !input.config.runtime.managedAgents.enabled) {
+    throw new Error("MANAGED_AGENT_RUNTIME_DISABLED: workflow 3.0 requires runtime.managed_agents.enabled");
+  }
+
   const runCommand = input.runCommand ?? execFileCommandRunner;
   const credentials = input.config.credentials ?? {
     github: { tokenEnv: "GITHUB_TOKEN", allowGhTokenFallback: false },
@@ -96,6 +111,20 @@ export async function createProductionDependencies(input: {
     },
   };
   const host = new QueuedHostSessionBridge({ runId: "northstar-production" });
+  const managedAgent = input.config.workflow.version === "3.0"
+    ? input.piManagedAgent?.() ?? new PiManagedAgentAdapter({
+        workingDirectory: input.config.project.root,
+        maxParallel: input.config.runtime.managedAgents.maxActiveChildren,
+      })
+    : undefined;
+  if (managedAgent) {
+    assertManagedWorkflowHostReady({
+      workflowVersion: input.config.workflow.version,
+      host: input.config.runtime.hostAdapter,
+      capabilities: managedAgent.capabilities(),
+      required: MANAGED_WORKFLOW_V3_REQUIRED_CAPABILITIES,
+    });
+  }
   const sdkWorkerTimeoutMs = input.config.runtime.childTimeoutSeconds * 1000;
   const workerFactory = new HostWorkerFactory({
     defaultHost: input.config.runtime.hostAdapter,
@@ -116,6 +145,7 @@ export async function createProductionDependencies(input: {
       implementationTimeoutMs: sdkWorkerTimeoutMs,
       verificationTimeoutMs: sdkWorkerTimeoutMs,
     })),
+    ...(managedAgent ? { piManagedAgent: () => managedAgent } : {}),
   });
   const softwareMetrics = emptySoftwareMetrics();
   const worker = new RoleDelegatingSoftwareDevWorker(workerFactory);
@@ -138,6 +168,7 @@ export async function createProductionDependencies(input: {
 
   return {
     host,
+    managedAgent,
     registry,
     issueIntake,
     githubGateway,

@@ -15,6 +15,7 @@ import type { HostAdapter } from "../types/host.ts";
 import { loadWorkflow, type RoleDefinition, type WorkflowDefinition } from "../types/workflow.ts";
 import type { DomainDriverContext, DomainStreamSessionRecord, PullRequestResult, ReleaseResult, ReleaseSyncWorktreeResult } from "./domain-driver.ts";
 import type { DomainDriver } from "./domain-driver.ts";
+import type { ManagedStageSupervisor } from "./managed-stage-supervisor.ts";
 import { telemetryForSoftwareDevArtifact } from "./software-dev-driver.ts";
 import { parseIssueDependencyMetadata } from "./dependencies.ts";
 import { dispatchStageRoot } from "./host-dispatch.ts";
@@ -47,6 +48,7 @@ export const reconcileNextActionValues = [
   "worker_artifact_rejected",
   "release_artifact_rejected",
   "implementation_reconciled",
+  "managed_stage_reconciled",
 ] as const;
 
 export type ReconcileNextAction = (typeof reconcileNextActionValues)[number];
@@ -55,6 +57,8 @@ export interface ReconcileIssueResult {
   next_action: ReconcileNextAction;
   issue: IssueSnapshot;
 }
+
+export type ManagedStageController = Pick<ManagedStageSupervisor, "reconcile" | "cancel">;
 
 export const reconcileIssueResultSchema = {
   type: "object",
@@ -69,6 +73,7 @@ export function createProductionOrchestrator(options: {
   store: SqliteControlPlaneStore;
   host: HostAdapter;
   domain: DomainDriver;
+  managedSupervisor?: ManagedStageController;
   workflowPath: string;
   now: () => string;
   leaseTimeoutSeconds: number;
@@ -168,6 +173,23 @@ export function createProductionOrchestrator(options: {
       const issueNumber = Number((snapshot.runtime_context_json.issue_packet as { issue_number?: string } | undefined)?.issue_number ?? "0");
       const stageName = currentStageName(snapshot, workflow);
       const roleName = roleNameForStage(workflow, stageName);
+      if (isManagedStage(workflow, stageName)) {
+        const supervisor = requiredManagedSupervisor(options.managedSupervisor);
+        await emitProgress(options.progress, {
+          event: "issue_started",
+          issue_id: snapshot.issue_id,
+          issue_number: issueNumber,
+          lifecycle_state: snapshot.lifecycle_state,
+          stage: stageName,
+          role: roleName,
+        });
+        const managed = await supervisor.reconcile(input.issueId);
+        await syncIssueProgress(options.observability, managed, options.now(), `Managed ${stageName} root started`);
+        await syncProjectProjection(options.observability, manual, options.store, managed, workflow, options.projectId, {
+          progress: options.progress,
+        });
+        return managed;
+      }
       if (stageName === releaseStageName(workflow)) {
         await emitProgress(options.progress, {
           event: "issue_started",
@@ -417,6 +439,26 @@ export function createProductionOrchestrator(options: {
           progress: options.progress,
         });
         return reconcileResult("exception_resolved", resolved.snapshot);
+      }
+
+      const managedStage = currentStageName(snapshot, workflow);
+      if (isManagedStage(workflow, managedStage)) {
+        const supervisor = requiredManagedSupervisor(options.managedSupervisor);
+        const managed = await withOwnerLeaseHeartbeat({
+          store: options.store,
+          host: options.host,
+          workflow,
+          issueId: input.issueId,
+          leaseId: snapshot.runtime_context_json.owner_lease?.lease_id,
+          now: options.now,
+          ttlSeconds: options.leaseTimeoutSeconds,
+          intervalSeconds: options.heartbeatIntervalSeconds,
+        }, () => supervisor.reconcile(input.issueId));
+        await syncIssueProgress(options.observability, managed, options.now(), `Managed ${managedStage} command reconciled`);
+        await syncProjectProjection(options.observability, manual, options.store, managed, workflow, options.projectId, {
+          progress: options.progress,
+        });
+        return reconcileResult("managed_stage_reconciled", managed);
       }
 
       if (snapshot.lifecycle_state === "verifying") {
@@ -1013,7 +1055,12 @@ export function createProductionOrchestrator(options: {
     },
 
     async quarantineIssue(input: { issueId: string; reason: string }) {
-      const snapshot = options.store.getIssue(input.issueId);
+      let snapshot = options.store.getIssue(input.issueId);
+      const stage = currentStageName(snapshot, workflow);
+      if (isManagedStage(workflow, stage) && snapshot.runtime_context_json.stage_sessions?.[stage]) {
+        await requiredManagedSupervisor(options.managedSupervisor).cancel(input.issueId, input.reason);
+        snapshot = options.store.getIssue(input.issueId);
+      }
       const quarantined = applyRuntimeEvents(snapshot, workflow, [{
         type: "operator_quarantine",
         reason: input.reason,
@@ -1284,6 +1331,7 @@ export function createProductionOrchestrator(options: {
         .filter((snapshot) =>
           recoverableBlockedByForSnapshot(snapshot).length === 0 &&
           (
+            (options.managedSupervisor !== undefined && isManagedStage(workflow, currentStageName(snapshot, workflow))) ||
             ((snapshot.lifecycle_state === "running" || snapshot.lifecycle_state === "verifying") &&
               snapshot.runtime_context_json.child_runs?.some((run) =>
                 run.role === roleNameForStage(workflow, currentStageName(snapshot, workflow)) &&
@@ -1298,9 +1346,20 @@ export function createProductionOrchestrator(options: {
           )
         )
         .slice(0, Math.max(0, input.maxStarts));
-      const hasDevelopmentActiveEffect = activeEffects.some((snapshot) => isActiveDevelopmentEffect(snapshot, workflow));
+      const hasDevelopmentActiveEffect = activeEffects.some((snapshot) => (
+        isManagedStage(workflow, currentStageName(snapshot, workflow)) || isActiveDevelopmentEffect(snapshot, workflow)
+      ));
       if (activeEffects.length > 0) {
         await Promise.all(activeEffects.map(async (snapshot) => {
+          const stage = currentStageName(snapshot, workflow);
+          if (isManagedStage(workflow, stage)) {
+            if (snapshot.lifecycle_state === "ready" && !snapshot.runtime_context_json.stage_sessions?.[stage]) {
+              await this.startIssue({ issueId: snapshot.issue_id });
+              return;
+            }
+            await this.reconcileIssue({ issueId: snapshot.issue_id });
+            return;
+          }
           if (snapshot.lifecycle_state === "running" || snapshot.lifecycle_state === "verifying") {
             await this.reconcileIssue({ issueId: snapshot.issue_id });
             return;
@@ -1650,6 +1709,7 @@ async function repairRuntimeInvariantsBeforeScheduling(input: {
 }): Promise<boolean> {
   let repaired = false;
   for (const snapshot of input.snapshots) {
+    if (isManagedStage(input.workflow, currentStageName(snapshot, input.workflow))) continue;
     const result = repairSnapshot(snapshot, input.now, input.workflow);
     const hostRepair = await repairActiveRuntimeHostLiveness(input, result.snapshot, input.workflow);
     if (hostRepair !== undefined) {
@@ -2863,6 +2923,16 @@ function isReconcileIssueResult(value: unknown): value is ReconcileIssueResult {
     reconcileNextActionValues.includes(record.next_action as ReconcileNextAction) &&
     typeof record.issue === "object" &&
     record.issue !== null;
+}
+
+function isManagedStage(workflow: WorkflowDefinition, stageName: string): boolean {
+  const stage = workflow.stages[stageName];
+  return stage !== undefined && workflow.roles[stage.role]?.run_mode === "managed_root";
+}
+
+function requiredManagedSupervisor(supervisor: ManagedStageController | undefined): ManagedStageController {
+  if (!supervisor) throw new Error("MANAGED_STAGE_SUPERVISOR_NOT_CONFIGURED");
+  return supervisor;
 }
 
 function domainArtifactRequiredError(artifactKind: string, message: string): ArtifactValidationError {

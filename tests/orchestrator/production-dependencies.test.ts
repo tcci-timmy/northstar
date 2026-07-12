@@ -8,6 +8,8 @@ import {
   resolveProductionStorePath,
 } from "../../src/orchestrator/production-dependencies.ts";
 import type { RuntimeConfig } from "../../src/config/schema.ts";
+import type { ManagedAgentHostAdapter } from "../../src/adapters/host/managed-agent.ts";
+import { MANAGED_WORKFLOW_V3_REQUIRED_CAPABILITIES } from "../../src/adapters/host/worker-factory.ts";
 import type { SoftwareDevWorker } from "../../src/orchestrator/software-dev-driver.ts";
 import { loadWorkflow } from "../../src/types/workflow.ts";
 
@@ -128,6 +130,43 @@ test("software development production path does not wire git delivery into domai
   assert.equal(driver.worktree, undefined);
 });
 
+test("workflow v3 production composition uses the injected qualified Pi managed adapter", async () => {
+  const config = fixtureConfig({ projectRoot: "/repo", repo: "owner/repo", hostAdapter: "pi" });
+  config.workflow.version = "3.0";
+  const managedAgent = managedHostAdapter();
+
+  const created = await createProductionDependencies({
+    config,
+    usage: "watch",
+    env: { GITHUB_TOKEN: "ghp_token" },
+    runCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    fetch: async () => jsonResponse([]),
+    piManagedAgent: () => managedAgent,
+  });
+
+  assert.equal(created.managedAgent, managedAgent);
+});
+
+test("workflow v2 does not construct a managed adapter", async () => {
+  const config = fixtureConfig({ projectRoot: "/repo", repo: "owner/repo", hostAdapter: "pi" });
+  let constructed = 0;
+
+  const created = await createProductionDependencies({
+    config,
+    usage: "watch",
+    env: { GITHUB_TOKEN: "ghp_token" },
+    runCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    fetch: async () => jsonResponse([]),
+    piManagedAgent: () => {
+      constructed += 1;
+      return managedHostAdapter();
+    },
+  });
+
+  assert.equal(created.managedAgent, undefined);
+  assert.equal(constructed, 0);
+});
+
 function fixtureConfig(input: {
   projectRoot: string;
   repo: string;
@@ -154,6 +193,19 @@ function fakeWorker(kind: "codex" | "opencode" | "pi"): SoftwareDevWorker & { ki
     async runRelease() {
       return { root_session_id: `${kind}-root`, child_run_id: `${kind}-child`, final_response: "ok", shell_fallbacks: 0 };
     },
+  };
+}
+
+function managedHostAdapter(): ManagedAgentHostAdapter {
+  return {
+    capabilities: () => MANAGED_WORKFLOW_V3_REQUIRED_CAPABILITIES,
+    createRoot: async () => { throw new Error("not called"); },
+    runRootTurn: async () => { throw new Error("not called"); },
+    forkChildren: async () => { throw new Error("not called"); },
+    runChildTurn: async () => { throw new Error("not called"); },
+    resumeSession: async () => { throw new Error("not called"); },
+    inspectTree: async () => { throw new Error("not called"); },
+    abortTree: async () => { throw new Error("not called"); },
   };
 }
 

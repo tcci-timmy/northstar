@@ -12,6 +12,7 @@ import {
 } from "../../src/adapters/host/capabilities.ts";
 import { OpenCodeSdkSoftwareDevWorker } from "../../src/adapters/host/opencode-worker.ts";
 import { PiSdkSoftwareDevWorker } from "../../src/adapters/host/pi-worker.ts";
+import { PiManagedAgentAdapter } from "../../src/adapters/host/pi-managed-agent.ts";
 import * as piWorkerModule from "../../src/adapters/host/pi-worker.ts";
 import { piLoader, piSdkPackageName } from "../../src/adapters/host/sdk-loaders.ts";
 
@@ -886,6 +887,85 @@ test("pi sdk worker starts session, prompts, extracts final assistant text, and 
     defaulted: ["agent"],
     unsupported: ["load_skills"],
   });
+});
+
+test("pi managed adapter rehydrates idempotent roots and children from its durable registry", async () => {
+  const workingDirectory = mkdtempSync(join(tmpdir(), "northstar-pi-managed-registry-"));
+  const sessionManagers: Array<{ cwd: string }> = [];
+  const forkedSessions: Array<{ sourcePath: string; targetCwd: string; parentSession?: string }> = [];
+  const createOptions: Record<string, unknown>[] = [];
+  const sdk = fakePiSdk({
+    sessionManagers,
+    forkedSessions,
+    createOptions,
+    finalText: "",
+    model: { id: "gpt-5", provider: "openai" },
+  }) as ReturnType<typeof fakePiSdk> & {
+    SettingsManager: { inMemory(): Record<string, unknown> };
+    DefaultResourceLoader: new() => { reload(): Promise<void> };
+  };
+  sdk.SettingsManager = { inMemory: () => ({}) };
+  sdk.DefaultResourceLoader = class {
+    async reload() {}
+  };
+  const input = {
+    issueId: "github:123",
+    issueNumber: 123,
+    stage: "implementation",
+    stageSessionId: "stage:github:123:implementation:1",
+    roleName: "implementation_root",
+    model: "openai/gpt-5",
+    tools: [],
+    loadSkills: [],
+    workingDirectory,
+    prompt: "bounded root prompt",
+    idempotencyKey: "managed-root:github:123:implementation:1",
+  };
+
+  const firstAdapter = new PiManagedAgentAdapter({ workingDirectory, loader: async () => sdk });
+  const first = await firstAdapter.createRoot(input);
+  const forkInput = {
+    root: first,
+    tasks: [{
+      task_id: "diagnose",
+      stage_session_id: input.stageSessionId,
+      stage: input.stage,
+      title: "Diagnose",
+      objective: "Inspect the implementation",
+      profile: "scout",
+      profile_digest: "a".repeat(64),
+      required: true,
+      depends_on: [],
+      read_scope: ["src"],
+      write_scope: [],
+      workspace_mode: "read_only" as const,
+      expected_result: "task_result" as const,
+      max_attempts: 2,
+      max_correction_rounds: 1,
+      timeout_seconds: 300,
+      status: "ready" as const,
+    }],
+    profiles: { scout: { model: "openai/gpt-5", tools: ["read"], workspace_mode: "read_only" } },
+    maxParallel: 1,
+    idempotencyKey: "managed-fork:stage:github:123:implementation:1:diagnose",
+  };
+  const children = await firstAdapter.forkChildren(forkInput);
+  const restarted = new PiManagedAgentAdapter({ workingDirectory, loader: async () => sdk });
+  const replay = await restarted.createRoot(input);
+  const replayedChildren = await restarted.forkChildren({ ...forkInput, root: replay });
+  const inspected = await restarted.inspectTree({
+    root: replay,
+    issueId: input.issueId,
+    stageSessionId: input.stageSessionId,
+    idempotencyKey: "managed-inspect:stage:github:123:implementation:1",
+  });
+
+  assert.deepEqual(replay, first);
+  assert.deepEqual(replayedChildren, children);
+  assert.equal(inspected.children[0]?.sessionId, children[0]?.sessionId);
+  assert.equal(sessionManagers.length, 1);
+  assert.equal(forkedSessions.length, 1);
+  assert.equal(createOptions.length, 2);
 });
 
 test("pi sdk worker loads available role skills into prompted task", async () => {

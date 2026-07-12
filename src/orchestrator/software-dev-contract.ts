@@ -6,6 +6,35 @@ import {
 export type SoftwareDevTaskKind = "implementation" | "verification" | "release";
 export type SoftwareDevArtifactKind = "implementation_result" | "verification_result" | "release_result";
 
+export interface ManagedRootPromptInput {
+  acceptanceCriteria: readonly string[];
+  allowedProfiles: readonly string[];
+  runtimeLimits: {
+    rootTimeoutSeconds: number;
+    childTimeoutSeconds: number;
+    maxTasks: number;
+    maxParallel: number;
+    maxDepth: number;
+    decisionRetryAttempts: number;
+  };
+  priorEvidence?: readonly string[];
+  candidateArtifactKinds: readonly SoftwareDevArtifactKind[];
+}
+
+export interface ManagedRootEnvelope {
+  envelope_version: "1.0";
+  locked_acceptance_criteria: string[];
+  allowed_profiles: string[];
+  runtime_limits: ManagedRootPromptInput["runtimeLimits"];
+  compact_prior_evidence: string[];
+  expected_root_decision: {
+    artifact_kind: "root_decision";
+    allowed_kinds: ["delegate", "correct", "pass", "blocked"];
+    pass_requires_assessment: true;
+    candidate_stage_artifact_kinds: string[];
+  };
+}
+
 export interface SoftwareDevAgentTask {
   schema_version: "1.0";
   task_kind: SoftwareDevTaskKind;
@@ -51,6 +80,7 @@ export interface SoftwareDevAgentTask {
     artifact_kind: SoftwareDevArtifactKind;
     format: "json_object_only";
   };
+  managed_root?: ManagedRootEnvelope;
 }
 
 export interface SoftwareDevAgentTaskInput {
@@ -69,6 +99,7 @@ export function buildSoftwareDevAgentTask(input: {
   workspace: SoftwareDevAgentTask["workspace"];
   issue: SoftwareDevAgentTask["issue"];
   expectedArtifactKind: SoftwareDevArtifactKind;
+  managedRoot?: ManagedRootEnvelope;
 }): SoftwareDevAgentTask {
   return {
     schema_version: "1.0",
@@ -99,6 +130,7 @@ export function buildSoftwareDevAgentTask(input: {
       artifact_kind: input.expectedArtifactKind,
       format: "json_object_only",
     },
+    ...(input.managedRoot ? { managed_root: input.managedRoot } : {}),
   };
 }
 
@@ -108,9 +140,73 @@ export function buildSoftwareDevAgentPrompt(task: SoftwareDevAgentTask): string 
     ...gitOwnershipInstructions(task),
     "Return exactly one JSON object matching the expected schema. No Markdown fences and no prose outside JSON.",
     "Do not include raw transcripts, raw browser traces, terminal logs, full logs, or secrets.",
+    ...(task.managed_root ? [
+      "The managed-root envelope is locked. Do not widen acceptance criteria, profiles, tools, or runtime limits.",
+      "A root pass must include assessment evidence and a candidate stage artifact of an allowed kind.",
+    ] : []),
     "Task JSON:",
     JSON.stringify(task, null, 2),
   ].join("\n");
+}
+
+export function buildSoftwareDevManagedRootPrompt(input: ManagedRootPromptInput): string {
+  const envelope: ManagedRootEnvelope = {
+    envelope_version: "1.0",
+    locked_acceptance_criteria: boundedStrings(input.acceptanceCriteria),
+    allowed_profiles: boundedStrings(input.allowedProfiles),
+    runtime_limits: { ...input.runtimeLimits },
+    compact_prior_evidence: boundedStrings(input.priorEvidence ?? []).slice(0, 12),
+    expected_root_decision: {
+      artifact_kind: "root_decision",
+      allowed_kinds: ["delegate", "correct", "pass", "blocked"],
+      pass_requires_assessment: true,
+      candidate_stage_artifact_kinds: boundedStrings(input.candidateArtifactKinds),
+    },
+  };
+
+  return [
+    "You are the managed root for a Northstar software-development workflow stage.",
+    "The following envelope is locked. Use only the listed profiles and runtime limits.",
+    "Return the structured root_decision tool output; never use free-form final text as a decision.",
+    "For pass, include assessment evidence plus a candidate stage artifact of an allowed kind.",
+    "Managed root envelope:",
+    JSON.stringify(envelope, null, 2),
+  ].join("\n");
+}
+
+export function buildSoftwareDevManagedChildPrompt(input: {
+  taskId: string;
+  stage: string;
+  profile: string;
+  objective: string;
+  readScope: readonly string[];
+  writeScope: readonly string[];
+  timeoutSeconds: number;
+  acceptanceCriteria: readonly string[];
+  priorEvidence?: readonly string[];
+}): string {
+  return [
+    "You are a managed child in a Northstar software-development workflow.",
+    "The task envelope is locked. Stay within the declared objective, scopes, and timeout.",
+    "Return the structured task_result tool output; do not use free-form final text as a result.",
+    JSON.stringify({
+      envelope_version: "1.0",
+      task_id: input.taskId,
+      stage: input.stage,
+      profile: input.profile,
+      objective: input.objective,
+      read_scope: [...input.readScope],
+      write_scope: [...input.writeScope],
+      timeout_seconds: input.timeoutSeconds,
+      locked_acceptance_criteria: boundedStrings(input.acceptanceCriteria),
+      compact_prior_evidence: boundedStrings(input.priorEvidence ?? []).slice(0, 8),
+      expected_output: { artifact_kind: "task_result", format: "json_object_only" },
+    }, null, 2),
+  ].join("\n");
+}
+
+function boundedStrings(values: readonly string[]): string[] {
+  return [...new Set(values.map((value) => value.trim()).filter((value) => value.length > 0))].slice(0, 32);
 }
 
 function gitOwnershipInstructions(task: SoftwareDevAgentTask): string[] {

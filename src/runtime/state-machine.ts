@@ -384,6 +384,9 @@ const runtimeEventHandlers: RuntimeEventHandlers = {
   managed_child_result: (result, workflow, event, options) => {
     applyManagedStageRuntimeEvent(result, workflow, event, options);
   },
+  managed_task_result_accepted: (result, workflow, event, options) => {
+    applyManagedStageRuntimeEvent(result, workflow, event, options);
+  },
   managed_root_assessed: (result, workflow, event, options) => {
     applyManagedStageRuntimeEvent(result, workflow, event, options);
   },
@@ -393,7 +396,13 @@ const runtimeEventHandlers: RuntimeEventHandlers = {
   managed_stage_barrier: (result, workflow, event, options) => {
     applyManagedStageRuntimeEvent(result, workflow, event, options);
   },
+  managed_stage_cancel_requested: (result, workflow, event, options) => {
+    applyManagedStageRuntimeEvent(result, workflow, event, options);
+  },
   managed_stage_cancelled: (result, workflow, event, options) => {
+    applyManagedStageRuntimeEvent(result, workflow, event, options);
+  },
+  managed_stage_completed: (result, workflow, event, options) => {
     applyManagedStageRuntimeEvent(result, workflow, event, options);
   },
   managed_stage_reconciled: (result, workflow, event, options) => {

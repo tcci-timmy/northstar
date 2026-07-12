@@ -1,7 +1,8 @@
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type {
   AbortManagedTreeInput,
+  ActivateManagedRootInput,
   CreateManagedRootInput,
   ForkManagedChildrenInput,
   InspectManagedTreeInput,
@@ -78,6 +79,9 @@ interface RootRecord {
 
 interface ChildRecord {
   rootSessionId: string;
+  forkIdempotencyKey: string;
+  parallelLimit: number;
+  activated: boolean;
   task: ManagedTask;
   profile: AgentProfileDefinition;
   handle: ManagedHostChildHandle;
@@ -89,16 +93,28 @@ interface ActiveSession {
   settlement?: Promise<unknown>;
 }
 
+interface DurableManagedRegistry {
+  schemaVersion: "1.0";
+  roots: RootRecord[];
+  children: Array<Omit<ChildRecord, "semaphore">>;
+  abortedRootIds: string[];
+}
+
 export class PiManagedAgentAdapter implements ManagedAgentHostAdapter {
   private readonly workingDirectory: string;
   private readonly loader: () => Promise<unknown>;
   private readonly managedProfileDirectory?: string;
   private readonly thinkingLevel: ThinkingLevel;
   private readonly runtimeMaxParallel: number;
+  private readonly globalChildSemaphore: Semaphore;
   private readonly roots = new Map<string, RootRecord>();
   private readonly children = new Map<string, ChildRecord>();
   private readonly active = new Map<string, ActiveSession>();
+  private readonly pendingRootManagers = new Map<string, PiSessionManager>();
   private readonly abortedRoots = new Set<string>();
+  private readonly registryPath: string;
+  private registryLoaded?: Promise<void>;
+  private registryWrite: Promise<void> = Promise.resolve();
 
   constructor(options: {
     workingDirectory: string;
@@ -112,6 +128,8 @@ export class PiManagedAgentAdapter implements ManagedAgentHostAdapter {
     this.managedProfileDirectory = options.managedProfileDirectory;
     this.thinkingLevel = options.thinkingLevel ?? "medium";
     this.runtimeMaxParallel = positiveInteger(options.maxParallel ?? Number.MAX_SAFE_INTEGER, "maxParallel");
+    this.globalChildSemaphore = new Semaphore(this.runtimeMaxParallel);
+    this.registryPath = join(this.workingDirectory, ".northstar", "runtime", "pi-managed-agent-registry.json");
   }
 
   capabilities(): readonly ManagedHostCapabilityName[] {
@@ -119,28 +137,73 @@ export class PiManagedAgentAdapter implements ManagedAgentHostAdapter {
   }
 
   async createRoot(input: CreateManagedRootInput): Promise<ManagedHostSessionHandle> {
+    const reserved = await this.prepareRoot(input);
+    return await this.activateRoot({ root: reserved, idempotencyKey: input.idempotencyKey });
+  }
+
+  async prepareRoot(input: CreateManagedRootInput): Promise<ManagedHostSessionHandle> {
+    await this.ensureRegistryLoaded();
     assertNoPiSkillDiscovery(input.loadSkills);
+    const replay = [...this.roots.values()].find((record) => record.input.idempotencyKey === input.idempotencyKey);
+    if (replay) {
+      if (canonicalJson(replay.input) !== canonicalJson(input)) throw new Error("PI_MANAGED_IDEMPOTENCY_CONFLICT: create_root");
+      return { ...replay.handle };
+    }
     const sdk = await this.loadSdk();
     const manager = sdk.SessionManager.create(input.workingDirectory);
-    const session = await this.createSession({
-      sdk,
-      manager,
-      cwd: input.workingDirectory,
-      model: input.model,
-      tools: input.tools,
-      terminalTool: createRootDecisionTool(() => {}),
-      terminalToolName: rootToolName,
+    const provisionalHandle = managerSessionHandle(manager);
+    this.pendingRootManagers.set(provisionalHandle.sessionId, manager);
+    const recordInput = { ...input, tools: [...input.tools], loadSkills: [...input.loadSkills] };
+    this.roots.set(provisionalHandle.sessionId, {
+      input: recordInput,
+      handle: provisionalHandle,
     });
+    await this.persistRegistry();
+    return provisionalHandle;
+  }
+
+  async activateRoot(input: ActivateManagedRootInput): Promise<ManagedHostSessionHandle> {
+    await this.ensureRegistryLoaded();
+    const root = this.requireRoot(input.root.sessionId);
+    if (root.input.idempotencyKey !== input.idempotencyKey) throw new Error("PI_MANAGED_IDEMPOTENCY_CONFLICT: activate_root");
+    const sdk = await this.loadSdk();
+    const manager = this.pendingRootManagers.get(input.root.sessionId);
+    if (!manager) {
+      const inspected = await this.inspectHandle(sdk, root.handle);
+      if (inspected.sessionStatus === "resumable") return inspected;
+      throw new Error(`PI_MANAGED_ROOT_RESERVATION_NOT_ACTIVATABLE: ${input.root.sessionId}`);
+    }
+    let session: PiSession;
+    try {
+      session = await this.createSession({
+        sdk,
+        manager,
+        cwd: root.input.workingDirectory,
+        model: root.input.model,
+        tools: root.input.tools,
+        terminalTool: createRootDecisionTool(() => {}),
+        terminalToolName: rootToolName,
+      });
+    } catch (error) {
+      throw error;
+    }
     const handle = sessionHandle(session, manager);
+    if (handle.sessionId !== root.handle.sessionId || handle.sessionFile !== root.handle.sessionFile) {
+      session.dispose();
+      throw new Error("PI_MANAGED_SESSION_IDENTITY_CHANGED_DURING_CREATE");
+    }
     this.roots.set(handle.sessionId, {
-      input: { ...input, tools: [...input.tools], loadSkills: [...input.loadSkills] },
+      input: root.input,
       handle,
     });
+    await this.persistRegistry();
+    this.pendingRootManagers.delete(handle.sessionId);
     session.dispose();
     return handle;
   }
 
   async runRootTurn(input: RunManagedRootTurnInput): Promise<ManagedRootDecisionObservation> {
+    await this.ensureRegistryLoaded();
     const root = this.requireRoot(input.root.sessionId);
     this.assertRootActive(input.root.sessionId);
     let decision: RootDecision | undefined;
@@ -160,51 +223,100 @@ export class PiManagedAgentAdapter implements ManagedAgentHostAdapter {
   }
 
   async forkChildren(input: ForkManagedChildrenInput): Promise<ManagedHostChildHandle[]> {
+    await this.ensureRegistryLoaded();
     this.requireRoot(input.root.sessionId);
     this.assertRootActive(input.root.sessionId);
+    const replay = this.childrenFor(input.root.sessionId)
+      .filter((record) => record.forkIdempotencyKey === input.idempotencyKey);
+    const expectedTaskIds = [...input.tasks].map((task) => task.task_id).sort();
+    const unexpected = replay.find((record) => !expectedTaskIds.includes(record.task.task_id));
+    if (unexpected) throw new Error("PI_MANAGED_IDEMPOTENCY_CONFLICT: fork_children");
+    const replayByTaskId = new Map(replay.map((record) => [record.task.task_id, record]));
     const sdk = await this.loadSdk();
-    const semaphore = new Semaphore(Math.min(
-      this.runtimeMaxParallel,
-      positiveInteger(input.maxParallel, "maxParallel"),
-    ));
+    const parallelLimit = Math.min(this.runtimeMaxParallel, positiveInteger(input.maxParallel, "maxParallel"));
+    const semaphore = replay[0]?.semaphore ?? new Semaphore(parallelLimit);
     const orderedTasks = [...input.tasks].sort((left, right) => left.task_id.localeCompare(right.task_id));
     const handles: ManagedHostChildHandle[] = [];
     for (const task of orderedTasks) {
       const profile = input.profiles[task.profile];
       if (!profile) throw new Error(`MANAGED_AGENT_PROFILE_UNKNOWN: ${task.profile}`);
       assertNoPiSkillDiscovery(profile.load_skills ?? []);
+      const normalizedTask = {
+        ...task,
+        depends_on: [...task.depends_on],
+        read_scope: [...task.read_scope],
+        write_scope: [...task.write_scope],
+      };
+      const normalizedProfile = { ...profile, tools: [...profile.tools], load_skills: [...(profile.load_skills ?? [])] };
+      let existing = replayByTaskId.get(task.task_id);
+      if (existing && !existing.activated) {
+        const inspected = await this.inspectHandle(sdk, existing.handle);
+        if (inspected.sessionStatus === "resumable") {
+          existing.handle = inspected;
+          existing.activated = true;
+          await this.persistRegistry();
+        } else {
+          this.children.delete(existing.handle.sessionId);
+          replayByTaskId.delete(task.task_id);
+          await this.persistRegistry();
+          existing = undefined;
+        }
+      }
+      if (existing) {
+        if (existing.parallelLimit !== parallelLimit || canonicalJson(existing.task) !== canonicalJson(normalizedTask) || canonicalJson(existing.profile) !== canonicalJson(normalizedProfile)) {
+          throw new Error("PI_MANAGED_IDEMPOTENCY_CONFLICT: fork_children");
+        }
+        handles.push({ ...existing.handle });
+        continue;
+      }
       const cwd = task.workspace_path ?? this.workingDirectory;
       const manager = sdk.SessionManager.forkFrom(input.root.sessionFile, cwd, undefined, {
         parentSession: input.root.sessionFile,
       });
-      const session = await this.createSession({
-        sdk,
-        manager,
-        cwd,
-        model: profile.model,
-        tools: profile.tools,
-        terminalTool: createTaskResultTool(() => {}),
-        terminalToolName: childToolName,
-      });
-      const base = sessionHandle(session, manager);
-      const handle: ManagedHostChildHandle = {
-        ...base,
+      const provisionalHandle: ManagedHostChildHandle = {
+        ...managerSessionHandle(manager),
         runId: `run:${task.task_id}:1`,
         taskId: task.task_id,
         parentSessionId: input.root.sessionId,
       };
-      this.children.set(handle.sessionId, {
+      const record = {
         rootSessionId: input.root.sessionId,
-        task: {
-          ...task,
-          depends_on: [...task.depends_on],
-          read_scope: [...task.read_scope],
-          write_scope: [...task.write_scope],
-        },
-        profile: { ...profile, tools: [...profile.tools], load_skills: [...(profile.load_skills ?? [])] },
-        handle,
+        forkIdempotencyKey: input.idempotencyKey,
+        parallelLimit,
+        activated: false,
+        task: normalizedTask,
+        profile: normalizedProfile,
+        handle: provisionalHandle,
         semaphore,
-      });
+      };
+      this.children.set(provisionalHandle.sessionId, record);
+      await this.persistRegistry();
+      let session: PiSession;
+      try {
+        session = await this.createSession({
+          sdk,
+          manager,
+          cwd,
+          model: profile.model,
+          tools: profile.tools,
+          terminalTool: createTaskResultTool(() => {}),
+          terminalToolName: childToolName,
+        });
+      } catch (error) {
+        this.children.delete(provisionalHandle.sessionId);
+        await this.persistRegistry();
+        throw error;
+      }
+      const base = sessionHandle(session, manager);
+      if (base.sessionId !== provisionalHandle.sessionId || base.sessionFile !== provisionalHandle.sessionFile) {
+        this.children.delete(provisionalHandle.sessionId);
+        await this.persistRegistry();
+        session.dispose();
+        throw new Error("PI_MANAGED_SESSION_IDENTITY_CHANGED_DURING_FORK");
+      }
+      const handle: ManagedHostChildHandle = { ...provisionalHandle, ...base };
+      this.children.set(handle.sessionId, { ...record, handle, activated: true });
+      await this.persistRegistry();
       session.dispose();
       handles.push(handle);
     }
@@ -212,8 +324,10 @@ export class PiManagedAgentAdapter implements ManagedAgentHostAdapter {
   }
 
   async runChildTurn(input: RunManagedChildTurnInput): Promise<ManagedTaskResultObservation> {
+    await this.ensureRegistryLoaded();
     const child = this.requireChild(input.child.sessionId);
-    const release = await child.semaphore.acquire();
+    const releaseRoot = await child.semaphore.acquire();
+    const releaseGlobal = await this.globalChildSemaphore.acquire();
     try {
       this.assertRootActive(child.rootSessionId);
       let result: TaskResult | undefined;
@@ -233,11 +347,13 @@ export class PiManagedAgentAdapter implements ManagedAgentHostAdapter {
         () => result,
       );
     } finally {
-      release();
+      releaseGlobal();
+      releaseRoot();
     }
   }
 
   async resumeSession(input: ResumeManagedSessionInput): Promise<ManagedHostTurnObservation> {
+    await this.ensureRegistryLoaded();
     if (input.expectedArtifactKind === "root_decision") {
       const root = this.requireRoot(input.session.sessionId);
       this.assertRootActive(input.session.sessionId);
@@ -275,6 +391,7 @@ export class PiManagedAgentAdapter implements ManagedAgentHostAdapter {
   }
 
   async inspectTree(input: InspectManagedTreeInput): Promise<ManagedHostTreeObservation> {
+    await this.ensureRegistryLoaded();
     const sdk = await this.loadSdk();
     const root = await this.inspectHandle(sdk, input.root);
     const children = await Promise.all(this.childrenFor(input.root.sessionId)
@@ -283,8 +400,10 @@ export class PiManagedAgentAdapter implements ManagedAgentHostAdapter {
   }
 
   async abortTree(input: AbortManagedTreeInput): Promise<ManagedHostTreeObservation> {
+    await this.ensureRegistryLoaded();
     this.requireRoot(input.root.sessionId);
     this.abortedRoots.add(input.root.sessionId);
+    await this.persistRegistry();
     const descendants = this.childrenFor(input.root.sessionId)
       .map((record) => this.active.get(record.handle.sessionId))
       .filter((record): record is ActiveSession => record !== undefined);
@@ -307,6 +426,49 @@ export class PiManagedAgentAdapter implements ManagedAgentHostAdapter {
     const raw = await this.loader();
     requirePiSdk(raw);
     return raw as PiSdk;
+  }
+
+  private async ensureRegistryLoaded(): Promise<void> {
+    this.registryLoaded ??= this.loadRegistry();
+    await this.registryLoaded;
+  }
+
+  private async loadRegistry(): Promise<void> {
+    let value: DurableManagedRegistry;
+    try {
+      value = parseDurableRegistry(JSON.parse(await readFile(this.registryPath, "utf8")));
+    } catch (error) {
+      if (nodeErrorCode(error) === "ENOENT") return;
+      throw new Error(`PI_MANAGED_REGISTRY_INVALID: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const semaphores = new Map<string, Semaphore>();
+    for (const root of value.roots) {
+      this.roots.set(root.handle.sessionId, cloneRootRecord(root));
+    }
+    for (const child of value.children) {
+      if (!this.roots.has(child.rootSessionId)) throw new Error(`PI_MANAGED_REGISTRY_INVALID: child root ${child.rootSessionId} is missing`);
+      const semaphore = semaphores.get(child.rootSessionId) ?? new Semaphore(Math.min(this.runtimeMaxParallel, child.parallelLimit));
+      semaphores.set(child.rootSessionId, semaphore);
+      this.children.set(child.handle.sessionId, { ...cloneChildRecord(child), semaphore });
+    }
+    for (const sessionId of value.abortedRootIds) this.abortedRoots.add(sessionId);
+  }
+
+  private async persistRegistry(): Promise<void> {
+    this.registryWrite = this.registryWrite.then(async () => {
+      const directory = join(this.workingDirectory, ".northstar", "runtime");
+      const temporaryPath = `${this.registryPath}.tmp`;
+      const registry: DurableManagedRegistry = {
+        schemaVersion: "1.0",
+        roots: [...this.roots.values()].sort((left, right) => left.handle.sessionId.localeCompare(right.handle.sessionId)).map(cloneRootRecord),
+        children: [...this.children.values()].sort((left, right) => left.handle.sessionId.localeCompare(right.handle.sessionId)).map(({ semaphore: _semaphore, ...record }) => cloneChildRecord(record)),
+        abortedRootIds: [...this.abortedRoots].sort(),
+      };
+      await mkdir(directory, { recursive: true });
+      await writeFile(temporaryPath, `${JSON.stringify(registry)}\n`, { encoding: "utf8", mode: 0o600 });
+      await rename(temporaryPath, this.registryPath);
+    });
+    await this.registryWrite;
   }
 
   private async createSession(input: {
@@ -490,6 +652,19 @@ function sessionHandle(session: PiSession, manager: PiSessionManager): ManagedHo
   };
 }
 
+function managerSessionHandle(manager: PiSessionManager): ManagedHostSessionHandle {
+  const sessionId = manager.getSessionId();
+  const sessionFile = manager.getSessionFile();
+  if (!sessionId || !sessionFile) throw new Error("HOST_SDK_CONFIG_INVALID: Pi managed root intent is not durable");
+  return {
+    host: "pi",
+    sessionId,
+    sessionFile,
+    sessionStatus: "unknown",
+    executionStatus: "idle",
+  };
+}
+
 function requireSessionFile(session: PiSession, manager: PiSessionManager): string {
   const sessionFile = session.sessionFile ?? manager.getSessionFile();
   if (!sessionFile) throw new Error("HOST_SDK_CONFIG_INVALID: Pi managed session did not provide a persisted session file");
@@ -584,6 +759,94 @@ function eventError(event: unknown): boolean {
 
 function nodeErrorCode(error: unknown): unknown {
   return (error as { code?: unknown })?.code;
+}
+
+function parseDurableRegistry(value: unknown): DurableManagedRegistry {
+  if (!isRecord(value) || value.schemaVersion !== "1.0" || !Array.isArray(value.roots) || !Array.isArray(value.children) || !Array.isArray(value.abortedRootIds)) {
+    throw new Error("registry envelope is invalid");
+  }
+  for (const root of value.roots) {
+    if (!isRecord(root) || !isRecord(root.input) || !isSessionHandle(root.handle) || typeof root.input.idempotencyKey !== "string") {
+      throw new Error("registry root record is invalid");
+    }
+  }
+  for (const child of value.children) {
+    if (
+      !isRecord(child) ||
+      typeof child.rootSessionId !== "string" ||
+      typeof child.forkIdempotencyKey !== "string" ||
+      !Number.isSafeInteger(child.parallelLimit) ||
+      Number(child.parallelLimit) < 1 ||
+      typeof child.activated !== "boolean" ||
+      !isRecord(child.task) ||
+      !isRecord(child.profile) ||
+      !isChildHandle(child.handle)
+    ) {
+      throw new Error("registry child record is invalid");
+    }
+  }
+  if (!value.abortedRootIds.every((entry) => typeof entry === "string")) throw new Error("registry aborted roots are invalid");
+  return {
+    schemaVersion: "1.0",
+    roots: value.roots.map((root) => cloneRootRecord(root as unknown as RootRecord)),
+    children: value.children.map((child) => cloneChildRecord(child as unknown as Omit<ChildRecord, "semaphore">)),
+    abortedRootIds: [...value.abortedRootIds] as string[],
+  };
+}
+
+function cloneRootRecord(record: RootRecord): RootRecord {
+  return {
+    input: {
+      ...record.input,
+      tools: [...record.input.tools],
+      loadSkills: [...record.input.loadSkills],
+    },
+    handle: { ...record.handle },
+  };
+}
+
+function cloneChildRecord(record: Omit<ChildRecord, "semaphore">): Omit<ChildRecord, "semaphore"> {
+  return {
+    ...record,
+    task: {
+      ...record.task,
+      depends_on: [...record.task.depends_on],
+      read_scope: [...record.task.read_scope],
+      write_scope: [...record.task.write_scope],
+    },
+    profile: {
+      ...record.profile,
+      tools: [...record.profile.tools],
+      load_skills: [...(record.profile.load_skills ?? [])],
+    },
+    handle: { ...record.handle },
+  };
+}
+
+function isSessionHandle(value: unknown): value is ManagedHostSessionHandle {
+  return isRecord(value) && value.host === "pi" && typeof value.sessionId === "string" && typeof value.sessionFile === "string";
+}
+
+function isChildHandle(value: unknown): value is ManagedHostChildHandle {
+  return isSessionHandle(value) && typeof value.runId === "string" && typeof value.taskId === "string" && typeof value.parentSessionId === "string";
+}
+
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(canonicalValue(value));
+}
+
+function canonicalValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  if (isRecord(value)) {
+    return Object.fromEntries(Object.entries(value)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, nested]) => [key, canonicalValue(nested)]));
+  }
+  return value;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function positiveInteger(value: number, field: string): number {

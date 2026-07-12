@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWatchCycleWithCachedProduction, createWatchOrchestratorRunner, runWatchCycleWithProductionIntake } from "../../src/cli/watch-command.ts";
@@ -23,6 +23,48 @@ test("reconcile result schema enumerates all typed next_action values", () => {
   assert.deepEqual(enumValues, [...reconcileNextActionValues]);
   assert.equal(enumValues.includes("exception_resolved"), true);
   assert.equal(enumValues.includes("release_artifact_rejected"), true);
+});
+
+test("workflow v3 runs at most one managed host command per issue per cycle", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "northstar-managed-cycle-command-"));
+  const store = SqliteControlPlaneStore.open(join(dir, "control-plane.sqlite"));
+  const workflowPath = join(dir, "managed-workflow.json");
+  await writeFile(workflowPath, managedWorkflowYamlForCycleTest(), "utf8");
+  let managedCommands = 0;
+
+  try {
+    store.createIssue(newIssueSnapshot("github:901", {
+      lifecycle_state: "ready",
+      stage_cursor: "implementation",
+      runtime_context_json: {
+        issue_packet: { issue_number: "901", title: "Managed cycle", raw_text: "Run one command" },
+      },
+    }));
+    const orchestrator = createProductionOrchestrator({
+      store,
+      host: new QueuedHostSessionBridge(),
+      domain: new FakeDomainDriver(),
+      managedSupervisor: {
+        async reconcile(issueId: string) {
+          managedCommands += 1;
+          return store.getIssue(issueId);
+        },
+        async cancel(issueId: string) {
+          return store.getIssue(issueId);
+        },
+      },
+      workflowPath,
+      now: () => "2026-07-12T00:00:01.000Z",
+      leaseTimeoutSeconds: 600,
+      roleOverrides: {},
+    });
+
+    await orchestrator.runCycle({ autoRelease: false, maxStarts: 1 });
+    assert.equal(managedCommands, 1);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("watch delegates business flow to orchestrator runner", async () => {
@@ -3382,4 +3424,52 @@ async function waitForProgress(events: string[], event: string): Promise<void> {
     if (events.includes(event)) return;
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
+}
+
+function managedWorkflowYamlForCycleTest(): string {
+  return `workflow:
+  id: managed_cycle_test
+  version: "3.0"
+  domain: software_development
+  required_host_capabilities:
+    - durable_session
+    - fork_child
+    - resume_session
+    - abort_run
+    - structured_decision
+    - parallel_children
+  agent_profiles:
+    scout:
+      model: anthropic/test-model
+      tools:
+        - read
+      workspace_mode: read_only
+  roles:
+    implementation_root:
+      run_mode: managed_root
+      agent: engineering_root
+      model: anthropic/test-model
+      load_skills:
+        - northstar-implementation-artifact-guard
+      decision_artifact: root_decision
+      artifact: implementation_result
+      timeout_seconds: 600
+      delegation:
+        strategy: root_planned
+        allowed_profiles:
+          - scout
+        max_tasks: 2
+        max_parallel: 1
+        max_depth: 1
+        max_correction_rounds: 1
+        required_outcomes:
+          - implementation_complete
+      session_policy:
+        resume: preferred
+        compact_before_replace: true
+  stages:
+    implementation:
+      lifecycle_state: running
+      role: implementation_root
+`;
 }

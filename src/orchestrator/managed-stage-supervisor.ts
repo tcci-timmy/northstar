@@ -6,9 +6,10 @@ import type {
   ManagedRootDecisionObservation,
   ManagedTaskResultObservation,
 } from "../adapters/host/managed-agent.ts";
+import { applyRoleSkillsToPrompt } from "../adapters/host/skill-loader.ts";
 import { validateArtifactPayload } from "../runtime/artifacts.ts";
 import { evaluateManagedStageBarrier, readyManagedTaskIds } from "../runtime/managed-stage-policy.ts";
-import { applyRuntimeEvents, isLifecycleState, type RuntimeEvent } from "../runtime/state-machine.ts";
+import { applyRuntimeEvents, createOwnerLease, type RuntimeEvent } from "../runtime/state-machine.ts";
 import { SqliteControlPlaneStore } from "../runtime/store.ts";
 import type { HistoryEntry, IssueSnapshot } from "../types/control-plane.ts";
 import type { ManagedAgentRun, ManagedStageSession, ManagedTask, RootDecision, TaskResult } from "../types/managed-agent.ts";
@@ -27,14 +28,16 @@ export type ManagedStageCommand =
   | { type: "run_root_turn"; stageSessionId: string; idempotencyKey: string }
   | { type: "resume_root"; stageSessionId: string; idempotencyKey: string }
   | { type: "fork_children"; stageSessionId: string; taskIds: string[]; idempotencyKey: string }
-  | { type: "run_child_turn"; stageSessionId: string; runId: string; taskId: string; idempotencyKey: string }
+  | { type: "run_child_batch"; stageSessionId: string; runs: Array<{ runId: string; taskId: string }>; idempotencyKey: string }
   | { type: "resume_child"; stageSessionId: string; runId: string; taskId: string; idempotencyKey: string }
   | { type: "inspect_tree"; stageSessionId: string; idempotencyKey: string }
   | { type: "none" };
 
 interface ManagedSupervisorState {
   rootDecisionRetries: Record<string, number>;
+  rootDecisionRejections: Record<string, string[]>;
   taskResultRetries: Record<string, number>;
+  taskResultRejections: Record<string, string[]>;
 }
 
 export function nextManagedStageCommand(input: {
@@ -105,14 +108,13 @@ export function nextManagedStageCommand(input: {
     };
   }
 
-  const queuedRun = runs.find((run) => run.status === "queued");
-  if (queuedRun) {
+  const queuedRuns = runs.filter((run) => run.status === "queued").slice(0, Math.max(0, input.availableChildSlots));
+  if (queuedRuns.length > 0) {
     return {
-      type: "run_child_turn",
+      type: "run_child_batch",
       stageSessionId: session.stage_session_id,
-      runId: queuedRun.run_id,
-      taskId: queuedRun.task_id,
-      idempotencyKey: `managed-child-turn:${queuedRun.run_id}:${queuedRun.attempt}`,
+      runs: queuedRuns.map((run) => ({ runId: run.run_id, taskId: run.task_id })),
+      idempotencyKey: `managed-child-batch:${session.stage_session_id}:${queuedRuns.map((run) => `${run.run_id}:${run.attempt}`).join(",")}`,
     };
   }
 
@@ -132,15 +134,18 @@ export class ManagedStageSupervisor {
   private readonly workflow: WorkflowDefinition;
   private readonly now: () => string;
   private readonly managedChildTimeoutSeconds: number;
+  private readonly leaseTimeoutSeconds: number;
+  private readonly maxActiveRoots: number;
   private readonly workflowDigest: string;
   private readonly rootRoleDigests: Record<string, string>;
   private readonly profileDigests: Record<string, string>;
   private readonly workingDirectory: string;
-  private readonly rootPrompt: string;
+  private readonly rootPrompt: (stage: string, role: RoleDefinition) => string;
   private readonly rootCorrectionPrompt: string;
   private readonly childPrompt: (task: ManagedTask) => string;
   private readonly childCorrectionPrompt: (task: ManagedTask) => string;
   private readonly decisionRetryAttempts: number;
+  private pendingRootCreations = 0;
 
   constructor(input: {
     store: SqliteControlPlaneStore;
@@ -148,17 +153,21 @@ export class ManagedStageSupervisor {
     workflow: WorkflowDefinition;
     now: () => string;
     managedChildTimeoutSeconds: number;
+    leaseTimeoutSeconds: number;
+    maxActiveRoots: number;
     workflowDigest: string;
     rootRoleDigests: Record<string, string>;
     profileDigests: Record<string, string>;
     workingDirectory: string;
-    rootPrompt: string;
+    rootPrompt: string | ((stage: string, role: RoleDefinition) => string);
     rootCorrectionPrompt: string;
     childPrompt: (task: ManagedTask) => string;
     childCorrectionPrompt: (task: ManagedTask) => string;
     decisionRetryAttempts: number;
   }) {
     positiveInteger(input.managedChildTimeoutSeconds, "managedChildTimeoutSeconds");
+    positiveInteger(input.leaseTimeoutSeconds, "leaseTimeoutSeconds");
+    positiveInteger(input.maxActiveRoots, "maxActiveRoots");
     positiveInteger(input.decisionRetryAttempts, "decisionRetryAttempts");
     validateDigest(input.workflowDigest, "workflowDigest");
     validateExactDigestMap(
@@ -169,18 +178,23 @@ export class ManagedStageSupervisor {
       "rootRoleDigests",
     );
     validateExactDigestMap(input.profileDigests, Object.keys(input.workflow.agent_profiles ?? {}), "profileDigests");
-    boundedPrompt(input.rootPrompt);
+    if (!input.host.prepareRoot || !input.host.activateRoot) {
+      throw new Error("MANAGED_AGENT_TWO_PHASE_ROOT_REQUIRED");
+    }
+    if (typeof input.rootPrompt === "string") boundedPrompt(input.rootPrompt);
     boundedPrompt(input.rootCorrectionPrompt);
     this.store = input.store;
     this.host = input.host;
     this.workflow = input.workflow;
     this.now = input.now;
     this.managedChildTimeoutSeconds = input.managedChildTimeoutSeconds;
+    this.leaseTimeoutSeconds = input.leaseTimeoutSeconds;
+    this.maxActiveRoots = input.maxActiveRoots;
     this.workflowDigest = input.workflowDigest;
     this.rootRoleDigests = { ...input.rootRoleDigests };
     this.profileDigests = { ...input.profileDigests };
     this.workingDirectory = input.workingDirectory;
-    this.rootPrompt = input.rootPrompt;
+    this.rootPrompt = typeof input.rootPrompt === "string" ? () => input.rootPrompt as string : input.rootPrompt;
     this.rootCorrectionPrompt = input.rootCorrectionPrompt;
     this.childPrompt = input.childPrompt;
     this.childCorrectionPrompt = input.childCorrectionPrompt;
@@ -195,7 +209,7 @@ export class ManagedStageSupervisor {
     const role = stageDefinition && this.workflow.roles[stageDefinition.role];
     if (!stageDefinition || !role || role.run_mode !== "managed_root" || !role.delegation) return snapshot;
     const activeRuns = runsForSession(snapshot, snapshot.runtime_context_json.stage_sessions?.[stage]?.stage_session_id ?? "")
-      .filter((run) => run.status === "queued" || run.status === "running" || run.status === "cancelling").length;
+      .filter((run) => run.status === "running" || run.status === "cancelling").length;
     const command = nextManagedStageCommand({
       snapshot,
       stage,
@@ -209,23 +223,32 @@ export class ManagedStageSupervisor {
       availableChildSlots: Math.max(0, role.delegation.max_parallel - activeRuns),
     });
     if (command.type === "none") return snapshot;
+    if (command.type === "create_root") {
+      const activeRoots = this.store.listActiveIssues().filter(hasActiveManagedRoot).length;
+      if (activeRoots + this.pendingRootCreations >= this.maxActiveRoots) return snapshot;
+      this.pendingRootCreations += 1;
+    }
 
-    const planned = this.persistPlanned(snapshot, command);
-    switch (command.type) {
-      case "create_root":
-        return this.createRoot(planned, stage, role, command);
-      case "run_root_turn":
-        return this.runRootTurn(planned, stage, command, false);
-      case "resume_root":
-        return this.runRootTurn(planned, stage, command, true);
-      case "fork_children":
-        return this.forkChildren(planned, stage, role, command);
-      case "run_child_turn":
-        return this.runChildTurn(planned, command, false);
-      case "resume_child":
-        return this.runChildTurn(planned, command, true);
-      case "inspect_tree":
-        return this.inspectTree(planned, stage, command);
+    try {
+      const planned = this.persistPlanned(snapshot, command);
+      switch (command.type) {
+        case "create_root":
+          return await this.createRoot(planned, stage, role, command);
+        case "run_root_turn":
+          return await this.runRootTurn(planned, stage, command, false);
+        case "resume_root":
+          return await this.runRootTurn(planned, stage, command, true);
+        case "fork_children":
+          return await this.forkChildren(planned, stage, role, command);
+        case "run_child_batch":
+          return await this.runChildBatch(planned, command);
+        case "resume_child":
+          return await this.runChildTurn(planned, command, true);
+        case "inspect_tree":
+          return await this.inspectTree(planned, stage, command);
+      }
+    } finally {
+      if (command.type === "create_root") this.pendingRootCreations -= 1;
     }
   }
 
@@ -234,10 +257,11 @@ export class ManagedStageSupervisor {
     const stage = snapshot.runtime_context_json.stage_cursor;
     const session = stage ? snapshot.runtime_context_json.stage_sessions?.[stage] : undefined;
     if (!stage || !session) return snapshot;
+    if (managedCancellationCompleted(snapshot, session.stage_session_id)) return snapshot;
     const idempotencyKey = `managed-tree-abort:${session.stage_session_id}:${session.generation}`;
     const reasonCode = boundedCode(reason);
     const cancelled = this.apply(snapshot, [{
-      type: "managed_stage_cancelled",
+      type: "managed_stage_cancel_requested",
       stage_session_id: session.stage_session_id,
       root_session_id: session.root_session_id,
       root_generation: session.generation,
@@ -259,14 +283,41 @@ export class ManagedStageSupervisor {
     });
     validateSessionHandle(observation.root);
     if (observation.root.sessionId !== session.root_session_id) throw new Error("Managed abort observation root identity is invalid");
-    const result = this.apply(planned, [{
-      type: "managed_stage_reconciled",
+    const abortedRuns = validateAbortedChildren(planned, session, observation.children);
+    const result = this.apply(planned, [
+      ...abortedRuns.map(({ run, task }) => ({
+        type: "managed_stage_cancelled" as const,
+        stage_session_id: session.stage_session_id,
+        root_session_id: session.root_session_id,
+        root_generation: session.generation,
+        task_id: task.task_id,
+        run_id: run.run_id,
+        at: observation.observedAt,
+      })),
+      {
+        type: "managed_stage_cancelled",
+        stage_session_id: session.stage_session_id,
+        root_session_id: session.root_session_id,
+        root_generation: session.generation,
+        at: observation.observedAt,
+      },
+      {
+        type: "managed_stage_reconciled",
+        stage_session_id: session.stage_session_id,
+        root_session_id: session.root_session_id,
+        root_generation: session.generation,
+        root_session_status: observation.root.sessionStatus,
+        at: observation.observedAt,
+      },
+    ]);
+    if (result.operatorMessages.length > 0) {
+      throw new Error(result.operatorMessages.map((message) => `${message.code}: ${message.message}`).join("; "));
+    }
+    result.history.push(history("stage_tree_cancelled", observation.observedAt, {
       stage_session_id: session.stage_session_id,
       root_session_id: session.root_session_id,
-      root_generation: session.generation,
-      root_session_status: observation.root.sessionStatus,
-      at: observation.observedAt,
-    }]);
+      cancelled_run_ids: abortedRuns.map(({ run }) => run.run_id).sort(),
+    }));
     return this.persistResult(issueId, result);
   }
 
@@ -276,7 +327,8 @@ export class ManagedStageSupervisor {
       idempotency_key: command.idempotencyKey,
       ...(command.type === "create_root" ? { stage: command.stage } : { stage_session_id: command.stageSessionId }),
       ...(command.type === "fork_children" ? { task_ids: command.taskIds } : {}),
-      ...(command.type === "run_child_turn" || command.type === "resume_child" ? { task_id: command.taskId, run_id: command.runId } : {}),
+      ...(command.type === "run_child_batch" ? { run_ids: command.runs.map((run) => run.runId), task_ids: command.runs.map((run) => run.taskId) } : {}),
+      ...(command.type === "resume_child" ? { task_id: command.taskId, run_id: command.runId } : {}),
     });
     if (command.type !== "fork_children") {
       const next = structuredClone(snapshot);
@@ -298,7 +350,11 @@ export class ManagedStageSupervisor {
   ): Promise<IssueSnapshot> {
     const issueNumber = issueNumberOf(snapshot);
     const stageSessionId = `stage:${snapshot.issue_id}:${stage}:1`;
-    const handle = await this.host.createRoot({
+    const rootPrompt = applyRoleSkillsToPrompt(
+      rootPromptForSnapshot(this.rootPrompt(stage, role), snapshot, stage, role),
+      role.load_skills,
+    ).prompt;
+    const createInput = {
       issueId: snapshot.issue_id,
       issueNumber,
       stage,
@@ -306,28 +362,54 @@ export class ManagedStageSupervisor {
       roleName: command.roleName,
       model: role.model ?? role.agent,
       tools: [],
-      loadSkills: [...role.load_skills],
+      loadSkills: [],
       workingDirectory: this.workingDirectory,
-      prompt: this.rootPrompt,
+      prompt: rootPrompt,
       idempotencyKey: command.idempotencyKey,
-    });
+    };
+    const handle = await this.host.prepareRoot(createInput);
     validateSessionHandle(handle);
     const rootRoleDigest = this.rootRoleDigests[command.roleName];
     validateDigest(rootRoleDigest, `rootRoleDigests.${command.roleName}`);
-    const result = this.apply(snapshot, [{
-      type: "managed_stage_root_created",
-      stage,
-      stage_session_id: stageSessionId,
-      root_session_id: handle.sessionId,
-      root_generation: 1,
-      session_file: handle.sessionFile,
-      workflow_id: this.workflow.id,
-      workflow_version: this.workflow.version,
-      workflow_digest: this.workflowDigest,
-      root_role_digest: rootRoleDigest,
-      at: this.now(),
-    }]);
-    return this.persistResult(snapshot.issue_id, result);
+    const at = this.now();
+    const result = this.apply(snapshot, [
+      {
+        type: "claim_owner_lease",
+        lease: createOwnerLease({
+          lease_id: `managed-lease:${stageSessionId}:1`,
+          root_session_id: handle.sessionId,
+          role: command.roleName,
+          now: at,
+          ttl_seconds: this.leaseTimeoutSeconds,
+        }),
+      },
+      {
+        type: "managed_stage_root_created",
+        stage,
+        stage_session_id: stageSessionId,
+        root_session_id: handle.sessionId,
+        root_generation: 1,
+        session_file: handle.sessionFile,
+        workflow_id: this.workflow.id,
+        workflow_version: this.workflow.version,
+        workflow_digest: this.workflowDigest,
+        root_role_digest: rootRoleDigest,
+        at,
+      },
+    ]);
+    if (result.operatorMessages.length > 0) {
+      throw new Error(result.operatorMessages.map((message) => `${message.code}: ${message.message}`).join("; "));
+    }
+    const persisted = this.persistResult(snapshot.issue_id, result);
+    const activated = await this.host.activateRoot({
+      root: handle,
+      idempotencyKey: command.idempotencyKey,
+    });
+    validateSessionHandle(activated);
+    if (activated.sessionId !== handle.sessionId || activated.sessionFile !== handle.sessionFile) {
+      throw new Error("Managed root activation changed the reserved session identity");
+    }
+    return persisted;
   }
 
   private async runRootTurn(
@@ -337,16 +419,23 @@ export class ManagedStageSupervisor {
     correction: boolean,
   ): Promise<IssueSnapshot> {
     const session = requiredSession(snapshot, stage, command.stageSessionId);
+    const role = this.workflow.roles[session.role_name];
+    if (!role) throw new Error(`Managed root role ${session.role_name} not found`);
     const observation = correction
       ? await this.host.resumeSession({
           session: rootHandle(session),
-          prompt: this.rootCorrectionPrompt,
+          prompt: rootCorrectionPromptFor(
+            this.rootCorrectionPrompt,
+            snapshot,
+            session,
+            readSupervisorState(snapshot),
+          ),
           expectedArtifactKind: "root_decision",
           idempotencyKey: command.idempotencyKey,
         })
       : await this.host.runRootTurn({
           root: rootHandle(session),
-          prompt: this.rootPrompt,
+          prompt: rootPromptForSnapshot(this.rootPrompt(stage, role), snapshot, stage, role),
           expectedDecisionRound: session.decision_round + 1,
           idempotencyKey: command.idempotencyKey,
         });
@@ -413,14 +502,40 @@ export class ManagedStageSupervisor {
         delegationPolicy: this.workflow.roles[session.role_name]?.delegation,
       });
       if (barrier.status !== "accept_stage_artifact") {
-        return this.rejectRootDecision(snapshot, session, "managed_root_decision_semantic_invalid");
+        return this.rejectRootDecision(snapshot, session, barrier.reasons);
       }
-      this.completeManagedStage(result.snapshot, session, barrier.transition);
-      result.history.push(history("managed_stage_completed", this.now(), {
-        stage_session_id: session.stage_session_id,
-        transition: barrier.transition,
-        target_stage: result.snapshot.runtime_context_json.stage_cursor,
-      }));
+      const completion = barrier.transition === "advance"
+        ? this.apply(result.snapshot, [{
+            type: "managed_stage_completed",
+            stage_session_id: session.stage_session_id,
+            root_session_id: session.root_session_id,
+            root_generation: session.generation,
+            transition: barrier.transition,
+            at: this.now(),
+          }])
+        : this.apply(result.snapshot, [{
+            type: "exception_raised",
+            at: this.now(),
+            category: `managed_stage_${barrier.transition}`,
+            severity: barrier.transition === "fail" ? "terminal" : barrier.transition === "block" ? "blocked" : "retryable",
+            retryable: barrier.transition === "retry" || barrier.transition === "return",
+            summary: rootObservation.decision.stage_artifact.summary,
+            artifact_kind: rootObservation.decision.stage_artifact.artifact_kind,
+            status: rootObservation.decision.stage_artifact.status,
+            dedupe_key: `managed-stage:${session.stage_session_id}:${rootObservation.decision.decision_id}`,
+            payload: {
+              transition: barrier.transition,
+              failure_owner: rootObservation.decision.stage_artifact.failure_owner,
+              evidence_refs: [...rootObservation.decision.stage_artifact.evidence_refs],
+              stage_artifact: structuredClone(rootObservation.decision.stage_artifact),
+            },
+          }]);
+      if (completion.operatorMessages.length > 0) {
+        return this.rejectRootDecision(snapshot, session, rootRejectionFromMessages(completion.operatorMessages.map((message) => message.code)));
+      }
+      result.snapshot = completion.snapshot;
+      result.history.push(...completion.history);
+      result.effects.push(...completion.effects);
     }
     resetRootRetry(result.snapshot, session.stage_session_id);
     return this.persistResult(snapshot.issue_id, result);
@@ -456,73 +571,107 @@ export class ManagedStageSupervisor {
     return this.persistResult(snapshot.issue_id, result);
   }
 
-  private completeManagedStage(
+  private async runChildBatch(
     snapshot: IssueSnapshot,
-    session: ManagedStageSession,
-    transition: "advance" | "retry" | "return" | "block" | "fail",
-  ): void {
-    const stage = this.workflow.stages[session.stage];
-    const target = transition === "advance"
-      ? stage?.on_pass ?? stage?.on_success
-      : transition === "retry"
-        ? stage?.on_failed_retryable ?? stage?.on_fail_retryable ?? session.stage
-        : transition === "return"
-          ? stage?.on_failed_terminal ?? stage?.on_fail_terminal
-          : undefined;
-    if (!target || !this.workflow.stages[target]) {
-      throw new Error(`Managed stage ${session.stage} has no ${transition} transition target`);
+    command: Extract<ManagedStageCommand, { type: "run_child_batch" }>,
+  ): Promise<IssueSnapshot> {
+    const bindings = command.runs.map(({ runId, taskId }) => {
+      const run = requiredRun(snapshot, runId);
+      const task = requiredTask(snapshot, taskId);
+      if (run.task_id !== task.task_id || run.stage_session_id !== command.stageSessionId) {
+        throw new Error(`Managed child batch binding is invalid for ${runId}`);
+      }
+      return { run, task };
+    });
+    const started = this.apply(snapshot, bindings.map(({ run }) => ({
+      type: "managed_child_observed",
+      run_id: run.run_id,
+      status: "running",
+      at: this.now(),
+    })));
+    if (started.operatorMessages.length > 0) {
+      throw new Error(started.operatorMessages.map((message) => `${message.code}: ${message.message}`).join("; "));
     }
-    const lifecycle = this.workflow.stages[target].lifecycle_state;
-    if (!isLifecycleState(lifecycle)) throw new Error(`Managed target stage ${target} has invalid lifecycle ${lifecycle}`);
-    const persistedSession = snapshot.runtime_context_json.stage_sessions?.[session.stage];
-    if (!persistedSession) throw new Error(`Managed stage session ${session.stage_session_id} disappeared`);
-    persistedSession.status = "completed";
-    snapshot.runtime_context_json.stage_cursor = target;
-    snapshot.lifecycle_state = lifecycle;
-    delete snapshot.current_session_id;
+    let current = this.persistResult(snapshot.issue_id, started);
+    const observations = await Promise.allSettled(bindings.map(async ({ run, task }) => {
+      const child = childHandle(run);
+      return await this.host.runChildTurn({
+        child,
+        prompt: boundedPrompt(this.childPrompt(task)),
+        idempotencyKey: `${command.idempotencyKey}:${run.run_id}`,
+      });
+    }));
+    for (let index = 0; index < bindings.length; index += 1) {
+      const binding = bindings[index];
+      const settled = observations[index];
+      current = this.store.getIssue(snapshot.issue_id);
+      const run = requiredRun(current, binding.run.run_id);
+      const task = requiredTask(current, binding.task.task_id);
+      if (settled.status === "rejected") {
+        current = this.rejectTaskResult(current, run, task, "managed_task_host_turn_failed");
+        continue;
+      }
+      const rejection = classifyTaskObservation(settled.value, current, run, task);
+      current = rejection
+        ? this.rejectTaskResult(current, run, task, rejection)
+        : this.acceptTaskObservation(current, run, task, settled.value);
+    }
+    return current;
   }
 
   private async runChildTurn(
     snapshot: IssueSnapshot,
-    command: Extract<ManagedStageCommand, { type: "run_child_turn" | "resume_child" }>,
+    command: Extract<ManagedStageCommand, { type: "resume_child" }>,
     correction: boolean,
   ): Promise<IssueSnapshot> {
     const run = requiredRun(snapshot, command.runId);
     const task = requiredTask(snapshot, command.taskId);
     const child = childHandle(run);
-    const prompt = boundedPrompt(correction ? this.childCorrectionPrompt(task) : this.childPrompt(task));
+    const prompt = boundedPrompt(correction
+      ? childCorrectionPromptFor(
+          this.childCorrectionPrompt(task),
+          snapshot,
+          run,
+          task,
+          readSupervisorState(snapshot),
+        )
+      : this.childPrompt(task));
     const observation = correction
       ? await this.host.resumeSession({ session: child, prompt, expectedArtifactKind: "task_result", idempotencyKey: command.idempotencyKey })
       : await this.host.runChildTurn({ child, prompt, idempotencyKey: command.idempotencyKey });
     const rejection = classifyTaskObservation(observation, snapshot, run, task);
     if (rejection) return this.rejectTaskResult(snapshot, run, task, rejection);
-    const taskObservation = observation as ManagedTaskResultObservation;
+    return this.acceptTaskObservation(snapshot, run, task, observation as ManagedTaskResultObservation);
+  }
+
+  private acceptTaskObservation(
+    snapshot: IssueSnapshot,
+    run: ManagedAgentRun,
+    task: ManagedTask,
+    taskObservation: ManagedTaskResultObservation,
+  ): IssueSnapshot {
     const artifactId = `managed-task-result:${run.run_id}:${run.attempt}`;
     const result = this.apply(snapshot, [
-      {
-        type: "managed_child_observed",
-        run_id: run.run_id,
-        status: "running",
-        telemetry: taskObservation.telemetry,
-        at: taskObservation.startedAt,
-      },
       {
         type: "managed_child_result",
         run_id: run.run_id,
         task_id: task.task_id,
         artifact_id: artifactId,
         result: taskObservation.result,
+        telemetry: taskObservation.telemetry,
         at: taskObservation.endedAt,
       },
+      ...(taskObservation.result.status === "succeeded" ? [{
+        type: "managed_task_result_accepted" as const,
+        stage_session_id: task.stage_session_id,
+        run_id: run.run_id,
+        task_id: task.task_id,
+        artifact_id: artifactId,
+        at: taskObservation.endedAt,
+      }] : []),
     ]);
     if (result.operatorMessages.length > 0) {
       return this.rejectTaskResult(snapshot, run, task, taskRejectionFromMessages(result.operatorMessages.map((message) => message.code)));
-    }
-    const persistedTask = requiredTask(result.snapshot, task.task_id);
-    if (taskObservation.result.status === "succeeded") {
-      persistedTask.status = "accepted";
-      persistedTask.accepted_result_artifact_id = artifactId;
-      result.history.push(history("task_result_accepted", this.now(), { task_id: task.task_id, run_id: run.run_id, artifact_id: artifactId }));
     }
     resetTaskRetry(result.snapshot, run.run_id);
     return this.persistResult(snapshot.issue_id, result);
@@ -552,21 +701,24 @@ export class ManagedStageSupervisor {
     return this.persistResult(snapshot.issue_id, result);
   }
 
-  private rejectRootDecision(snapshot: IssueSnapshot, session: ManagedStageSession, reasonCode: string): IssueSnapshot {
+  private rejectRootDecision(snapshot: IssueSnapshot, session: ManagedStageSession, reasonCodes: string | string[]): IssueSnapshot {
     const next = structuredClone(snapshot);
     const state = mutableSupervisorState(next);
     const attempts = (state.rootDecisionRetries[session.stage_session_id] ?? 0) + 1;
+    const reasons = normalizedReasonCodes(reasonCodes, "managed_root_decision_semantic_invalid");
     state.rootDecisionRetries[session.stage_session_id] = attempts;
+    state.rootDecisionRejections[session.stage_session_id] = reasons;
     const rejection = history("root_decision_rejected", this.now(), {
       stage_session_id: session.stage_session_id,
-      reason_code: reasonCode,
+      reason_code: reasons[0],
+      reason_codes: reasons,
       retry_count: attempts,
     });
     if (attempts < this.decisionRetryAttempts) {
       this.store.appendHistoryBatchAndUpdateSnapshot(snapshot.issue_id, [rejection], next);
       return next;
     }
-    const exhausted = this.apply(next, [exceptionEvent(this.now(), "managed_root_decision_retries_exhausted", "root_decision", session.stage_session_id)]);
+    const exhausted = this.apply(next, [exceptionEvent(this.now(), "MANAGED_ROOT_DECISION_RETRIES_EXHAUSTED", "root_decision", session.stage_session_id)]);
     exhausted.history.unshift(rejection);
     return this.persistResult(snapshot.issue_id, exhausted);
   }
@@ -576,6 +728,7 @@ export class ManagedStageSupervisor {
     const state = mutableSupervisorState(next);
     const attempts = (state.taskResultRetries[run.run_id] ?? 0) + 1;
     state.taskResultRetries[run.run_id] = attempts;
+    state.taskResultRejections[run.run_id] = [boundedCode(reasonCode)];
     const rejection = history("task_result_rejected", this.now(), {
       stage_session_id: run.stage_session_id,
       task_id: task.task_id,
@@ -620,12 +773,30 @@ function isTerminalTask(status: ManagedTask["status"]): boolean {
   return status === "accepted" || status === "blocked" || status === "failed" || status === "cancelled" || status === "lost";
 }
 
+function hasActiveManagedRoot(snapshot: IssueSnapshot): boolean {
+  return Object.values(snapshot.runtime_context_json.stage_sessions ?? {}).some((session) => (
+    session.status === "running_root_turn" ||
+    session.status === "waiting_children" ||
+    session.status === "assessing" ||
+    session.status === "cancelling"
+  ));
+}
+
 function readSupervisorState(snapshot: IssueSnapshot): ManagedSupervisorState {
   const value = snapshot.runtime_context_json.managed_supervisor;
-  if (!isRecord(value)) return { rootDecisionRetries: {}, taskResultRetries: {} };
+  if (!isRecord(value)) {
+    return {
+      rootDecisionRetries: {},
+      rootDecisionRejections: {},
+      taskResultRetries: {},
+      taskResultRejections: {},
+    };
+  }
   return {
     rootDecisionRetries: numericRecord(value.rootDecisionRetries),
+    rootDecisionRejections: codeArrayRecord(value.rootDecisionRejections),
     taskResultRetries: numericRecord(value.taskResultRetries),
+    taskResultRejections: codeArrayRecord(value.taskResultRejections),
   };
 }
 
@@ -638,11 +809,13 @@ function mutableSupervisorState(snapshot: IssueSnapshot): ManagedSupervisorState
 function resetRootRetry(snapshot: IssueSnapshot, stageSessionId: string): void {
   const state = mutableSupervisorState(snapshot);
   delete state.rootDecisionRetries[stageSessionId];
+  delete state.rootDecisionRejections[stageSessionId];
 }
 
 function resetTaskRetry(snapshot: IssueSnapshot, runId: string): void {
   const state = mutableSupervisorState(snapshot);
   delete state.taskResultRetries[runId];
+  delete state.taskResultRejections[runId];
 }
 
 function rootHandle(session: ManagedStageSession): ManagedHostSessionHandle {
@@ -705,6 +878,54 @@ function validateChildHandles(handles: ManagedHostChildHandle[], tasks: ManagedT
     validateSessionHandle(handle);
     if (handle.parentSessionId !== session.root_session_id || !handle.runId) throw new Error("Managed child identity is invalid");
   }
+}
+
+function validateAbortedChildren(
+  snapshot: IssueSnapshot,
+  session: ManagedStageSession,
+  handles: ManagedHostChildHandle[],
+): Array<{ run: ManagedAgentRun; task: ManagedTask }> {
+  const activeRuns = runsForSession(snapshot, session.stage_session_id)
+    .filter((run) => run.status === "queued" || run.status === "running" || run.status === "cancelling");
+  const observedByRunId = new Map(handles.map((handle) => [handle.runId, handle]));
+  if (observedByRunId.size !== handles.length) {
+    throw new Error("Managed abort observation contains duplicate children");
+  }
+  const persistedRuns = new Map(runsForSession(snapshot, session.stage_session_id).map((run) => [run.run_id, run]));
+  for (const handle of handles) {
+    const persisted = persistedRuns.get(handle.runId);
+    if (
+      !persisted ||
+      handle.sessionId !== persisted.session_id ||
+      handle.taskId !== persisted.task_id ||
+      handle.parentSessionId !== session.root_session_id
+    ) {
+      throw new Error(`Managed abort observation child ${handle.runId} is not part of the stage tree`);
+    }
+  }
+  return activeRuns.map((run) => {
+    const handle = observedByRunId.get(run.run_id);
+    if (!handle) throw new Error(`Managed abort observation is missing run ${run.run_id}`);
+    validateSessionHandle(handle);
+    if (
+      handle.sessionId !== run.session_id ||
+      handle.taskId !== run.task_id ||
+      handle.parentSessionId !== session.root_session_id ||
+      handle.executionStatus === "queued" ||
+      handle.executionStatus === "running" ||
+      handle.executionStatus === "cancelling"
+    ) {
+      throw new Error(`Managed abort observation for run ${run.run_id} is not terminal`);
+    }
+    return { run, task: requiredTask(snapshot, run.task_id) };
+  });
+}
+
+function managedCancellationCompleted(snapshot: IssueSnapshot, stageSessionId: string): boolean {
+  const cancellations = snapshot.runtime_context_json.managed_stage_cancellations;
+  if (!isRecord(cancellations)) return false;
+  const cancellation = cancellations[stageSessionId];
+  return isRecord(cancellation) && cancellation.status === "completed";
 }
 
 function validateSessionHandle(handle: ManagedHostSessionHandle): void {
@@ -796,6 +1017,106 @@ function issueNumberOf(snapshot: IssueSnapshot): number {
   return value;
 }
 
+function rootPromptForSnapshot(
+  basePrompt: string,
+  snapshot: IssueSnapshot,
+  stage: string,
+  role: RoleDefinition,
+): string {
+  const packet = isRecord(snapshot.runtime_context_json.issue_packet)
+    ? snapshot.runtime_context_json.issue_packet
+    : {};
+  const acceptedEvidence = Object.values(snapshot.runtime_context_json.managed_tasks ?? {})
+    .map((task) => task.accepted_result_artifact_id)
+    .filter((value): value is string => value !== undefined)
+    .sort()
+    .slice(-32);
+  const managedTaskResults = isRecord(snapshot.runtime_context_json.managed_task_results)
+    ? snapshot.runtime_context_json.managed_task_results
+    : {};
+  const acceptedResults = Object.values(snapshot.runtime_context_json.managed_tasks ?? {})
+    .filter((task) => task.status === "accepted")
+    .map((task) => managedTaskResults[task.task_id])
+    .filter(isRecord)
+    .map((result) => ({
+      artifact_id: boundedPromptField(result.artifact_id, 1_000),
+      task_id: boundedPromptField(result.task_id, 500),
+      profile: boundedPromptField(result.profile, 500),
+      status: boundedPromptField(result.status, 128),
+      summary: boundedPromptField(result.summary, 2_000),
+      evidence_refs: Array.isArray(result.evidence_refs)
+        ? result.evidence_refs.filter((value): value is string => typeof value === "string").slice(0, 32)
+        : [],
+    }))
+    .slice(-32);
+  const context = {
+    issue_id: snapshot.issue_id,
+    issue_number: issueNumberOf(snapshot),
+    stage,
+    role: role.agent,
+    title: boundedPromptField(packet.title, 1_000),
+    acceptance_criteria: boundedPromptField(packet.raw_text ?? packet.body, 8_000),
+    source_url: boundedPromptField(packet.source_url ?? packet.sourceUrl, 1_000),
+    prior_evidence_refs: acceptedEvidence,
+    accepted_task_results: acceptedResults,
+  };
+  return boundedPrompt([basePrompt, "Locked stage context:", JSON.stringify(context)].join("\n\n"));
+}
+
+function rootCorrectionPromptFor(
+  basePrompt: string,
+  snapshot: IssueSnapshot,
+  session: ManagedStageSession,
+  state: ManagedSupervisorState,
+): string {
+  const context = {
+    rejection_reason_codes: state.rootDecisionRejections[session.stage_session_id] ?? ["managed_root_decision_rejected"],
+    retry_count: state.rootDecisionRetries[session.stage_session_id] ?? 0,
+    expected: {
+      schema: "root_decision schema",
+      schema_version: "1.0",
+      artifact_kind: "root_decision",
+      issue_number: issueNumberOf(snapshot),
+      stage: session.stage,
+      stage_session_id: session.stage_session_id,
+      decision_round: session.decision_round + 1,
+    },
+  };
+  return boundedPrompt([basePrompt, "Persisted rejection context:", JSON.stringify(context)].join("\n\n"));
+}
+
+function childCorrectionPromptFor(
+  basePrompt: string,
+  snapshot: IssueSnapshot,
+  run: ManagedAgentRun,
+  task: ManagedTask,
+  state: ManagedSupervisorState,
+): string {
+  const context = {
+    rejection_reason_codes: state.taskResultRejections[run.run_id] ?? ["managed_task_result_rejected"],
+    retry_count: state.taskResultRetries[run.run_id] ?? 0,
+    expected: {
+      schema: "task_result schema",
+      schema_version: "1.0",
+      artifact_kind: "task_result",
+      issue_number: issueNumberOf(snapshot),
+      stage: task.stage,
+      stage_session_id: task.stage_session_id,
+      task_id: task.task_id,
+      run_id: run.run_id,
+      profile: task.profile,
+    },
+  };
+  return boundedPrompt([basePrompt, "Persisted rejection context:", JSON.stringify(context)].join("\n\n"));
+}
+
+function boundedPromptField(value: unknown, maxLength: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  return trimmed.slice(0, maxLength);
+}
+
 function history(eventType: string, at: string, payload: Record<string, unknown>): HistoryEntry {
   return { event_type: eventType, payload, created_at: at };
 }
@@ -829,6 +1150,25 @@ function positiveInteger(value: number, name: string): void {
 function numericRecord(value: unknown): Record<string, number> {
   if (!isRecord(value)) return {};
   return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, number] => Number.isInteger(entry[1]) && Number(entry[1]) >= 0));
+}
+
+function codeArrayRecord(value: unknown): Record<string, string[]> {
+  if (!isRecord(value)) return {};
+  return Object.fromEntries(Object.entries(value).flatMap(([key, nested]) => {
+    if (!Array.isArray(nested)) return [];
+    const codes = nested.filter((entry): entry is string => isBoundedCode(entry)).slice(0, 16);
+    return codes.length > 0 ? [[key, codes]] : [];
+  }));
+}
+
+function normalizedReasonCodes(value: string | string[], fallback: string): string[] {
+  const values = Array.isArray(value) ? value : [value];
+  const codes = [...new Set(values.filter(isBoundedCode))].slice(0, 16);
+  return codes.length > 0 ? codes : [boundedCode(fallback)];
+}
+
+function isBoundedCode(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 128 && /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value);
 }
 
 function boundedString(value: unknown, maxLength: number): value is string {

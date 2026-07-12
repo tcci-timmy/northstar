@@ -74,11 +74,14 @@ export type ManagedStageRuntimeEvent =
       capability_report?: ManagedCapabilitySnapshot;
       at: string;
     }
-  | { type: "managed_child_result"; run_id: string; task_id: string; artifact_id: string; result: TaskResult; at: string }
+  | { type: "managed_child_result"; run_id: string; task_id: string; artifact_id: string; result: TaskResult; telemetry?: ManagedRunTelemetry; at: string }
+  | { type: "managed_task_result_accepted"; stage_session_id: string; run_id: string; task_id: string; artifact_id: string; at: string }
   | { type: "managed_root_assessed"; stage_session_id: string; root_session_id: string; root_generation: number; assessment_id: string; at: string }
   | { type: "managed_root_corrected"; stage_session_id: string; root_session_id: string; root_generation: number; actions: RootCorrectionAction[]; at: string }
   | { type: "managed_stage_barrier"; stage_session_id: string; root_session_id: string; root_generation: number; blockers: string[]; at: string }
+  | { type: "managed_stage_cancel_requested"; stage_session_id: string; root_session_id: string; root_generation: number; at: string }
   | { type: "managed_stage_cancelled"; stage_session_id: string; root_session_id: string; root_generation: number; task_id?: string; run_id?: string; at: string }
+  | { type: "managed_stage_completed"; stage_session_id: string; root_session_id: string; root_generation: number; transition: "advance" | "retry" | "return" | "block" | "fail"; at: string }
   | { type: "managed_stage_reconciled"; stage_session_id: string; root_session_id: string; root_generation: number; root_session_status: "resumable" | "missing" | "corrupt" | "unknown"; at: string };
 
 export interface ManagedStageEventContext {
@@ -156,6 +159,9 @@ export function applyManagedStageEvent(context: ManagedStageEventContext, event:
     case "managed_child_result":
       recordChildResult(context, event);
       return;
+    case "managed_task_result_accepted":
+      acceptTaskResult(context, event);
+      return;
     case "managed_root_assessed":
       {
         const assessmentId = normalizeDurableCode(event.assessment_id);
@@ -209,8 +215,14 @@ export function applyManagedStageEvent(context: ManagedStageEventContext, event:
         }, rootHistoryPayload(event, { blockers }), (session) => arraysEqual(session.barrier_blockers, blockers) && session.status === (blockers.length === 0 ? "assessing" : "waiting_children"));
       }
       return;
+    case "managed_stage_cancel_requested":
+      requestManagedStageCancellation(context, event);
+      return;
     case "managed_stage_cancelled":
       cancelManagedStage(context, event);
+      return;
+    case "managed_stage_completed":
+      completeManagedStage(context, event);
       return;
     case "managed_stage_reconciled":
       updateRoot(context, event.stage_session_id, event, reconcilableRootStatuses, (session) => {
@@ -218,6 +230,32 @@ export function applyManagedStageEvent(context: ManagedStageEventContext, event:
         if (event.root_session_status === "missing" || event.root_session_status === "corrupt") session.status = "lost";
       }, undefined, (session) => session.root_session_status === event.root_session_status && (event.root_session_status !== "missing" && event.root_session_status !== "corrupt" || session.status === "lost"));
   }
+}
+
+function requestManagedStageCancellation(
+  context: ManagedStageEventContext,
+  event: Extract<ManagedStageRuntimeEvent, { type: "managed_stage_cancel_requested" }>,
+): void {
+  const session = sessionForId(context, event.stage_session_id);
+  if (!session || !matchesActiveRoot(context, session, event)) {
+    reject(context, "managed_stage_identity_mismatch", "Managed cancellation request does not belong to the stage session.");
+    return;
+  }
+  if (session.status === "cancelling") return;
+  if (!hasRootStatus(session, cancellableRootStatuses)) {
+    reject(context, "managed_stage_invalid_child_state", "Managed stage cannot begin cancellation from its current state.");
+    return;
+  }
+  session.status = "cancelling";
+  const cancellations = recordValue(context.snapshot.runtime_context_json.managed_stage_cancellations);
+  context.snapshot.runtime_context_json.managed_stage_cancellations = {
+    ...cancellations,
+    [session.stage_session_id]: { status: "requested", at: event.at },
+  };
+  for (const run of Object.values(context.snapshot.runtime_context_json.agent_runs ?? {})) {
+    if (run.stage_session_id === session.stage_session_id && isActiveChildRun(run.status)) run.status = "cancelling";
+  }
+  context.appendHistory(event.type, rootHistoryPayload(event));
 }
 
 function createRoot(context: ManagedStageEventContext, event: Extract<ManagedStageRuntimeEvent, { type: "managed_stage_root_created" }>): void {
@@ -262,6 +300,7 @@ function createRoot(context: ManagedStageEventContext, event: Extract<ManagedSta
   };
   context.snapshot.runtime_context_json.stage_sessions = { ...context.snapshot.runtime_context_json.stage_sessions, [event.stage]: session };
   context.snapshot.current_session_id = event.root_session_id;
+  context.snapshot.lifecycle_state = stage.lifecycle_state as IssueSnapshot["lifecycle_state"];
 }
 
 function recordRootDecision(context: ManagedStageEventContext, event: Extract<ManagedStageRuntimeEvent, { type: "managed_root_decision" }>): void {
@@ -293,12 +332,35 @@ function recordRootDecision(context: ManagedStageEventContext, event: Extract<Ma
     return;
   }
   if (decision.kind !== "delegate") {
-    context.appendHistory(event.type, {
+    const historyPayload: Record<string, unknown> = {
       ...compact(event, ["stage_session_id", "workflow_digest", "root_role_digest"]),
       decision_id: decision.decision_id,
       decision_round: decision.decision_round,
       decision_fingerprint: decisionFingerprint,
-    });
+      decision_kind: decision.kind,
+    };
+    if (decision.kind === "pass") {
+      historyPayload.assessment_id = decision.assessment.assessment_id;
+      historyPayload.recommendation = decision.assessment.recommendation;
+      historyPayload.stage_artifact = {
+        artifact_kind: decision.stage_artifact.artifact_kind,
+        status: decision.stage_artifact.status,
+        summary: decision.stage_artifact.summary,
+        evidence_refs: [...decision.stage_artifact.evidence_refs],
+        ...(decision.stage_artifact.failure_owner === undefined ? {} : { failure_owner: decision.stage_artifact.failure_owner }),
+      };
+      const stageArtifacts = recordValue(context.snapshot.runtime_context_json.managed_stage_artifacts);
+      const stageAssessments = recordValue(context.snapshot.runtime_context_json.managed_stage_assessments);
+      context.snapshot.runtime_context_json.managed_stage_artifacts = {
+        ...stageArtifacts,
+        [session.stage]: structuredClone(decision.stage_artifact),
+      };
+      context.snapshot.runtime_context_json.managed_stage_assessments = {
+        ...stageAssessments,
+        [session.stage]: structuredClone(decision.assessment),
+      };
+    }
+    context.appendHistory(event.type, historyPayload);
     session.decision_id = decision.decision_id;
     session.decision_fingerprint = decisionFingerprint;
     session.decision_round = decision.decision_round;
@@ -348,7 +410,7 @@ function recordRootDecision(context: ManagedStageEventContext, event: Extract<Ma
       write_scope: [...definition.write_scope],
       workspace_mode: profile.workspace_mode,
       expected_result: "task_result",
-      max_attempts: 1,
+      max_attempts: role.delegation.max_correction_rounds + 1,
       max_correction_rounds: role.delegation.max_correction_rounds,
       timeout_seconds: definition.timeout_seconds,
       status: "planned",
@@ -493,6 +555,13 @@ function recordChildResult(context: ManagedStageEventContext, event: Extract<Man
     reject(context, "managed_stage_invalid_result", "Managed task result failed artifact validation.");
     return;
   }
+  let telemetry: ManagedRunTelemetry | undefined;
+  try {
+    telemetry = normalizeTelemetry(event.telemetry);
+  } catch {
+    reject(context, "managed_stage_invalid_observation", "Managed child result contains untrusted telemetry.");
+    return;
+  }
   const resultFingerprint = fingerprintTaskResult(event);
   if (isTerminalRun(run.status)) {
     if (isExactResultReplay(run, task, event, resultFingerprint)) return;
@@ -514,7 +583,46 @@ function recordChildResult(context: ManagedStageEventContext, event: Extract<Man
   run.result_fingerprint = resultFingerprint;
   run.ended_at = event.at;
   run.last_observed_at = event.at;
+  if (telemetry) run.telemetry = telemetry;
   task.status = resultTaskStatus(event.result.status);
+  const taskResults = recordValue(context.snapshot.runtime_context_json.managed_task_results);
+  context.snapshot.runtime_context_json.managed_task_results = {
+    ...taskResults,
+    [task.task_id]: {
+      artifact_id: event.artifact_id,
+      run_id: run.run_id,
+      task_id: task.task_id,
+      profile: task.profile,
+      status: event.result.status,
+      summary: event.result.summary,
+      evidence_refs: [...event.result.evidence_refs],
+      observed_at: event.result.observed_at,
+    },
+  };
+}
+
+function acceptTaskResult(
+  context: ManagedStageEventContext,
+  event: Extract<ManagedStageRuntimeEvent, { type: "managed_task_result_accepted" }>,
+): void {
+  const session = sessionForId(context, event.stage_session_id);
+  const run = context.snapshot.runtime_context_json.agent_runs?.[event.run_id];
+  const task = context.snapshot.runtime_context_json.managed_tasks?.[event.task_id];
+  if (
+    !session || !run || !task ||
+    run.stage_session_id !== session.stage_session_id ||
+    task.stage_session_id !== session.stage_session_id ||
+    run.task_id !== task.task_id ||
+    run.status !== "succeeded" ||
+    task.status !== "result_received" ||
+    run.result_artifact_id !== event.artifact_id
+  ) {
+    reject(context, "managed_stage_invalid_child_state", "Managed task result cannot be accepted from its current state.");
+    return;
+  }
+  task.status = "accepted";
+  task.accepted_result_artifact_id = event.artifact_id;
+  context.appendHistory("task_result_accepted", compact(event, ["stage_session_id", "task_id", "run_id", "artifact_id"]));
 }
 
 function cancelManagedStage(context: ManagedStageEventContext, event: Extract<ManagedStageRuntimeEvent, { type: "managed_stage_cancelled" }>): void {
@@ -532,7 +640,10 @@ function cancelManagedStage(context: ManagedStageEventContext, event: Extract<Ma
     return;
   }
   if ((task || run) && isExactCancellationReplay(task, run, eventFingerprint)) return;
-  if (!hasRootStatus(session, cancellableRootStatuses)) {
+  const allowedStatuses = task || run
+    ? [...cancellableRootStatuses, "cancelling", "blocked"]
+    : [...cancellableRootStatuses, "cancelling"];
+  if (!hasRootStatus(session, allowedStatuses)) {
     reject(context, "managed_stage_identity_mismatch", "Managed cancellation does not belong to the stage session.");
     return;
   }
@@ -548,7 +659,46 @@ function cancelManagedStage(context: ManagedStageEventContext, event: Extract<Ma
   if (!task && !run) {
     session.status = "blocked";
     session.last_mutation_fingerprint = eventFingerprint;
+    const cancellations = recordValue(context.snapshot.runtime_context_json.managed_stage_cancellations);
+    context.snapshot.runtime_context_json.managed_stage_cancellations = {
+      ...cancellations,
+      [session.stage_session_id]: { status: "completed", at: event.at },
+    };
   }
+}
+
+function completeManagedStage(
+  context: ManagedStageEventContext,
+  event: Extract<ManagedStageRuntimeEvent, { type: "managed_stage_completed" }>,
+): void {
+  const session = sessionForId(context, event.stage_session_id);
+  if (!session || !matchesActiveRoot(context, session, event) || session.status !== "assessing") {
+    reject(context, "managed_stage_identity_mismatch", "Managed stage completion does not match the active assessed root.");
+    return;
+  }
+  const stage = context.workflow.stages[session.stage];
+  const target = event.transition === "advance"
+    ? stage?.on_pass ?? stage?.on_success
+    : event.transition === "retry"
+      ? stage?.on_failed_retryable ?? stage?.on_fail_retryable ?? session.stage
+      : event.transition === "return"
+        ? stage?.on_failed_terminal ?? stage?.on_fail_terminal
+        : undefined;
+  const targetStage = target && context.workflow.stages[target];
+  if (!target || !targetStage) {
+    reject(context, "managed_stage_invalid_decision", `Managed stage ${session.stage} has no ${event.transition} transition target.`);
+    return;
+  }
+  session.status = "completed";
+  context.snapshot.runtime_context_json.stage_cursor = target;
+  context.snapshot.lifecycle_state = targetStage.lifecycle_state as IssueSnapshot["lifecycle_state"];
+  delete context.snapshot.current_session_id;
+  delete context.snapshot.runtime_context_json.owner_lease;
+  context.appendHistory(event.type, {
+    stage_session_id: session.stage_session_id,
+    transition: event.transition,
+    target_stage: target,
+  });
 }
 
 function updateRoot(
@@ -832,6 +982,12 @@ function compact(event: Record<string, unknown>, keys: string[]): Record<string,
   return Object.fromEntries(keys.flatMap((key) => event[key] === undefined ? [] : [[key, event[key]]]));
 }
 
+function recordValue(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
 function rootHistoryPayload(event: Record<string, unknown>, durableFields: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     ...compact(event, ["stage_session_id", "root_session_id", "root_generation", "root_session_status", "assessment_id"]),
@@ -884,14 +1040,20 @@ function normalizeManagedEvent(event: ManagedStageRuntimeEvent): ManagedStageRun
         return { ...event, at, run_id: normalizeSafeEventString(event.run_id) };
       case "managed_child_result":
         return { ...event, at, run_id: normalizeSafeEventString(event.run_id), task_id: normalizeSafeEventString(event.task_id), artifact_id: normalizeSafeEventString(event.artifact_id) };
+      case "managed_task_result_accepted":
+        return { ...event, at, stage_session_id: normalizeSafeEventString(event.stage_session_id), run_id: normalizeSafeEventString(event.run_id), task_id: normalizeSafeEventString(event.task_id), artifact_id: normalizeSafeEventString(event.artifact_id) };
       case "managed_root_assessed":
         return { ...event, at, stage_session_id: normalizeSafeEventString(event.stage_session_id), root_session_id: normalizeSafeEventString(event.root_session_id), assessment_id: normalizeSafeEventString(event.assessment_id) };
       case "managed_root_corrected":
         return { ...event, at, stage_session_id: normalizeSafeEventString(event.stage_session_id), root_session_id: normalizeSafeEventString(event.root_session_id), actions: event.actions.map((action) => ({ ...action, task_id: normalizeSafeEventString(action.task_id), target_run_id: normalizeSafeEventString(action.target_run_id), reason: normalizeSafeEventString(action.reason), required_corrections: action.required_corrections.map((value) => normalizeSafeEventString(value)), evidence_refs: action.evidence_refs.map((value) => normalizeSafeEventString(value)) })) };
       case "managed_stage_barrier":
         return { ...event, at, stage_session_id: normalizeSafeEventString(event.stage_session_id), root_session_id: normalizeSafeEventString(event.root_session_id), blockers: event.blockers.map((value) => normalizeSafeEventString(value)) };
+      case "managed_stage_cancel_requested":
+        return { ...event, at, stage_session_id: normalizeSafeEventString(event.stage_session_id), root_session_id: normalizeSafeEventString(event.root_session_id) };
       case "managed_stage_cancelled":
         return { ...event, at, stage_session_id: normalizeSafeEventString(event.stage_session_id), root_session_id: normalizeSafeEventString(event.root_session_id), task_id: event.task_id === undefined ? undefined : normalizeSafeEventString(event.task_id), run_id: event.run_id === undefined ? undefined : normalizeSafeEventString(event.run_id) };
+      case "managed_stage_completed":
+        return { ...event, at, stage_session_id: normalizeSafeEventString(event.stage_session_id), root_session_id: normalizeSafeEventString(event.root_session_id) };
     }
   } catch {
     return undefined;

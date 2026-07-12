@@ -5,7 +5,10 @@ import { commandSpec, type CommandSpec } from "../adapters/platform/process.ts";
 import {
   buildSoftwareDevAgentPrompt,
   buildSoftwareDevAgentTask,
+  buildSoftwareDevManagedChildPrompt,
+  buildSoftwareDevManagedRootPrompt,
   parseSoftwareDevAgentResult,
+  type ManagedRootPromptInput,
   type SoftwareDevAgentTaskInput,
   type SoftwareDevArtifactKind,
 } from "./software-dev-contract.ts";
@@ -56,6 +59,9 @@ export interface SoftwareDevWorkspaceHints {
   projectRoot?: string;
   syncWorktreeDir?: string;
 }
+
+export { buildSoftwareDevManagedChildPrompt, buildSoftwareDevManagedRootPrompt } from "./software-dev-contract.ts";
+export type { ManagedRootPromptInput } from "./software-dev-contract.ts";
 
 export interface SoftwareDevWorker {
   runImplementation(input: SoftwareDevWorkerInput): Promise<SoftwareDevWorkerResult>;
