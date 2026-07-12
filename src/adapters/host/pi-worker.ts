@@ -170,6 +170,7 @@ export class PiSdkSoftwareDevWorker implements SoftwareDevWorker {
 interface PiSdkAdapter {
   SessionManager: {
     create(cwd: string): PiSessionManagerAdapter;
+    open(path: string, sessionDir?: string, cwdOverride?: string): PiSessionManagerAdapter;
     forkFrom(sourcePath: string, targetCwd: string, sessionDir?: string, options?: { parentSession?: string }): PiSessionManagerAdapter;
   };
   AuthStorage?: {
@@ -191,8 +192,13 @@ interface PiSessionManagerAdapter {
 
 interface PiSessionAdapter {
   sessionId: string;
+  sessionFile?: string;
+  isStreaming: boolean;
   subscribe(next: (event: unknown) => void): () => void;
   prompt(prompt: string): Promise<void>;
+  steer(prompt: string): Promise<void>;
+  followUp(prompt: string): Promise<void>;
+  abort(): Promise<void>;
   dispose(): void;
 }
 
@@ -282,9 +288,27 @@ function adaptPiSession(raw: unknown): PiSessionAdapter {
   }
   return {
     sessionId: session.sessionId,
+    ...(typeof session.sessionFile === "string" ? { sessionFile: session.sessionFile } : {}),
+    isStreaming: session.isStreaming === true,
     subscribe: session.subscribe.bind(session),
     prompt: session.prompt.bind(session),
+    steer: bindPiSessionMethod(session, "steer"),
+    followUp: bindPiSessionMethod(session, "followUp"),
+    abort: bindPiSessionMethod(session, "abort", async () => {}),
     dispose: typeof session.dispose === "function" ? session.dispose.bind(session) : () => {},
+  };
+}
+
+function bindPiSessionMethod(
+  session: Partial<PiSessionAdapter>,
+  method: "steer" | "followUp" | "abort",
+  fallback?: () => Promise<void>,
+): (prompt?: string) => Promise<void> {
+  const candidate = session[method];
+  if (typeof candidate === "function") return candidate.bind(session);
+  if (fallback) return fallback;
+  return async () => {
+    throw new Error(`HOST_SDK_CONFIG_INVALID: Pi SDK agent session missing ${method}`);
   };
 }
 
@@ -471,4 +495,3 @@ function safeDispose(session: Pick<PiSessionAdapter, "dispose">): void {
     // Cleanup must not mask worker timeout, auth, or SDK errors.
   }
 }
-

@@ -39,6 +39,7 @@ import "./adapters/github-project-v2.test.ts";
 import "./adapters/git-software-dev-worktree.test.ts";
 import "./adapters/host-worker-factory.test.ts";
 import "./adapters/sdk-workers.test.ts";
+import "./adapters/pi-structured-output.test.ts";
 import "./adapters/worker-execution.test.ts";
 import "./spec/spec-compliance.test.ts";
 import "./coverage/coverage-config.test.ts";
