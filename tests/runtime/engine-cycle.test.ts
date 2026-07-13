@@ -173,6 +173,67 @@ test("engine records retryable history when effect execution throws after commit
   }
 });
 
+test("engine stringifies non-error effect failures", () => {
+  const histories: HistoryEntry[] = [];
+  const store = fakeEngineStore({
+    recordIdempotentHistory: (_issueId, history) => {
+      histories.push(history);
+      return { historyId: histories.length, historySequence: histories.length };
+    },
+  });
+  const engine = new RuntimeEngine({
+    store,
+    workflow,
+    collectEvents: () => [{
+      type: "projection_result",
+      projection_target: "label",
+      status: "failed",
+      last_error: "rate limited",
+      next_retry_at: "2026-05-29T03:05:00.000Z",
+    }],
+    executeEffects: () => {
+      throw "effect primitive failure";
+    },
+  });
+
+  engine.cycle();
+
+  assert.equal(histories.at(-1)?.payload.last_error, "effect primitive failure");
+});
+
+test("engine rejects unknown workflow stages and roles before dispatch", async () => {
+  const { store, cleanup } = await createTempStore();
+  try {
+    store.createIssue(newIssueSnapshot("unknown-stage", { stage_cursor: "missing_stage" }));
+    assert.throws(() => runEngineCommandCycle({
+      store,
+      workflow,
+      host: new FakeHostAdapter(),
+      now,
+      command: { type: "start", issue_id: "unknown-stage" },
+    }), /Unknown workflow stage: missing_stage/);
+
+    store.createIssue(newIssueSnapshot("unknown-role", { stage_cursor: "implementation" }));
+    const missingRoleWorkflow = {
+      ...workflow,
+      stages: {
+        ...workflow.stages,
+        implementation: { ...workflow.stages.implementation, role: "missing_role" },
+      },
+    };
+    assert.throws(() => runEngineCommandCycle({
+      store,
+      workflow: missingRoleWorkflow,
+      host: new FakeHostAdapter(),
+      now,
+      command: { type: "start", issue_id: "unknown-role" },
+    }), /Unknown workflow role: missing_role/);
+  } finally {
+    store.close();
+    await cleanup();
+  }
+});
+
 test("engine smoke cycle claims an issue, starts a child, records artifact, and reaches verification", async () => {
   const { store, cleanup } = await createTempStore();
   try {

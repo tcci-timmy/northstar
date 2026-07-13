@@ -32,6 +32,19 @@ test("engine executes workflows without hard-coded release-chain logic", () => {
   assert.equal(runWorkflowToIdle(noRelease).lifecycle_state, "completed");
 });
 
+test("engine stops safely at terminal lifecycle transitions", () => {
+  const release = loadWorkflow(releaseWorkflowPath);
+  for (const terminalState of ["completed", "release_pending", "releasing"] as const) {
+    const workflow = {
+      ...release,
+      stages: {
+        gate: { ...release.stages.implementation, on_pass: terminalState },
+      },
+    };
+    assert.equal(runWorkflowToIdle(workflow).lifecycle_state, terminalState);
+  }
+});
+
 test("role overrides cover agent, model, skills, run mode, timeout, and retry policy", () => {
   const workflow = loadWorkflow(releaseWorkflowPath);
   const config = loadConfig(configPath);

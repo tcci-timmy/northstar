@@ -33,6 +33,8 @@ test("external commands are argv arrays and reject shell chains", () => {
 test("path adapter handles linux and windows style fixture paths", () => {
   assert.equal(normalizeRuntimePath("/home/me/app", ".northstar/runtime").includes(".northstar"), true);
   assert.equal(normalizeRuntimePath("C:\\Users\\me\\app", ".northstar\\runtime").includes(".northstar"), true);
+  assert.equal(normalizeRuntimePath("/home/me/app", "/var/lib/northstar.db"), "/var/lib/northstar.db");
+  assert.equal(normalizeRuntimePath("C:\\Users\\me\\app", "D:\\runtime\\northstar.db"), "D:\\runtime\\northstar.db");
 });
 
 test("local main sync uses dedicated sync worktree and never root checkout main", () => {

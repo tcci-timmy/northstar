@@ -216,6 +216,208 @@ test("a successful stage artifact cannot advance with a retry recommendation", (
   });
 });
 
+test("task DAG and write policy reject identity, profile, limit, and workspace violations", () => {
+  assert.throws(() => validateManagedTaskDag({ other: task("task", [], "planned") }), /MANAGED_TASK_ID_MISMATCH/);
+  assert.throws(() => validateManagedTaskDag({ a: task("a", [], "planned", ["src/a.ts"]) }, {
+    strategy: "root_planned",
+    allowed_profiles: ["scout"],
+    max_tasks: 2,
+    max_parallel: 2,
+    max_depth: 1,
+    max_correction_rounds: 1,
+    required_outcomes: [],
+  }), /MANAGED_TASK_PROFILE_NOT_ALLOWED/);
+  assert.throws(() => validateManagedTaskDag({ a: task("a", [], "planned"), b: task("b", [], "planned") }, {
+    strategy: "root_planned",
+    allowed_profiles: ["scout", "implementer"],
+    max_tasks: 1,
+    max_parallel: 2,
+    max_depth: 1,
+    max_correction_rounds: 1,
+    required_outcomes: [],
+  }), /MANAGED_TASK_LIMIT/);
+
+  const readOnly = task("read-only", [], "ready", ["src/index.ts"], "/repo/worktree");
+  readOnly.workspace_mode = "read_only";
+  assert.throws(() => validateParallelWriteScopes([readOnly]), /MANAGED_TASK_WRITE_SCOPE_MODE/);
+});
+
+test("stage barrier handles unknown runs, blocked decisions, and required task rejection", () => {
+  const base = {
+    rootDecision: passDecision(),
+    evidenceIds: new Set(["evidence:1"]),
+  };
+  assert.deepEqual(evaluateManagedStageBarrier({
+    ...base,
+    tasks: { implement: task("implement", [], "accepted") },
+    runs: { unknown: run("unknown", "missing", "completed") },
+  }), { status: "reject_root_decision", reasons: ["UNKNOWN_RUN_TASK:unknown:missing"] });
+  assert.deepEqual(evaluateManagedStageBarrier({
+    ...base,
+    tasks: { implement: task("implement", [], "ready") },
+    runs: {},
+  }), { status: "reject_root_decision", reasons: ["REQUIRED_TASK_NOT_ACCEPTED:implement"] });
+
+  const blocked: RootDecision = {
+    ...base.rootDecision,
+    kind: "blocked",
+    reason: "needs operator",
+    retryable: true,
+    evidence_refs: ["missing"],
+    recommended_operator_action: "review",
+  };
+  assert.deepEqual(evaluateManagedStageBarrier({
+    rootDecision: blocked,
+    tasks: { implement: task("implement", [], "accepted") },
+    runs: {},
+    evidenceIds: new Set(["evidence:1"]),
+  }), { status: "reject_root_decision", reasons: ["UNKNOWN_EVIDENCE:missing"] });
+  blocked.evidence_refs = ["evidence:1"];
+  assert.deepEqual(evaluateManagedStageBarrier({
+    rootDecision: blocked,
+    tasks: { implement: task("implement", [], "accepted") },
+    runs: {},
+    evidenceIds: new Set(["evidence:1"]),
+  }), { status: "accept_stage_artifact", transition: "block" });
+});
+
+test("stage barrier evaluates every terminal artifact transition and semantic pass guard", () => {
+  for (const [status, transition] of [
+    ["pass", "advance"],
+    ["success", "advance"],
+    ["completed", "advance"],
+    ["failed_terminal", "fail"],
+    ["blocked", "block"],
+  ] as const) {
+    const decision = passDecision();
+    decision.stage_artifact.status = status;
+    if (status === "blocked") decision.assessment.recommendation = "block";
+    assert.deepEqual(evaluateManagedStageBarrier({
+      tasks: { implement: task("implement", [], "accepted", [], undefined, "evidence:1") },
+      runs: {},
+      rootDecision: decision,
+      evidenceIds: new Set(["evidence:1"]),
+    }), { status: "accept_stage_artifact", transition });
+  }
+
+  const verificationRetry = passDecision();
+  verificationRetry.stage = "verification";
+  verificationRetry.stage_artifact = { ...verificationRetry.stage_artifact, artifact_kind: "verification_result", status: "failed_retryable" };
+  assert.deepEqual(evaluateManagedStageBarrier({
+    tasks: { implement: task("implement", [], "accepted", [], undefined, "evidence:1") },
+    runs: {},
+    rootDecision: verificationRetry,
+    evidenceIds: new Set(["evidence:1"]),
+  }), { status: "accept_stage_artifact", transition: "return" });
+
+  const implementationRetry = passDecision();
+  implementationRetry.stage_artifact.status = "failed_retryable";
+  assert.deepEqual(evaluateManagedStageBarrier({
+    tasks: { implement: task("implement", [], "accepted", [], undefined, "evidence:1") },
+    runs: {},
+    rootDecision: implementationRetry,
+    evidenceIds: new Set(["evidence:1"]),
+  }), { status: "accept_stage_artifact", transition: "retry" });
+
+  const invalid = passDecision();
+  invalid.stage_artifact.artifact_kind = "unknown_result";
+  invalid.assessment.recommendation = "retry";
+  invalid.assessment.task_results_reviewed = ["missing-task"];
+  invalid.assessment.requirements[0] = { id: "AC-1", status: "fail", evidence_refs: ["missing-evidence"] };
+  assert.equal(evaluateManagedStageBarrier({
+    tasks: { implement: task("implement", [], "accepted", [], undefined, "evidence:1") },
+    runs: {},
+    rootDecision: invalid,
+    evidenceIds: new Set(["evidence:1"]),
+  }).status, "reject_root_decision");
+});
+
+test("stage barrier covers non-pass decisions, rejected reviewed tasks, and terminal fallback", () => {
+  const envelope = {
+    schema_version: "1.0" as const,
+    artifact_kind: "root_decision" as const,
+    decision_id: "decision:non-pass:1",
+    issue_number: 123,
+    stage: "implementation",
+    stage_session_id: "stage:github:123:implementation:1",
+    decision_round: 1,
+    observed_at: "2026-07-11T10:00:00.000Z",
+  };
+
+  for (const kind of ["delegate", "correct"] as const) {
+    const result = evaluateManagedStageBarrier({
+      tasks: { implement: task("implement", [], "accepted") },
+      runs: {},
+      rootDecision: kind === "delegate"
+        ? { ...envelope, kind, tasks: [] }
+        : { ...envelope, kind, assessment_id: "assessment:1", actions: [] },
+      evidenceIds: new Set(),
+    });
+    assert.deepEqual(result, { status: "reject_root_decision", reasons: ["ROOT_DECISION_NOT_PASS"] });
+  }
+
+  const unresolved = passDecision();
+  unresolved.assessment.unresolved_defects = ["defect:1"];
+  assert.deepEqual(evaluateManagedStageBarrier({
+    tasks: { implement: task("implement", [], "accepted") },
+    runs: {},
+    rootDecision: unresolved,
+    evidenceIds: new Set(["evidence:1"]),
+  }), { status: "reject_root_decision", reasons: ["UNRESOLVED_DEFECTS"] });
+
+  const rejectedReviewed = passDecision();
+  rejectedReviewed.assessment.task_results_reviewed = ["optional"];
+  const optional = task("optional", [], "rejected");
+  optional.required = false;
+  assert.deepEqual(evaluateManagedStageBarrier({
+    tasks: { optional },
+    runs: {},
+    rootDecision: rejectedReviewed,
+    evidenceIds: new Set(["evidence:1"]),
+  }), { status: "reject_root_decision", reasons: ["TASK_RESULT_NOT_ACCEPTED:optional"] });
+
+  const unknownStage = passDecision();
+  unknownStage.stage = "other";
+  unknownStage.stage_artifact.artifact_kind = "bad_result";
+  assert.deepEqual(evaluateManagedStageBarrier({
+    tasks: { implement: task("implement", [], "accepted", [], undefined, "evidence:1") },
+    runs: {},
+    rootDecision: unknownStage,
+    evidenceIds: new Set(["evidence:1"]),
+  }), { status: "reject_root_decision", reasons: ["STAGE_ARTIFACT_KIND_MISMATCH:bad_result"] });
+
+  const terminalFallback = passDecision();
+  terminalFallback.stage_artifact.status = "unknown";
+  terminalFallback.assessment.recommendation = "fail";
+  assert.deepEqual(evaluateManagedStageBarrier({
+    tasks: { implement: task("implement", [], "accepted", [], undefined, "evidence:1") },
+    runs: {},
+    rootDecision: terminalFallback,
+    evidenceIds: new Set(["evidence:1"]),
+  }), { status: "accept_stage_artifact", transition: "fail" });
+
+  const releaseDecision = passDecision();
+  releaseDecision.stage = "release";
+  releaseDecision.stage_artifact.artifact_kind = "release_result";
+  assert.deepEqual(evaluateManagedStageBarrier({
+    tasks: { implement: task("implement", [], "accepted", [], undefined, "evidence:1") },
+    runs: {},
+    rootDecision: releaseDecision,
+    evidenceIds: new Set(["evidence:1"]),
+  }), { status: "accept_stage_artifact", transition: "advance" });
+});
+
+test("parallel write scopes cover shared non-overlap and nested overlap paths", () => {
+  assert.doesNotThrow(() => validateParallelWriteScopes([
+    task("a", [], "ready", ["src/a.ts"], "/repo/worktree"),
+    task("b", [], "ready", ["src/b.ts"], "/repo/worktree"),
+  ]));
+  assert.throws(() => validateParallelWriteScopes([
+    task("a", [], "ready", ["src"], "/repo/worktree"),
+    task("b", [], "ready", ["src/b.ts"], "/repo/worktree"),
+  ]), /MANAGED_TASK_WRITE_SCOPE_CONFLICT/);
+});
+
 function task(
   taskId: string,
   dependsOn: string[],

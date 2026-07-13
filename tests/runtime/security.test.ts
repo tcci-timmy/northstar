@@ -27,6 +27,7 @@ test("fake credential provider resolves configured credential names without expo
   const provider = new FakeCredentialProvider({ github: "ghp_fake_for_test" });
   assert.equal(await provider.resolve("github"), "ghp_fake_for_test");
   assert.equal(provider.describe("github"), "credential:github");
+  await assert.rejects(() => provider.resolve("missing"), /Missing fake credential missing/);
 });
 
 test("github projection errors are redacted", async () => {

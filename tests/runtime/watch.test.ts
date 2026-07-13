@@ -125,6 +125,50 @@ test("watch loop heartbeats writer lease before starting a long cycle", async ()
   ]);
 });
 
+test("watch loop uses the runtime clock when no clock callback is supplied", async () => {
+  const heartbeats: string[] = [];
+  const loop = createWatchLoop({
+    intervalMs: 1,
+    maxCycles: 1,
+    acquireWriter: async () => ({
+      heartbeat: async (now) => {
+        if (now) heartbeats.push(now);
+      },
+      release: async () => undefined,
+    }),
+    runCycle: async () => ({ activeIssues: 0, effectsStarted: 0 }),
+    sleep: async () => undefined,
+    shouldStop: () => false,
+  });
+
+  assert.deepEqual(await loop.run(), { cycles: 1 });
+  assert.equal(heartbeats.length, 2);
+  assert.equal(Number.isNaN(Date.parse(heartbeats[0] ?? "")), false);
+});
+
+test("watch loop stops when the initial heartbeat fails", async () => {
+  let cycles = 0;
+  const loop = createWatchLoop({
+    intervalMs: 1,
+    maxCycles: 1,
+    acquireWriter: async () => ({
+      heartbeat: async () => {
+        throw new Error("initial heartbeat failed");
+      },
+      release: async () => undefined,
+    }),
+    runCycle: async () => {
+      cycles += 1;
+      return { activeIssues: 0, effectsStarted: 0 };
+    },
+    sleep: async () => undefined,
+    shouldStop: () => false,
+  });
+
+  assert.deepEqual(await loop.run(), { cycles: 0, skipped_reason: "writer_lock_lost" });
+  assert.equal(cycles, 0);
+});
+
 test("watch loop keeps heartbeating writer lease while a long cycle is still running", async () => {
   const heartbeats: string[] = [];
   let tick = 0;
@@ -431,4 +475,141 @@ test("summary table aligns management fields and highlights next actions", () =>
   assert.match(table.join("\n"), /Northstar Watch\s+06:30:00\s+repo=todo-web\s+active=2\s+started=0\s+history=8\s+ready=0\s+running=0\s+verifying=1\s+releasing=0\s+exception=1/);
   assert.match(table.join("\n"), /#35\s+verifying\s+verification\s+06:00:00\s+30m\s+6m\s+-\s+#37\s+tests pass\s+wait verifier/);
   assert.match(table.join("\n"), /#36\s+exception\s+verification\s+06:10:00\s+20m\s+2m\s+yes\s+#38\s+browser failed\s+reconcile/);
+});
+
+test("watch formatter covers structured, lifecycle, color, and compact summary branches", () => {
+  assert.equal(compactWatchLogLine({ event: "watch_cycle", value: 1 }), '{"event":"watch_cycle","value":1}');
+  for (const secret of [
+    "gho_12345678901234567890",
+    "github_token",
+    "api-key",
+    "secret value",
+  ]) assert.equal(containsSecretLeak(secret), true);
+
+  const jsonFormatter = createWatchLogFormatter({
+    format: "json",
+    color: "auto",
+    isColorTerminal: false,
+    summaryIntervalSeconds: 30,
+    now: () => "2026-06-05T06:00:00.000Z",
+  });
+  assert.deepEqual(jsonFormatter.format({ event: "watch_stopped", cycles: 2 }), ['{"event":"watch_stopped","cycles":2}']);
+
+  const times = [
+    "2026-06-05T06:00:00.000Z",
+    "2026-06-05T06:00:31.000Z",
+  ];
+  let tick = 0;
+  const formatter = createWatchLogFormatter({
+    format: "pretty",
+    color: "always",
+    isColorTerminal: true,
+    summaryIntervalSeconds: 0,
+    repo: "owner/repo",
+    now: () => times[Math.min(tick++, times.length - 1)],
+  });
+
+  for (const event of [
+    { event: "project_sync_failed", projection_target: "project", status: "retryable" },
+    { event: "runtime_invariant_repair", status: "repaired" },
+    { event: "completed", message: "done" },
+    { event: "watch_skipped", reason: "writer" },
+    { event: "watch_stopped", cycles: 3 },
+    { event: "watch_cycle_started", cycle: 1 },
+    { event: "watch_cycle_running", cycle: 1, elapsed_ms: 61_000 },
+    { event: "custom_event", status: "ok" },
+  ]) {
+    assert.ok(formatter.format(event).length > 0);
+  }
+
+  const cycle = formatter.format({
+    event: "watch_cycle",
+    active_issues: 7,
+    effects_started: 2,
+    history_rows: 10,
+    issues: [
+      null,
+      { issue_number: 1, lifecycle_state: "ready", started_at: "2026-06-05T05:00:00.000Z", stage_age: "1h", pr: 2, last_event: "ready", next: "queued" },
+      { issueNumber: 2, status: "running", lifecycleState: "running", stage: "implementation", startedAt: "bad", stageStartedAt: "2026-06-05T05:00:00.000Z", hasException: true, worker: "worker", lastEvent: "a very long event name that should be shortened", next: "wait artifact" },
+      { issueNumber: 3, lifecycleState: "verifying" },
+      { issueNumber: 4, lifecycleState: "verified" },
+      { issueNumber: 5, lifecycleState: "release_pending" },
+      { issueNumber: 6, lifecycleState: "releasing" },
+      { issueNumber: 7, lifecycleState: "failed" },
+      { issueNumber: 8, lifecycleState: "cancelled" },
+      { issueNumber: 9, lifecycleState: "quarantined" },
+      { issueNumber: 10, lifecycleState: "completed" },
+    ],
+  });
+  assert.equal(cycle.some((line) => line.includes("Northstar Watch")), true);
+  assert.equal(cycle.some((line) => line.includes("\u001b[")), true);
+});
+
+test("watch formatter handles missing metadata and duration boundaries", () => {
+  const formatter = createWatchLogFormatter({
+    format: "pretty",
+    color: "auto",
+    isColorTerminal: true,
+    summaryIntervalSeconds: 0,
+    repo: "owner/repo",
+    now: () => "2026-06-05T06:00:00.000Z",
+  });
+
+  const lifecycleLines = [
+    { event: "completed" },
+    { event: "watch_skipped" },
+    { event: "watch_stopped" },
+    { event: "watch_cycle_started" },
+    { event: "watch_cycle_running" },
+    { event: "watch_cycle_running", elapsed_ms: 0 },
+    { event: "watch_cycle_running", elapsed_ms: -1 },
+    { event: "watch_cycle_running", elapsed_ms: 3_661_000 },
+    { event: "event_without_status", status: 7 },
+  ].flatMap((event) => formatter.format(event));
+  assert.equal(lifecycleLines.length, 9);
+
+  const issueId = "stage:42";
+  formatter.format({ event: "issue_update", issue_id: issueId, lifecycle_state: "ready", role: "runner", message: "PR #99" });
+  formatter.format({ event: "issue_update", issue_id: issueId, role: "", message: "" });
+  formatter.format({ event: "issue_update", issue_id: issueId, lifecycle_state: "exception", stage: "verification", role: "runner-2", message: "PR #100" });
+  assert.equal(formatter.format({ event: "issue_update", issue_id: "not-an-issue" }).length, 1);
+
+  const table = formatWatchSummaryTable({
+    now: "2026-06-05T06:00:00.000Z",
+    cycle: {},
+    color: true,
+    issues: [
+      { issueNumber: 1, lifecycleState: "unknown", lastEvent: "none", next: "inspect" },
+      { issueNumber: 2, lifecycleState: "ready", lastEvent: "missing", next: "queue" },
+      { issueNumber: 3, lifecycleState: "ready", startedAt: "bad", stageStartedAt: "bad", lastEvent: "invalid", next: "retry" },
+      { issueNumber: 4, lifecycleState: "ready", startedAt: "2026-06-05T05:59:30.000Z", lastEvent: "seconds", next: "run" },
+      { issueNumber: 5, lifecycleState: "ready", startedAt: "2026-06-05T05:58:00.000Z", lastEvent: "minutes", next: "run" },
+      { issueNumber: 6, lifecycleState: "ready", startedAt: "2026-06-05T03:30:00.000Z", lastEvent: "hours", next: "run" },
+      { issueNumber: 7, lifecycleState: "ready", startedAt: "2026-06-03T03:00:00.000Z", lastEvent: "days-hours", next: "run" },
+      { issueNumber: 8, lifecycleState: "ready", startedAt: "2026-06-03T06:00:00.000Z", lastEvent: "days", next: "run" },
+      { issueNumber: 9, lifecycleState: "ready", startedAt: "2026-06-05T07:00:00.000Z", lastEvent: "future", next: "run" },
+    ],
+  });
+  assert.equal(table[0]?.includes("Northstar Watch"), true);
+  assert.equal(table.some((line) => line.includes("2d3h")), true);
+
+  const issueTable = formatter.format({
+    event: "watch_cycle",
+    issues: [
+      { issue_number: 11, status: "ready", stage_started_at: "2026-06-05T05:00:00.000Z", has_exception: true, last_event: "snake" },
+      { issueNumber: 12, lifecycle_state: "running", has_exception: false },
+      { issueNumber: "invalid", lifecycleState: "ignored" },
+      null,
+    ],
+  });
+  assert.equal(issueTable.some((line) => line.includes("#11")), true);
+
+  const autoFormatter = createWatchLogFormatter({
+    format: "pretty",
+    color: "auto",
+    isColorTerminal: false,
+    summaryIntervalSeconds: 30,
+  });
+  assert.equal(autoFormatter.format({ event: "custom" }).length, 1);
+  assert.equal(formatter.format({ event: "watch_cycle" }).length > 0, true);
 });
