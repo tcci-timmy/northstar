@@ -5,6 +5,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
+import { parseYamlSubset } from "../../src/config/load-config.ts";
+import { validateRuntimeConfig } from "../../src/config/schema.ts";
+import { validateWorkflow } from "../../src/types/workflow.ts";
 
 const configRendererModule = "../../skills/northstar/scripts/lib/config-renderer.mjs";
 const renderConfigModule = "../../skills/northstar/scripts/render-config.mjs";
@@ -157,6 +160,54 @@ test("northstar config renderer accepts explicit Pi workflow inputs and rejects 
       () => renderNorthstarConfigDraft({ projectRoot: dir, githubRepo: "owner/repo", hostAdapter: "codex", workflowVersion: "3.0" }),
       /NORTHSTAR_CONFIG_RENDER_MANAGED_WORKFLOW_REQUIRES_PI/,
     );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("northstar Pi v3 draft validates as runtime config and workflow without writing", async () => {
+  const { renderNorthstarConfigDraft } = await import(configRendererModule);
+  const dir = await mkdtemp(join(tmpdir(), "northstar-config-renderer-pi-validation-"));
+
+  try {
+    const draft = await renderNorthstarConfigDraft({
+      projectRoot: dir,
+      projectName: "northstar-todo",
+      githubRepo: "tcci-timmy/northstar-todo",
+      baseBranch: "main",
+      hostAdapter: "pi",
+      workflowVersion: "3.0",
+    });
+    const config = validateRuntimeConfig(parseYamlSubset(draft.content));
+    const parsedWorkflow = parseYamlSubset(draft.workflowContent);
+    const workflow = validateWorkflow((parsedWorkflow as { workflow: unknown }).workflow, {
+      hostCapabilities: {
+        run_modes: ["managed_root", "background_child"],
+        role_fields: [
+          "agent",
+          "model",
+          "load_skills",
+          "timeout_seconds",
+          "decision_artifact",
+          "delegation",
+          "session_policy",
+          "artifact",
+        ],
+        managed_capabilities: [
+          "durable_session",
+          "fork_child",
+          "resume_session",
+          "abort_run",
+          "structured_decision",
+          "parallel_children",
+        ],
+      },
+    });
+
+    assert.equal(config.runtime.hostAdapter, "pi");
+    assert.equal(config.runtime.managedAgents.enabled, true);
+    assert.equal(workflow.version, "3.0");
+    assert.deepEqual(Object.keys(workflow.agent_profiles ?? {}).sort(), ["implementer", "scout", "tester"]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
