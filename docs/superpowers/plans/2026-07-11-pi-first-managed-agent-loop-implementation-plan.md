@@ -2246,6 +2246,21 @@ git add README.md docs/agent-playbooks/northstar-operator.md docs/manuals/2026-0
 git commit -m "docs: publish Pi managed loop operations"
 ```
 
+## Execution Audit (2026-07-13)
+
+The implementation branch has completed the runtime, Pi adapter, supervisor, renderer, observability, documentation, real-E2E harness, and offline verification work described in Tasks 1-15. Current evidence is:
+
+- `npm test`: `815/815` passed.
+- `npm run test:coverage`: passed with all four metrics at or above 85% (`branches=85.01%`).
+- `npm run test:coverage:requirements`: `52/52`, `100%` mapped.
+- Pi v3 renderer draft validates in memory through both `validateRuntimeConfig` and `validateWorkflow` without writing files.
+- `npm run test:e2e:full-live:pi-managed`: consent-gated skip only; no external mutation occurred.
+
+Two external gates remain intentionally open and are not counted as passed:
+
+1. Task 12 consumer migration: `/Users/timmy/apps/northstar-todo` is still Codex/workflow-v2. The renderer-produced Pi/workflow-v3 diff is ready, but writing `.northstar.yaml` and `.northstar/workflows/issue-to-pr-release.yaml` requires the config confirmation gate.
+2. Tasks 14-15 live qualification: the consumer repository currently has zero target issues, so the six real GitHub/Pi cases cannot run. The live gate requires six approved issue numbers and immediate mutation confirmation; a skipped gate is not a passing E2E result.
+
 ## Final Verification Gate
 
 Do not claim the feature complete until all of the following are freshly verified:
