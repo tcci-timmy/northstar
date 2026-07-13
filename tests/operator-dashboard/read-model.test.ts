@@ -276,6 +276,121 @@ test("issue detail includes compact timeline, redacted payload preview, and Pi s
   assert.equal(detail.sessionLinks[0].href, "/?session=pi-session-7");
 });
 
+test("issue detail publishes bounded managed stage evidence without prompt or raw evidence content", () => {
+  const snapshot = newIssueSnapshot("github:managed-dashboard", {
+    lifecycle_state: "verifying",
+    current_session_id: "pi-dashboard-root",
+    stage_cursor: "verification",
+  });
+  snapshot.runtime_context_json.stage_sessions = {
+    verification: {
+      stage_session_id: "stage:github:managed-dashboard:verification:1",
+      stage: "verification",
+      role_name: "verification_root",
+      root_session_id: "pi-dashboard-root",
+      root_session_file: "/sessions/pi-dashboard-root.jsonl",
+      workflow_id: "software-development",
+      workflow_version: "3.0",
+      workflow_digest: "workflow-digest",
+      root_role_digest: "role-digest",
+      status: "waiting_children",
+      generation: 2,
+      decision_round: 3,
+      correction_round: 1,
+      verification_round: 2,
+      task_ids: ["review"],
+      barrier_blockers: ["active_run:review:2"],
+      root_session_status: "resumable",
+      replaced_session_id: "pi-old-dashboard-root",
+      replacement_reason: "session_corrupt",
+    },
+  };
+  snapshot.runtime_context_json.managed_tasks = {
+    review: {
+      task_id: "review",
+      stage_session_id: "stage:github:managed-dashboard:verification:1",
+      stage: "verification",
+      title: "Review corrected change",
+      objective: "Verify corrected behavior",
+      profile: "verifier",
+      profile_digest: "profile-digest",
+      required: true,
+      depends_on: [],
+      read_scope: ["src"],
+      write_scope: [],
+      workspace_mode: "read_only",
+      expected_result: "task_result",
+      max_attempts: 2,
+      max_correction_rounds: 0,
+      timeout_seconds: 120,
+      status: "result_received",
+    },
+  };
+  snapshot.runtime_context_json.agent_runs = {
+    "run:review:2": {
+      run_id: "run:review:2",
+      idempotency_key: "managed-run:review:2",
+      stage_session_id: "stage:github:managed-dashboard:verification:1",
+      task_id: "review",
+      profile: "verifier",
+      workflow_digest: "workflow-digest",
+      profile_digest: "profile-digest",
+      parent_run_id: "pi-dashboard-root",
+      session_id: "pi-dashboard-child",
+      session_file: "/sessions/pi-dashboard-child.jsonl",
+      status: "running",
+      attempt: 2,
+      correction_round: 0,
+      capability_report: {
+        host: "pi",
+        capabilities: ["durable_session", "structured_decision"],
+        observed_at: "2026-07-13T02:00:00.000Z",
+      },
+      telemetry: {
+        duration_ms: 30_000,
+        error_count: 0,
+        token_usage: { input: 10, output: 5, cache_read: 2, cache_write: 0, total: 17 },
+        cost: { estimated_usd: 0.02, known: true },
+      },
+    },
+  };
+  snapshot.runtime_context_json.managed_correction_feedback = {
+    failure_owner: "implementation",
+    feedback: "The verifier requested one focused correction.",
+    evidence_refs: ["artifact:verification:77"],
+    verification_stage_session_id: "stage:github:managed-dashboard:verification:1",
+    verification_round: 2,
+  };
+  const detail = buildNorthstarIssueDetail({
+    project,
+    snapshot,
+    history: [{
+      id: 77,
+      sequence: 1,
+      event_type: "managed_stage_barrier",
+      payload: {
+        summary: "verification is waiting for the child result",
+        prompt: "hidden prompt",
+        raw_evidence: "hidden evidence",
+      },
+    }],
+    now: "2026-07-13T02:01:00.000Z",
+  });
+
+  const inspect = detail.inspect as Record<string, any>;
+  assert.equal(inspect.managed_stage.root_generation, 2);
+  assert.equal(inspect.managed_stage.root_session_status, "resumable");
+  assert.equal(inspect.managed_tasks[0].acceptance_status, "received");
+  assert.equal(inspect.managed_executions[0].attempt, 2);
+  assert.equal(inspect.managed_barrier.status, "blocked");
+  assert.equal(inspect.managed_projections.length, 0);
+  assert.equal(inspect.managed_feedback.evidence_refs[0], "artifact:verification:77");
+  assert.equal(detail.timeline[0].payloadPreview.prompt, "[redacted read-model content]");
+  assert.equal(detail.timeline[0].payloadPreview.raw_evidence, "[redacted read-model content]");
+  assert.doesNotMatch(JSON.stringify(detail), /hidden prompt/);
+  assert.doesNotMatch(JSON.stringify(detail), /hidden evidence/);
+});
+
 test("issue detail redacts secrets from snapshot, inspect output, and timeline summaries", () => {
   const secret = "ghp_abcdefghijklmnopqrstuvwxyz123456";
   const snapshot = newIssueSnapshot("github:secret", { lifecycle_state: "running" });

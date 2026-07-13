@@ -106,6 +106,150 @@ export interface NorthstarIssueTelemetry {
   knownCostSessionCount: number;
 }
 
+export type NorthstarManagedRootSessionStatus = "resumable" | "missing" | "corrupt" | "unknown";
+
+export interface NorthstarManagedOwnerLease {
+  lease_id: string;
+  root_session_id: string;
+  role: string;
+  generation: number;
+  heartbeat_seq: number;
+  last_heartbeat_at: string | null;
+  expires_at: string | null;
+}
+
+export interface NorthstarManagedLifecycleReadModel {
+  lifecycle_state: LifecycleState;
+  current_stage: string | null;
+  current_session_id: string | null;
+  owner_lease: NorthstarManagedOwnerLease | null;
+}
+
+export interface NorthstarManagedStageSessionReadModel {
+  stage_session_id: string;
+  stage: string;
+  role_name: string;
+  status: string;
+  root_session_id: string;
+  root_session_file: string | null;
+  root_generation: number;
+  root_session_status: NorthstarManagedRootSessionStatus;
+  resumable: boolean;
+  decision_round: number;
+  correction_round: number;
+  verification_round: number | null;
+  task_ids: string[];
+  barrier_blockers: string[];
+  resume_requested: boolean;
+  replaced_session_id: string | null;
+  replacement_reason: string | null;
+  root_assessment_status: string | null;
+}
+
+export type NorthstarManagedTaskAcceptanceStatus = "pending" | "received" | "accepted" | "rejected" | "blocked" | "not_applicable";
+
+export interface NorthstarManagedTaskReadModel {
+  task_id: string;
+  stage_session_id: string;
+  stage: string;
+  title: string;
+  profile: string;
+  required: boolean;
+  depends_on: string[];
+  read_scope: string[];
+  write_scope: string[];
+  workspace_mode: string;
+  status: string;
+  acceptance_status: NorthstarManagedTaskAcceptanceStatus;
+  current_run_id: string | null;
+  accepted_result_artifact_id: string | null;
+  max_attempts: number;
+  max_correction_rounds: number;
+}
+
+export type NorthstarManagedHostSessionStatus = NorthstarManagedRootSessionStatus;
+
+export interface NorthstarManagedHostSessionReadModel {
+  kind: "root" | "child";
+  host: HostAdapterName | null;
+  session_id: string;
+  session_file: string | null;
+  stage_session_id: string;
+  root_session_id: string;
+  run_id: string | null;
+  task_id: string | null;
+  host_session_status: NorthstarManagedRootSessionStatus;
+  resumable: boolean;
+  generation: number | null;
+  replaced_session_id: string | null;
+  replacement_reason: string | null;
+}
+
+export interface NorthstarManagedTokenUsage {
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write: number;
+  total: number;
+}
+
+export interface NorthstarManagedCost {
+  estimated_usd: number;
+  known: boolean;
+}
+
+export interface NorthstarManagedExecutionReadModel {
+  run_id: string;
+  task_id: string;
+  stage_session_id: string;
+  profile: string;
+  execution_status: string;
+  attempt: number;
+  correction_round: number;
+  started_at: string | null;
+  last_observed_at: string | null;
+  ended_at: string | null;
+  terminal_reason: string | null;
+  result_artifact_id: string | null;
+  superseded_result_artifact_ids: string[];
+  capability_report: {
+    host: "pi";
+    capabilities: string[];
+    observed_at: string | null;
+  } | null;
+  telemetry: {
+    duration_ms: number;
+    error_count: number;
+    token_usage: NorthstarManagedTokenUsage;
+    cost: NorthstarManagedCost;
+  };
+}
+
+export interface NorthstarManagedBarrierReadModel {
+  stage_session_id: string;
+  status: "clear" | "blocked";
+  blockers: string[];
+  active_run_ids: string[];
+  pending_task_ids: string[];
+  assessment_status: string | null;
+}
+
+export interface NorthstarManagedProjectionReadModel {
+  target: string;
+  status: string;
+  attempt: number | null;
+  next_retry_at: string | null;
+  last_error: string | null;
+}
+
+export interface NorthstarManagedFeedbackReadModel {
+  failure_owner: string | null;
+  feedback: string | null;
+  evidence_refs: string[];
+  verification_stage_session_id: string | null;
+  verification_round: number | null;
+}
+
 export interface NorthstarProjectTelemetry extends NorthstarIssueTelemetry {
   completion: {
     completed: number;

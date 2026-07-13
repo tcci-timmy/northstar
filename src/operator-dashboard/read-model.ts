@@ -27,6 +27,7 @@ export interface NorthstarIssueDetailReadInput {
 
 const hostAdapters = new Set<HostAdapterName>(["codex", "opencode", "pi"]);
 const maxAcceptedArtifacts = 20;
+const maxDashboardTimeline = 100;
 
 export function buildNorthstarBoard(input: DashboardReadInput): NorthstarBoard {
   const groups = lifecycleStates.map((lifecycle) => ({
@@ -49,12 +50,12 @@ export function buildNorthstarBoard(input: DashboardReadInput): NorthstarBoard {
 export function buildNorthstarIssueDetail(input: NorthstarIssueDetailReadInput): NorthstarIssueDetail {
   const packet = issuePacket(input.snapshot);
   return {
-    snapshot: redactSecrets(input.snapshot),
+    snapshot: sanitizeDashboardValue(redactSecrets(input.snapshot)) as IssueSnapshot,
     title: stringValue(packet.title) ?? input.snapshot.issue_id,
     sourceUrl: stringValue(packet.source_url ?? packet.sourceUrl),
     labels: stringArray(packet.labels),
     inspect: redactSecrets(inspectIssueSnapshot(input.snapshot, input.history)) as unknown as Record<string, unknown>,
-    timeline: input.history.map(runEventForHistory),
+    timeline: input.history.slice(-maxDashboardTimeline).map(runEventForHistory),
     sessionLinks: sessionLinksForSnapshot(input.snapshot),
     acceptedArtifacts: acceptedArtifactsForHistory(input.history),
     availableActions: availableActionsForSnapshot(input.snapshot, input.history),
@@ -389,7 +390,7 @@ function eventSeverity(eventType: string): NorthstarRunEvent["severity"] {
 }
 
 function eventSummary(entry: HistoryEntry): string {
-  const summary = boundedRedactedString(entry.payload.summary ?? entry.payload.message ?? entry.payload.last_error);
+  const summary = boundedRedactedString(entry.payload.summary ?? entry.payload.last_error);
   return summary ?? entry.event_type.replaceAll("_", " ");
 }
 
@@ -419,9 +420,30 @@ function compactPayloadPreview(value: unknown): unknown {
       .slice(0, 20)
       .map(([key, nested]) => [
         key,
-        rawContentFields.has(key.toLowerCase()) ? "[redacted raw content]" : compactPayloadPreview(nested),
+        rawContentFields.has(key.toLowerCase())
+          ? "[redacted raw content]"
+          : forbiddenDashboardKey(key)
+            ? "[redacted read-model content]"
+            : compactPayloadPreview(nested),
       ]),
   );
+}
+
+function sanitizeDashboardValue(value: unknown, depth = 5): unknown {
+  if (depth <= 0) return "[bounded]";
+  if (value === null || value === undefined || typeof value === "number" || typeof value === "boolean") return value;
+  if (typeof value === "string") return value.length > 500 ? `${value.slice(0, 500)}...[truncated]` : value;
+  if (Array.isArray(value)) return value.slice(0, 100).map((item) => sanitizeDashboardValue(item, depth - 1));
+  if (typeof value !== "object") return String(value);
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>).slice(0, 100).map(([key, nested]) => [
+    key,
+    forbiddenDashboardKey(key) ? "[REDACTED]" : sanitizeDashboardValue(nested, depth - 1),
+  ]));
+}
+
+function forbiddenDashboardKey(key: string): boolean {
+  if (/evidence[_-]?refs?$/i.test(key)) return false;
+  return /prompt|transcript|session[_-]?jsonl|model[_-]?messages|raw[_-]?(?:evidence|log|output|response)|evidence|^messages$/i.test(key);
 }
 
 function boundedRedactedString(value: unknown): string | null {
