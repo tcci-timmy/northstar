@@ -8,6 +8,7 @@ This playbook is the shared Northstar operator contract for Codex, Claude, OpenC
 - Use `/home/timmypai/apps/northstar` as the local Northstar runtime root when available.
 - Prefer `node --run northstar -- <command> --config <config>` from the Northstar repo for every CLI action.
 - Do not write `.northstar.yaml`, mutate GitHub issues, mutate GitHub Projects, dispatch workers, or release PRs until the relevant gate below is approved.
+- Workflow-v3 managed-agent execution is Pi-only. Codex and OpenCode remain workflow-v2 until they pass the same managed host contract and doctor qualification.
 - Do not write secrets to config, prompts, docs, logs, runtime history, issue comments, PR comments, or Project fields.
 - Show exact argv before medium or high-risk actions.
 
@@ -75,6 +76,44 @@ This playbook is the shared Northstar operator contract for Codex, Claude, OpenC
 - GitHub Mutation Gate: create labels, Project fields/views, or issues only after showing the exact repo, Project target, and argv.
 - Execution Gate: start `watch`, `start`, `reconcile`, or `release` only after showing issue queue, dependencies, host adapter, workflow, release mode, and expected effects.
 - Recovery Gate: run low-risk inspect/reconcile automatically when useful; ask before actions that can mutate branches, PRs, runtime lifecycle, Project state, or releases.
+
+## Pi Managed Workflow-v3
+
+Northstar owns lifecycle transitions, task DAG validation, write-scope checks, barriers, exception policy, artifact acceptance, and release confirmation. The Pi root owns task decomposition, child-result assessment, requirement evidence, unresolved-defect assessment, and correction recommendations. Pi children execute bounded tasks; they do not advance lifecycle directly.
+
+The workflow file allowlists profiles and limits. A root decision creates the runtime task instances, so the YAML does not enumerate every child task. `max_depth: 1`, profile capabilities, parallel capacity, timeout, correction budgets, session policy, and required evidence remain YAML-controlled.
+
+Required readiness checks:
+
+```bash
+npm run skill:doctor -- --config /absolute/path/to/consumer/.northstar.yaml --require-ready
+npm run northstar -- inspect --config /absolute/path/to/consumer/.northstar.yaml --issue <ISSUE_NUMBER> --json
+```
+
+Read `managed_lifecycle`, `managed_stage_sessions`, `managed_tasks`, `managed_host_sessions`, `managed_executions`, `managed_barrier`, `managed_feedback`, and `managed_next_action`. The inspect/dashboard read model is bounded and does not expose prompts, transcripts, terminal dumps, or raw evidence.
+
+Normal execution:
+
+```bash
+npm run northstar -- watch --config /absolute/path/to/consumer/.northstar.yaml --max-cycles 3600 --interval-ms 1000 --log json
+```
+
+Recovery rules:
+
+- verification failure owned by implementation resumes the original implementation root and responsible child when policy permits;
+- reverification resumes the original verification root;
+- daemon restart reconciles persisted tasks/runs before dispatch and must not create duplicate run, branch, commit, or PR identities;
+- `quarantine` requests stage-tree cancellation and waits for every Pi descendant abort observation before terminal quarantine;
+- child timeout follows the YAML exception policy, records a bounded reason, and leaves no active descendant;
+- invalid root structured output receives bounded correction turns; retry exhaustion quarantines without a valid advance artifact.
+
+Show the exact argv and external effects before every live execution. The full Pi qualification gate requires six pre-approved issues and immediate operator confirmation:
+
+```bash
+npm run test:e2e:full-live:pi-managed
+```
+
+Without both `NORTHSTAR_FULL_LIVE_PI_MANAGED=1` and `NORTHSTAR_LIVE_MUTATION_CONFIRMED=1`, this command must only print `SKIP`. After confirmation, all GitHub, git, Pi, and SQLite observations must be real production evidence.
 
 ## Raw SQLite Inspection
 

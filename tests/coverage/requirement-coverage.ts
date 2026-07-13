@@ -3,10 +3,12 @@ import { join } from "node:path";
 
 export const expectedAcceptanceIds = Array.from({ length: 23 }, (_, index) => `AC-${String(index + 1).padStart(2, "0")}`);
 export const expectedExceptionIds = Array.from({ length: 14 }, (_, index) => `EX-${String(index + 1).padStart(2, "0")}`);
+export const expectedManagedAgentIds = Array.from({ length: 15 }, (_, index) => `MA-${String(index + 1).padStart(2, "0")}`);
 
 export interface CoverageMatrixSpec {
   path: string;
   expectedIds: string[];
+  kind?: "managed-agent";
 }
 
 export interface RequirementCoverageMetrics {
@@ -33,6 +35,11 @@ const defaultMatrices: CoverageMatrixSpec[] = [
   {
     path: join("docs", "superpowers", "exception-e2e-coverage.md"),
     expectedIds: expectedExceptionIds,
+  },
+  {
+    path: join("docs", "superpowers", "live-pi-managed-agent-loop-coverage.md"),
+    expectedIds: expectedManagedAgentIds,
+    kind: "managed-agent",
   },
 ];
 
@@ -96,6 +103,14 @@ export async function analyzeRequirementCoverage(
         unmapped.push(expectedId);
         continue;
       }
+      if (matrix.kind === "managed-agent") {
+        const evidenceProblem = managedAgentEvidenceProblem(joined, expectedId);
+        if (evidenceProblem) {
+          rowProblems.push(`${expectedId}: ${evidenceProblem}`);
+          unmapped.push(expectedId);
+          continue;
+        }
+      }
       mapped += 1;
     }
   }
@@ -114,6 +129,28 @@ export async function analyzeRequirementCoverage(
     missingFiles,
     rowProblems,
   };
+}
+
+function managedAgentEvidenceProblem(row: string, id: string): string | undefined {
+  if (!/(?:NORTHSTAR_LIVE_[A-Z0-9_]+|https:\/\/github\.com\/tcci-timmy\/northstar-todo\/issues\/\d+)/.test(row)) {
+    return "missing real GitHub issue URL or live issue variable";
+  }
+  if (!/(?:Pi session|session[_ ]ids?|SessionManager\.open)/i.test(row)) {
+    return "missing persisted Pi session evidence";
+  }
+  if (!/(?:SQLite|issue_history|runtime evidence)/i.test(row)) {
+    return "missing SQLite history evidence";
+  }
+  if (!/npm run test:e2e:full-live:pi-managed/.test(row)) {
+    return "missing real E2E command";
+  }
+  if (["MA-01", "MA-02", "MA-03", "MA-05", "MA-06", "MA-07", "MA-08", "MA-09", "MA-11", "MA-13", "MA-14", "MA-15"].includes(id) && !/(?:PR URL|merge SHA|merge evidence)/i.test(row)) {
+    return "completion criterion missing PR URL and merge SHA evidence";
+  }
+  if (["MA-04", "MA-10", "MA-12"].includes(id) && !/(?:quarantine|reason code|zero active descendants|raw-artifact leaks)/i.test(row)) {
+    return "failure or safety criterion missing terminal evidence";
+  }
+  return undefined;
 }
 
 export function formatRequirementCoverageSummary(metrics: RequirementCoverageMetrics): string {

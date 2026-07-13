@@ -144,6 +144,34 @@ gh issue view <ISSUE_NUMBER> --repo <owner/repo>
 gh pr view <PR_NUMBER> --repo <owner/repo>
 ```
 
+### Step I — Pi managed workflow-v3
+
+目前 workflow-v3 的 production host 是 Pi。Northstar 保留 lifecycle、task DAG、barrier、exception policy 與 release authority；Pi root 負責分解任務、判讀 child 結果與提出 structured decision，Pi child 負責實際工作。Codex/OpenCode 仍使用 workflow-v2，直到各自通過 managed-agent capability contract。
+
+先確認 consumer config 已是 Pi managed workflow：
+
+```bash
+npm run skill:render-config -- --cwd /path/to/consumer-repo --json
+npm run skill:doctor -- --config /path/to/consumer-repo/.northstar.yaml --require-ready
+```
+
+`doctor` 必須顯示 `runtime.host_adapter=pi`、workflow version `3.0`、`runtime.managed_agents.enabled=true` 以及六項 managed capability。執行前先用 `inspect` 確認 issue、stage root、task、child run、barrier 和 next action：
+
+```bash
+npm run northstar -- inspect --config /path/to/consumer-repo/.northstar.yaml --issue <ISSUE_NUMBER> --json
+npm run northstar -- watch --config /path/to/consumer-repo/.northstar.yaml --max-cycles 3600 --interval-ms 1000 --log json
+```
+
+verification fail 會回到原 implementation root；同 owner correction 會 resume 原 child；reverification 會 resume 原 verifier root。若 session 遺失或損壞，runtime 會保留舊 run/artifact 並依 exception policy 建立 replacement session。`quarantine` 會由 production CLI 觸發 managed tree cancellation，確認 Pi descendants abort settled 後才進入 terminal state。
+
+完整真實 qualification 只接受 real GitHub issues、real Pi model/session files、real git worktrees、real SQLite；不使用 fake、mock、smoke、fixture 或 seed。未取得 operator 的立即確認時，gate 只會明確 SKIP：
+
+```bash
+npm run test:e2e:full-live:pi-managed
+```
+
+確認六個已核准 issue、repo、mutation plan 後才可設定 `NORTHSTAR_LIVE_MUTATION_CONFIRMED=1` 執行。完成後必須保留 issue/PR URL、merge SHA、Pi root/child session ids、SQLite history evidence 與 quarantine evidence。
+
 ---
 
 ## 4) 日常操作命令（CLI）

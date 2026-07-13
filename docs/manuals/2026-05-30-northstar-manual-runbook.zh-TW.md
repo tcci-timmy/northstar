@@ -128,6 +128,41 @@ runtime:
 
 所以可以理解為：每個 stage 會建立自己的 root session，該 stage 的 background child run 掛在該 root session 底下。不是整個 issue 共用同一個 root session。
 
+## Pi managed workflow-v3
+
+正式 managed loop 使用 skill template 產生的 workflow，而不是上述 v2 fixture：
+
+```bash
+npm run skill:render-config -- --cwd /absolute/path/to/consumer --json
+npm run skill:doctor -- --config /absolute/path/to/consumer/.northstar.yaml --require-ready
+```
+
+ready 條件必須同時滿足 `runtime.host_adapter: pi`、workflow version `3.0`、`runtime.managed_agents.enabled: true`，以及 `durable_session`、`fork_child`、`resume_session`、`abort_run`、`structured_decision`、`parallel_children`。Pi 是第一個 workflow-v3 host；Codex/OpenCode 暫時維持 workflow-v2。
+
+分工固定如下：
+
+- Northstar root session / supervisor：擁有 lifecycle、task DAG、write scope、barrier、exception policy、artifact schema 與 release gate。
+- Pi root LLM：拆解 YAML allowlist 內的 runtime tasks，平行派送可執行 child，收集結果，做 schema/self-assessment，問題時要求 correction。
+- Pi child：在 bounded workspace 執行真實實作或驗證，回傳結構化 artifact；不能自行推進 lifecycle。
+
+每個 worker profile 在 workflow YAML 預先定義能力與限制；實際 child task 是 root decision 在 runtime 產生的 DAG。`max_depth=1` 禁止 child 再遞迴 spawn。stage 只有在 required tasks 已 accepted、descendants 已 terminal、root assessment pass 且 barrier satisfied 後才可前進。
+
+常用觀察：
+
+```bash
+npm run northstar -- inspect --config /absolute/path/to/consumer/.northstar.yaml --issue <ISSUE_NUMBER> --json
+```
+
+重點讀取 `managed_stage_sessions`、`managed_tasks`、`managed_host_sessions`、`managed_executions`、`managed_barrier`、`managed_feedback`。原 implementation verification fail 預設回到相同 implementation root；同 owner correction resume 相同 child；reverification resume 相同 verification root。session 遺失或損壞則保留舊 artifact/run 並依 policy replacement。
+
+取消、timeout 與 malformed root output 都走 production exception policy：`quarantine` 會 cascade Pi abort；timeout 必須看到 child timeout、abort settled 與 zero active descendants；structured decision retries 耗盡時不得產生 valid advance artifact。
+
+Pi managed live qualification 不接受 fake、mock、smoke、fixture 或 seed。它只使用六個事前核准的 GitHub work items、真實 Pi model/session、真實 git worktree、production CLI/watch 和 consumer SQLite。未取得 operator 立即確認前只可執行無 mutation 的 preflight/skip：
+
+```bash
+npm run test:e2e:full-live:pi-managed
+```
+
 ## 建立本機 config
 
 根目錄目前不一定有 `.northstar.yaml`。如要測 CLI config loading，可先複製 fixture：
