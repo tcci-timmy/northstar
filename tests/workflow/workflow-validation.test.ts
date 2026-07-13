@@ -161,6 +161,7 @@ test("workflow validation accepts declarative exception policy", () => {
             type: "return_to_stage",
             target_stage: "implementation",
             carry_forward: ["feedback_for_implementation"],
+            session: "resume",
           },
           on_exhausted: { type: "quarantine" },
         },
@@ -171,6 +172,29 @@ test("workflow validation accepts declarative exception policy", () => {
 
   assert.equal(workflow.exception_policy?.rules[0]?.action.type, "return_to_stage");
   assert.deepEqual(workflow.exception_policy?.rules[0]?.action.carry_forward, ["feedback_for_implementation"]);
+  assert.equal(workflow.exception_policy?.rules[0]?.action.session, "resume");
+});
+
+test("workflow validation rejects unknown exception session action", () => {
+  assert.throws(
+    () => validateWorkflow({
+      ...baseWorkflow,
+      exception_policy: {
+        rules: [{
+          name: "bad_session",
+          match: { source_stage: "implementation" },
+          action: { type: "quarantine", session: "continue" as unknown as "resume" },
+        }],
+        default: { action: { type: "quarantine" } },
+      },
+    }),
+    (error) => {
+      assert.ok(error instanceof WorkflowValidationError);
+      assert.equal(error.code, "WORKFLOW_EXCEPTION_POLICY_INVALID_ACTION");
+      assert.equal(error.path, "workflow.exception_policy.rules[0].action.session");
+      return true;
+    },
+  );
 });
 
 test("workflow validation rejects unknown exception policy match fields", () => {

@@ -467,7 +467,11 @@ function claimOwnerLease(result: StateMachineResult, workflow: WorkflowDefinitio
 
   snapshot.runtime_context_json.owner_lease = lease;
   snapshot.current_session_id = lease.root_session_id;
-  snapshot.lifecycle_state = "claimed";
+  const managedStage = workflow.stages[snapshot.runtime_context_json.stage_cursor ?? ""];
+  const managedRole = managedStage && workflow.roles[managedStage.role];
+  snapshot.lifecycle_state = managedRole?.run_mode === "managed_root"
+    ? managedStage.lifecycle_state as LifecycleState
+    : "claimed";
   appendHistory(result, "owner_lease_acquired", { lease_id: lease.lease_id, role: lease.role });
 }
 

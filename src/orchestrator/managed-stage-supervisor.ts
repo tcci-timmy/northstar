@@ -27,9 +27,11 @@ export type ManagedStageCommand =
   | { type: "create_root"; issueId: string; stage: string; roleName: string; idempotencyKey: string }
   | { type: "run_root_turn"; stageSessionId: string; idempotencyKey: string }
   | { type: "resume_root"; stageSessionId: string; idempotencyKey: string }
+  | { type: "replace_root"; stageSessionId: string; replacementGeneration: number; reason: "session_missing" | "session_corrupt"; idempotencyKey: string }
   | { type: "fork_children"; stageSessionId: string; taskIds: string[]; idempotencyKey: string }
   | { type: "run_child_batch"; stageSessionId: string; runs: Array<{ runId: string; taskId: string }>; idempotencyKey: string }
   | { type: "resume_child"; stageSessionId: string; runId: string; taskId: string; idempotencyKey: string }
+  | { type: "replace_child"; stageSessionId: string; runId: string; taskId: string; replacementRunId: string; idempotencyKey: string }
   | { type: "inspect_tree"; stageSessionId: string; idempotencyKey: string }
   | { type: "none" };
 
@@ -57,7 +59,58 @@ export function nextManagedStageCommand(input: {
     };
   }
 
+  if ((session.status === "suspended" || session.status === "lost") && session.resume_requested) {
+    if (session.root_session_status === "resumable") {
+      return {
+        type: "resume_root",
+        stageSessionId: session.stage_session_id,
+        idempotencyKey: `managed-root-resume:${session.stage_session_id}:${session.generation}:${session.decision_round + 1}`,
+      };
+    }
+    if (session.root_session_status === "missing" || session.root_session_status === "corrupt") {
+      const reason = session.root_session_status === "missing" ? "session_missing" : "session_corrupt";
+      return {
+        type: "replace_root",
+        stageSessionId: session.stage_session_id,
+        replacementGeneration: session.generation + 1,
+        reason,
+        idempotencyKey: `managed-root-replace:${session.stage_session_id}:${session.generation + 1}:${reason}`,
+      };
+    }
+    return {
+      type: "inspect_tree",
+      stageSessionId: session.stage_session_id,
+      idempotencyKey: `managed-tree-inspect:${session.stage_session_id}:${session.generation}`,
+    };
+  }
+
   const supervisor = readSupervisorState(input.snapshot);
+  const pendingCorrections = isRecord(input.snapshot.runtime_context_json.managed_pending_corrections)
+    ? input.snapshot.runtime_context_json.managed_pending_corrections
+    : {};
+  const pendingRun = runsForSession(input.snapshot, session.stage_session_id)
+    .find((run) => isRecord(pendingCorrections[run.run_id]));
+  if (pendingRun) {
+    const pendingCorrection = pendingCorrections[pendingRun.run_id];
+    if (isRecord(pendingCorrection) && pendingCorrection.mode === "replace") {
+      const replacementRunId = `run:${pendingRun.task_id}:${pendingRun.attempt + 1}`;
+      return {
+        type: "replace_child",
+        stageSessionId: session.stage_session_id,
+        runId: pendingRun.run_id,
+        taskId: pendingRun.task_id,
+        replacementRunId,
+        idempotencyKey: `managed-child-replace:${pendingRun.run_id}:${pendingRun.attempt + 1}`,
+      };
+    }
+    return {
+      type: "resume_child",
+      stageSessionId: session.stage_session_id,
+      runId: pendingRun.run_id,
+      taskId: pendingRun.task_id,
+      idempotencyKey: `managed-child-correction:${pendingRun.run_id}:${pendingRun.attempt}`,
+    };
+  }
   const rootRetry = supervisor.rootDecisionRetries[session.stage_session_id] ?? 0;
   if (rootRetry > 0) {
     return {
@@ -238,12 +291,16 @@ export class ManagedStageSupervisor {
           return await this.runRootTurn(planned, stage, command, false);
         case "resume_root":
           return await this.runRootTurn(planned, stage, command, true);
+        case "replace_root":
+          return await this.replaceRoot(planned, stage, role, command);
         case "fork_children":
           return await this.forkChildren(planned, stage, role, command);
         case "run_child_batch":
           return await this.runChildBatch(planned, command);
         case "resume_child":
           return await this.runChildTurn(planned, command, true);
+        case "replace_child":
+          return await this.replaceChild(planned, command);
         case "inspect_tree":
           return await this.inspectTree(planned, stage, command);
       }
@@ -418,11 +475,39 @@ export class ManagedStageSupervisor {
     command: Extract<ManagedStageCommand, { type: "run_root_turn" | "resume_root" }>,
     correction: boolean,
   ): Promise<IssueSnapshot> {
-    const session = requiredSession(snapshot, stage, command.stageSessionId);
+    let session = requiredSession(snapshot, stage, command.stageSessionId);
+    if (correction && session.status === "suspended") {
+      const at = this.now();
+      const resumed = this.apply(snapshot, [
+        {
+          type: "managed_stage_root_resumed",
+          stage_session_id: session.stage_session_id,
+          root_session_id: session.root_session_id,
+          root_generation: session.generation,
+          at,
+        },
+        {
+          type: "claim_owner_lease",
+          lease: createOwnerLease({
+            lease_id: `managed-lease:${session.stage_session_id}:${session.generation}:resume`,
+            root_session_id: session.root_session_id,
+            role: session.role_name,
+            generation: session.generation,
+            now: at,
+            ttl_seconds: this.leaseTimeoutSeconds,
+          }),
+        },
+      ]);
+      if (resumed.operatorMessages.length > 0) {
+        throw new Error(resumed.operatorMessages.map((message) => `${message.code}: ${message.message}`).join("; "));
+      }
+      snapshot = this.persistResult(snapshot.issue_id, resumed);
+      session = requiredSession(snapshot, stage, command.stageSessionId);
+    }
     const role = this.workflow.roles[session.role_name];
     if (!role) throw new Error(`Managed root role ${session.role_name} not found`);
     const observation = correction
-      ? await this.host.resumeSession({
+      ? await this.resumeWithCompaction({
           session: rootHandle(session),
           prompt: rootCorrectionPromptFor(
             this.rootCorrectionPrompt,
@@ -432,7 +517,7 @@ export class ManagedStageSupervisor {
           ),
           expectedArtifactKind: "root_decision",
           idempotencyKey: command.idempotencyKey,
-        })
+        }, role.session_policy?.compact_before_replace === true, JSON.stringify(managedCorrectionFeedback(snapshot)))
       : await this.host.runRootTurn({
           root: rootHandle(session),
           prompt: rootPromptForSnapshot(this.rootPrompt(stage, role), snapshot, stage, role),
@@ -541,6 +626,72 @@ export class ManagedStageSupervisor {
     return this.persistResult(snapshot.issue_id, result);
   }
 
+  private async replaceRoot(
+    snapshot: IssueSnapshot,
+    stage: string,
+    role: RoleDefinition,
+    command: Extract<ManagedStageCommand, { type: "replace_root" }>,
+  ): Promise<IssueSnapshot> {
+    const session = requiredSession(snapshot, stage, command.stageSessionId);
+    const prompt = applyRoleSkillsToPrompt(boundedPrompt([
+      rootPromptForSnapshot(this.rootPrompt(stage, role), snapshot, stage, role),
+      "Bounded replacement handoff:",
+      JSON.stringify(managedCorrectionFeedback(snapshot)),
+    ].join("\n\n")), role.load_skills).prompt;
+    const handle = await this.host.prepareRoot!({
+      issueId: snapshot.issue_id,
+      issueNumber: issueNumberOf(snapshot),
+      stage,
+      stageSessionId: session.stage_session_id,
+      roleName: session.role_name,
+      model: role.model ?? role.agent,
+      tools: [],
+      loadSkills: [],
+      workingDirectory: this.workingDirectory,
+      prompt,
+      idempotencyKey: command.idempotencyKey,
+    });
+    validateSessionHandle(handle);
+    if (handle.sessionId === session.root_session_id) {
+      throw new Error("Managed root replacement must reserve a new session identity");
+    }
+    const at = this.now();
+    const replaced = this.apply(snapshot, [
+      {
+        type: "managed_stage_root_replaced",
+        stage_session_id: session.stage_session_id,
+        root_session_id: session.root_session_id,
+        root_generation: session.generation,
+        replacement_root_session_id: handle.sessionId,
+        replacement_session_file: handle.sessionFile,
+        replacement_root_generation: command.replacementGeneration,
+        reason: command.reason,
+        at,
+      },
+      {
+        type: "claim_owner_lease",
+        lease: createOwnerLease({
+          lease_id: `managed-lease:${session.stage_session_id}:${command.replacementGeneration}`,
+          root_session_id: handle.sessionId,
+          role: session.role_name,
+          generation: command.replacementGeneration,
+          now: at,
+          ttl_seconds: this.leaseTimeoutSeconds,
+        }),
+      },
+    ]);
+    if (replaced.operatorMessages.length > 0) {
+      throw new Error(replaced.operatorMessages.map((message) => `${message.code}: ${message.message}`).join("; "));
+    }
+    const persisted = this.persistResult(snapshot.issue_id, replaced);
+    const activated = await this.host.activateRoot!({ root: handle, idempotencyKey: command.idempotencyKey });
+    validateSessionHandle(activated);
+    if (activated.sessionId !== handle.sessionId || activated.sessionFile !== handle.sessionFile) {
+      throw new Error("Managed replacement activation changed the reserved session identity");
+    }
+    return persisted;
+  }
+
   private async forkChildren(
     snapshot: IssueSnapshot,
     stage: string,
@@ -637,11 +788,74 @@ export class ManagedStageSupervisor {
         )
       : this.childPrompt(task));
     const observation = correction
-      ? await this.host.resumeSession({ session: child, prompt, expectedArtifactKind: "task_result", idempotencyKey: command.idempotencyKey })
+      ? await this.resumeWithCompaction(
+          { session: child, prompt, expectedArtifactKind: "task_result", idempotencyKey: command.idempotencyKey },
+          this.workflow.roles[this.workflow.stages[task.stage]?.role ?? ""]?.session_policy?.compact_before_replace === true,
+          JSON.stringify(managedCorrectionFeedback(snapshot)),
+        )
       : await this.host.runChildTurn({ child, prompt, idempotencyKey: command.idempotencyKey });
     const rejection = classifyTaskObservation(observation, snapshot, run, task);
     if (rejection) return this.rejectTaskResult(snapshot, run, task, rejection);
     return this.acceptTaskObservation(snapshot, run, task, observation as ManagedTaskResultObservation);
+  }
+
+  private async replaceChild(
+    snapshot: IssueSnapshot,
+    command: Extract<ManagedStageCommand, { type: "replace_child" }>,
+  ): Promise<IssueSnapshot> {
+    const run = requiredRun(snapshot, command.runId);
+    const task = requiredTask(snapshot, command.taskId);
+    const session = requiredSession(snapshot, task.stage, command.stageSessionId);
+    if (run.task_id !== task.task_id || run.stage_session_id !== session.stage_session_id || task.status !== "ready" || run.status !== "lost") {
+      throw new Error("Managed child replacement is not ready for a new session");
+    }
+    const handles = await this.host.forkChildren({
+      root: rootHandle(session),
+      tasks: [task],
+      profiles: profilesForTasks(this.workflow, [task]),
+      maxParallel: 1,
+      replacementRunIds: { [task.task_id]: command.replacementRunId },
+      idempotencyKey: command.idempotencyKey,
+    });
+    validateChildHandles(handles, [task], session);
+    const handle = handles[0];
+    if (handle.runId !== command.replacementRunId) {
+      throw new Error("Managed child replacement returned an unexpected run identity");
+    }
+    const result = this.apply(snapshot, [{
+      type: "managed_child_spawned",
+      task_id: handle.taskId,
+      run_id: handle.runId,
+      replaces_run_id: run.run_id,
+      parent_run_id: session.root_session_id,
+      session_id: handle.sessionId,
+      session_file: handle.sessionFile,
+      workflow_digest: this.workflowDigest,
+      profile_digest: task.profile_digest,
+      at: this.now(),
+    }]);
+    return this.persistResult(snapshot.issue_id, result);
+  }
+
+  private async resumeWithCompaction(
+    input: Parameters<ManagedAgentHostAdapter["resumeSession"]>[0],
+    compactBeforeReplace: boolean,
+    summary: string,
+  ): Promise<ManagedHostTurnObservation> {
+    try {
+      return await this.host.resumeSession(input);
+    } catch (error) {
+      if (!compactBeforeReplace || !this.host.compactSession || !isCompactionRequired(error)) throw error;
+      await this.host.compactSession({
+        session: input.session,
+        summary: boundedPrompt([
+          "Resume the managed correction session from this bounded handoff.",
+          JSON.stringify({ feedback: summary, expected_artifact_kind: input.expectedArtifactKind }),
+        ].join("\n\n")),
+        idempotencyKey: `${input.idempotencyKey}:compact`,
+      });
+      return await this.host.resumeSession(input);
+    }
   }
 
   private acceptTaskObservation(
@@ -1059,6 +1273,9 @@ function rootPromptForSnapshot(
     source_url: boundedPromptField(packet.source_url ?? packet.sourceUrl, 1_000),
     prior_evidence_refs: acceptedEvidence,
     accepted_task_results: acceptedResults,
+    ...(Object.keys(managedCorrectionFeedback(snapshot)).length > 0
+      ? { managed_correction_feedback: managedCorrectionFeedback(snapshot) }
+      : {}),
   };
   return boundedPrompt([basePrompt, "Locked stage context:", JSON.stringify(context)].join("\n\n"));
 }
@@ -1081,8 +1298,9 @@ function rootCorrectionPromptFor(
       stage_session_id: session.stage_session_id,
       decision_round: session.decision_round + 1,
     },
+    managed_correction_feedback: managedCorrectionFeedback(snapshot),
   };
-  return boundedPrompt([basePrompt, "Persisted rejection context:", JSON.stringify(context)].join("\n\n"));
+  return boundedPrompt([basePrompt, "Persisted rejection context:", JSON.stringify(context), "Verification feedback packet:", JSON.stringify(managedCorrectionFeedback(snapshot))].join("\n\n"));
 }
 
 function childCorrectionPromptFor(
@@ -1106,8 +1324,12 @@ function childCorrectionPromptFor(
       run_id: run.run_id,
       profile: task.profile,
     },
+    managed_correction_feedback: managedCorrectionFeedback(snapshot),
+    pending_correction: isRecord(snapshot.runtime_context_json.managed_pending_corrections?.[run.run_id])
+      ? snapshot.runtime_context_json.managed_pending_corrections?.[run.run_id]
+      : undefined,
   };
-  return boundedPrompt([basePrompt, "Persisted rejection context:", JSON.stringify(context)].join("\n\n"));
+  return boundedPrompt([basePrompt, "Persisted rejection context:", JSON.stringify(context), "Verification feedback packet:", JSON.stringify(managedCorrectionFeedback(snapshot))].join("\n\n"));
 }
 
 function boundedPromptField(value: unknown, maxLength: number): string | undefined {
@@ -1115,6 +1337,22 @@ function boundedPromptField(value: unknown, maxLength: number): string | undefin
   const trimmed = value.trim();
   if (!trimmed) return undefined;
   return trimmed.slice(0, maxLength);
+}
+
+function managedCorrectionFeedback(snapshot: IssueSnapshot): Record<string, unknown> {
+  const value = snapshot.runtime_context_json.managed_correction_feedback;
+  if (!isRecord(value)) return {};
+  return {
+    failure_owner: boundedPromptField(value.failure_owner, 128),
+    feedback: Array.isArray(value.feedback)
+      ? value.feedback.filter((item): item is string => typeof item === "string").map((item) => item.slice(0, 2_000)).slice(0, 32)
+      : [],
+    evidence_refs: Array.isArray(value.evidence_refs)
+      ? value.evidence_refs.filter((item): item is string => typeof item === "string").map((item) => item.slice(0, 1_000)).slice(0, 32)
+      : [],
+    verification_stage_session_id: boundedPromptField(value.verification_stage_session_id, 500),
+    verification_round: Number.isInteger(value.verification_round) ? value.verification_round : undefined,
+  };
 }
 
 function history(eventType: string, at: string, payload: Record<string, unknown>): HistoryEntry {
@@ -1173,6 +1411,11 @@ function isBoundedCode(value: unknown): value is string {
 
 function boundedString(value: unknown, maxLength: number): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= maxLength;
+}
+
+function isCompactionRequired(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /context[_ -]?compaction|PI_MANAGED_CONTEXT_COMPACTION/i.test(message);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

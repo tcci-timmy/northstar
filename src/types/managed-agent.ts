@@ -215,6 +215,7 @@ export interface ManagedAgentRun {
   last_observed_at?: string;
   ended_at?: string;
   result_artifact_id?: string;
+  superseded_result_artifact_ids?: string[];
   result_fingerprint?: string;
   observation_fingerprint?: string;
   cancellation_fingerprint?: string;

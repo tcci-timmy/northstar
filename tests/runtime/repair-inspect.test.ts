@@ -348,6 +348,45 @@ test("repair leaves manual release approval pending without runtime ownership", 
   assert.deepEqual(repaired.history, []);
 });
 
+test("repair clears suspended managed ownership and requests missing-session replacement", () => {
+  const repaired = repairSnapshot(newIssueSnapshot("repair-managed-suspended-1", {
+    lifecycle_state: "ready",
+    current_session_id: "pi-old-root",
+    owner_lease: { ...lease, root_session_id: "pi-old-root" },
+    stage_cursor: "implementation",
+    runtime_context_json: {
+      stage_cursor: "implementation",
+      stage_sessions: {
+        implementation: {
+          stage_session_id: "stage:repair-managed-suspended-1:implementation:1",
+          stage: "implementation",
+          role_name: "implementation_root",
+          root_session_id: "pi-old-root",
+          root_session_file: "/sessions/pi-old-root.jsonl",
+          workflow_id: "software-development",
+          workflow_version: "3.0",
+          workflow_digest: "a".repeat(64),
+          root_role_digest: "b".repeat(64),
+          status: "lost",
+          generation: 1,
+          decision_round: 2,
+          correction_round: 1,
+          task_ids: [],
+          root_session_status: "missing",
+        },
+      },
+    },
+  }), now, workflow);
+
+  const session = repaired.snapshot.runtime_context_json.stage_sessions?.implementation;
+  assert.equal(repaired.snapshot.current_session_id, undefined);
+  assert.equal(repaired.snapshot.runtime_context_json.owner_lease, undefined);
+  assert.equal(session?.status, "lost");
+  assert.equal(session?.resume_requested, true);
+  assert.equal(session?.generation, 1);
+  assert.equal(repaired.history[0]?.payload.action, "repair_managed_stage_ownership");
+});
+
 test("repair starts a fresh runtime invariant attempt after unrelated resolved exception", () => {
   const repaired = repairSnapshot(newIssueSnapshot("repair-release-owner-after-verifier-1", {
     lifecycle_state: "releasing",

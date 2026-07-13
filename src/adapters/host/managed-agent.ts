@@ -17,6 +17,7 @@ export interface ManagedAgentHostAdapter {
   forkChildren(input: ForkManagedChildrenInput): Promise<ManagedHostChildHandle[]>;
   runChildTurn(input: RunManagedChildTurnInput): Promise<ManagedTaskResultObservation>;
   resumeSession(input: ResumeManagedSessionInput): Promise<ManagedHostTurnObservation>;
+  compactSession?(input: CompactManagedSessionInput): Promise<ManagedHostSessionHandle>;
   inspectTree(input: InspectManagedTreeInput): Promise<ManagedHostTreeObservation>;
   abortTree(input: AbortManagedTreeInput): Promise<ManagedHostTreeObservation>;
 }
@@ -53,6 +54,7 @@ export interface ForkManagedChildrenInput {
   profiles: Record<string, AgentProfileDefinition>;
   maxParallel: number;
   idempotencyKey: string;
+  replacementRunIds?: Record<string, string>;
 }
 
 export interface RunManagedChildTurnInput {
@@ -65,6 +67,12 @@ export interface ResumeManagedSessionInput {
   session: ManagedHostSessionHandle | ManagedHostChildHandle;
   prompt: string;
   expectedArtifactKind: "root_decision" | "task_result";
+  idempotencyKey: string;
+}
+
+export interface CompactManagedSessionInput {
+  session: ManagedHostSessionHandle | ManagedHostChildHandle;
+  summary: string;
   idempotencyKey: string;
 }
 

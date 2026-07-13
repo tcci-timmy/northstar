@@ -15,6 +15,72 @@ export interface ResolveExceptionResult {
   history: HistoryEntry[];
 }
 
+export interface ResolveManagedVerificationReturnOptions extends ResolveExceptionOptions {
+  failureOwner: string;
+}
+
+export function resolveManagedVerificationReturn(
+  snapshot: IssueSnapshot,
+  options: ResolveManagedVerificationReturnOptions,
+): ResolveExceptionResult {
+  const next = structuredClone(snapshot) as IssueSnapshot;
+  const sessions = next.runtime_context_json.stage_sessions;
+  const implementation = sessions?.implementation;
+  const verification = sessions?.verification;
+  if (
+    options.failureOwner !== "implementation" ||
+    !implementation ||
+    !verification ||
+    numberValue(exceptionRecord(next).attempt_count) >= options.maxRecoveryAttempts
+  ) {
+    return { snapshot: next, history: [] };
+  }
+
+  const payload = objectValue(exceptionRecord(next).payload);
+  const feedback = compactStrings(
+    Array.isArray(payload.feedback_for_implementation)
+      ? payload.feedback_for_implementation
+      : synthesizeImplementationFeedback(exceptionRecord(next), payload),
+    32,
+    2_000,
+  );
+  const evidenceRefs = compactStrings(payload.evidence_refs, 32, 1_000);
+
+  implementation.status = "suspended";
+  implementation.resume_requested = true;
+  implementation.root_session_status = "unknown";
+  verification.status = "suspended";
+  verification.resume_requested = false;
+  verification.root_session_status = "unknown";
+  next.lifecycle_state = "ready";
+  next.runtime_context_json.stage_cursor = "implementation";
+  next.runtime_context_json.managed_correction_feedback = {
+    failure_owner: "implementation",
+    feedback,
+    evidence_refs: evidenceRefs,
+    verification_stage_session_id: verification.stage_session_id,
+    verification_round: verification.verification_round ?? 1,
+  };
+  delete next.current_session_id;
+  delete next.runtime_context_json.owner_lease;
+
+  return {
+    snapshot: next,
+    history: [{
+      event_type: "managed_verification_returned",
+      payload: {
+        failure_owner: "implementation",
+        implementation_stage_session_id: implementation.stage_session_id,
+        verification_stage_session_id: verification.stage_session_id,
+        implementation_root_session_id: implementation.root_session_id,
+        verification_root_session_id: verification.root_session_id,
+        evidence_refs: evidenceRefs,
+      },
+      created_at: options.now,
+    }],
+  };
+}
+
 export function resolveExceptionPolicy(
   snapshot: IssueSnapshot,
   workflow: WorkflowDefinition,
@@ -34,7 +100,7 @@ export function resolveExceptionPolicy(
     ? exhaustedAction(rule.on_exhausted.type)
     : baseAction;
 
-  applyAction(next, workflow, action, exception);
+  const actionHistory = applyAction(next, workflow, action, exception, options);
   next.runtime_context_json.exception = {
     ...next.runtime_context_json.exception,
     state: "resolved",
@@ -46,6 +112,7 @@ export function resolveExceptionPolicy(
   return {
     snapshot: next,
     history: [
+      ...actionHistory,
       {
         event_type: "exception_resolved",
         payload: {
@@ -81,18 +148,34 @@ function applyAction(
   workflow: WorkflowDefinition,
   action: ExceptionPolicyActionDefinition,
   exception: Record<string, unknown>,
-): void {
+  options: ResolveExceptionOptions,
+): HistoryEntry[] {
+  if (
+    action.type === "return_to_stage" &&
+    action.target_stage === "implementation" &&
+    action.session === "resume" &&
+    exception.source_stage === "verification" &&
+    objectValue(exception.payload).failure_owner === "implementation"
+  ) {
+    const managed = resolveManagedVerificationReturn(snapshot, {
+      ...options,
+      failureOwner: "implementation",
+    });
+    Object.assign(snapshot, managed.snapshot);
+    return managed.history;
+  }
+
   delete snapshot.current_session_id;
   delete snapshot.runtime_context_json.owner_lease;
 
   if (action.type === "quarantine") {
     snapshot.lifecycle_state = "quarantined";
-    return;
+    return [];
   }
 
   if (action.type === "fail") {
     snapshot.lifecycle_state = "failed";
-    return;
+    return [];
   }
 
   const targetStage = action.type === "retry_same_stage"
@@ -101,7 +184,7 @@ function applyAction(
   const stage = workflow.stages[targetStage];
   if (!stage) {
     snapshot.lifecycle_state = "quarantined";
-    return;
+    return [];
   }
 
   snapshot.runtime_context_json.stage_cursor = targetStage;
@@ -129,6 +212,7 @@ function applyAction(
     }
     snapshot.runtime_context_json.exception_carry_forward = carry;
   }
+  return [];
 }
 
 function isRuntimeInvariantRetry(
@@ -221,4 +305,14 @@ function findingSummary(finding: Record<string, unknown>): string {
 
 function sanitizedString(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
+}
+
+function compactStrings(value: unknown, limit: number, maxLength: number): string[] {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value
+    .filter((item): item is string => typeof item === "string")
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .map((item) => item.slice(0, maxLength)))]
+    .slice(0, limit);
 }

@@ -88,6 +88,109 @@ test("supervisor plans only dependency-ready children within capacity", () => {
   assert.deepEqual(command.taskIds, ["diagnose", "test-plan"]);
 });
 
+test("resume-first recovery inspects, resumes, or replaces from durable session status", () => {
+  const snapshot = newIssueSnapshot("github:123", {
+    lifecycle_state: "ready",
+    stage_cursor: "implementation",
+    runtime_context_json: {
+      stage_cursor: "implementation",
+      stage_sessions: {
+        implementation: {
+          stage_session_id: "stage:github:123:implementation:1",
+          stage: "implementation",
+          role_name: "implementation_root",
+          root_session_id: "pi-root",
+          root_session_file: "/sessions/pi-root.jsonl",
+          workflow_id: "software-development",
+          workflow_version: "3.0",
+          workflow_digest: workflowDigest,
+          root_role_digest: rootRoleDigest,
+          status: "suspended",
+          generation: 1,
+          decision_round: 2,
+          correction_round: 0,
+          task_ids: ["diagnose"],
+          resume_requested: true,
+          root_session_status: "unknown",
+        },
+      },
+    },
+  });
+
+  const inspect = nextManagedStageCommand({ snapshot, stage: "implementation", role: rolePolicy, availableChildSlots: 4 });
+  assert.equal(inspect.type, "inspect_tree");
+
+  snapshot.runtime_context_json.stage_sessions!.implementation.root_session_status = "resumable";
+  const resume = nextManagedStageCommand({ snapshot, stage: "implementation", role: rolePolicy, availableChildSlots: 4 });
+  assert.equal(resume.type, "resume_root");
+
+  snapshot.runtime_context_json.stage_sessions!.implementation.status = "lost";
+  snapshot.runtime_context_json.stage_sessions!.implementation.root_session_status = "missing";
+  const replace = nextManagedStageCommand({ snapshot, stage: "implementation", role: rolePolicy, availableChildSlots: 4 });
+  assert.equal(replace.type, "replace_root");
+  if (replace.type !== "replace_root") return;
+  assert.equal(replace.replacementGeneration, 2);
+  assert.equal(replace.reason, "session_missing");
+});
+
+test("replacement reserves and owns a new root only after durable replacement state", async () => {
+  await withStore(async (store) => {
+    const snapshot = issueSnapshot();
+    snapshot.lifecycle_state = "ready";
+    snapshot.current_session_id = undefined;
+    snapshot.runtime_context_json.owner_lease = undefined;
+    snapshot.runtime_context_json.stage_sessions = {
+      implementation: {
+        stage_session_id: "stage:github:123:implementation:1",
+        stage: "implementation",
+        role_name: "implementation_root",
+        root_session_id: "pi-root-old",
+        root_session_file: "/sessions/pi-root-old.jsonl",
+        workflow_id: "software-development",
+        workflow_version: "3.0",
+        workflow_digest: workflowDigest,
+        root_role_digest: rootRoleDigest,
+        status: "lost",
+        generation: 1,
+        decision_round: 2,
+        correction_round: 1,
+        task_ids: [],
+        resume_requested: true,
+        root_session_status: "missing",
+      },
+    };
+    store.createIssue(snapshot);
+    const replacement: ManagedHostSessionHandle = {
+      ...rootHandle,
+      sessionId: "pi-root-new",
+      sessionFile: "/sessions/pi-root-new.jsonl",
+    };
+    const host = hostAdapter({
+      prepareRoot: async () => replacement,
+      activateRoot: async (input) => {
+        const current = store.getIssue("github:123");
+        assert.equal(current.runtime_context_json.stage_sessions?.implementation.generation, 2);
+        assert.equal(current.runtime_context_json.stage_sessions?.implementation.replaced_session_id, "pi-root-old");
+        assert.equal(current.runtime_context_json.owner_lease?.root_session_id, "pi-root-new");
+        return input.root;
+      },
+    });
+    const supervisor = supervisorFor(store, host);
+
+    const result = await supervisor.reconcile("github:123");
+
+    assert.equal(result.runtime_context_json.stage_sessions?.implementation.root_session_id, "pi-root-new");
+    assert.equal(result.runtime_context_json.stage_sessions?.implementation.generation, 2);
+    assert.equal(result.runtime_context_json.stage_sessions?.implementation.replaced_session_id, "pi-root-old");
+    assert.equal(result.runtime_context_json.owner_lease?.generation, 2);
+    assert.deepEqual(store.listHistory("github:123").map((entry) => entry.event_type), [
+      "managed_command_planned",
+      "managed_stage_root_replaced",
+      "owner_lease_acquired",
+    ]);
+  });
+});
+
 test("concurrent root creation reserves global capacity before the host effect completes", async () => {
   await withStore(async (store) => {
     store.createIssue(issueSnapshot());
@@ -269,6 +372,310 @@ test("rejected task results resume the same child with persisted reasons and sch
     assert.match(correctionPrompt, /managed_task_result_identity_invalid/);
     assert.match(correctionPrompt, /task_result schema/);
     assert.equal(corrected.runtime_context_json.managed_tasks?.diagnose.status, "accepted");
+  });
+});
+
+test("root correction resumes the original responsible child with bounded verification feedback", async () => {
+  await withStore(async (store) => {
+    store.createIssue(issueSnapshot());
+    let rootTurns = 0;
+    let childResumeSession = "";
+    let childResumePrompt = "";
+    const host = hostAdapter({
+      runRootTurn: async () => {
+        rootTurns += 1;
+        const decision = rootTurns === 1
+          ? delegateDecision(300)
+          : rootTurns === 2
+            ? correctionDecision()
+            : passDecisionForArtifact("managed-task-result:run:diagnose:1:2");
+        return { sessionId: rootHandle.sessionId, decision, startedAt: now, endedAt: now, telemetry: {} };
+      },
+      runChildTurn: async (input) => ({
+        sessionId: input.child.sessionId,
+        runId: input.child.runId,
+        result: taskResultFor(input.child.taskId, input.child.runId),
+        startedAt: now,
+        endedAt: now,
+        telemetry: {},
+      }),
+      resumeSession: async (input) => {
+        childResumeSession = input.session.sessionId;
+        childResumePrompt = input.prompt;
+        return {
+          sessionId: input.session.sessionId,
+          runId: "run:diagnose:1",
+          result: taskResultFor("diagnose", "run:diagnose:1"),
+          startedAt: now,
+          endedAt: now,
+          telemetry: {},
+        };
+      },
+    });
+    const supervisor = supervisorFor(store, host);
+
+    await supervisor.reconcile("github:123");
+    await supervisor.reconcile("github:123");
+    await supervisor.reconcile("github:123");
+    await supervisor.reconcile("github:123");
+    const corrected = await supervisor.reconcile("github:123");
+    assert.equal(corrected.runtime_context_json.managed_pending_corrections?.["run:diagnose:1"]?.mode, "resume");
+
+    const resumed = await supervisor.reconcile("github:123");
+
+    assert.equal(childResumeSession, "pi-child");
+    assert.match(childResumePrompt, /Verification feedback/);
+    assert.match(childResumePrompt, /Fix the failing integration path/);
+    assert.equal(resumed.runtime_context_json.managed_tasks?.diagnose.status, "accepted");
+    assert.equal(resumed.runtime_context_json.agent_runs?.["run:diagnose:1"].attempt, 2);
+    assert.equal(resumed.runtime_context_json.managed_pending_corrections?.["run:diagnose:1"], undefined);
+  });
+});
+
+test("correction compacts the original child session before retrying resume", async () => {
+  await withStore(async (store) => {
+    store.createIssue(issueSnapshot());
+    let rootTurns = 0;
+    let resumeAttempts = 0;
+    let compactSummary = "";
+    const host = hostAdapter({
+      runRootTurn: async () => {
+        rootTurns += 1;
+        const decision = rootTurns === 1 ? delegateDecision(300) : rootTurns === 2 ? correctionDecision() : passDecisionForArtifact("managed-task-result:run:diagnose:1:2");
+        return { sessionId: rootHandle.sessionId, decision, startedAt: now, endedAt: now, telemetry: {} };
+      },
+      runChildTurn: async (input) => ({
+        sessionId: input.child.sessionId,
+        runId: input.child.runId,
+        result: taskResultFor("diagnose", input.child.runId),
+        startedAt: now,
+        endedAt: now,
+        telemetry: {},
+      }),
+      resumeSession: async (input) => {
+        resumeAttempts += 1;
+        if (resumeAttempts === 1) throw new Error("PI_MANAGED_CONTEXT_COMPACTION_REQUIRED");
+        return {
+          sessionId: input.session.sessionId,
+          runId: "run:diagnose:1",
+          result: taskResultFor("diagnose", "run:diagnose:1"),
+          startedAt: now,
+          endedAt: now,
+          telemetry: {},
+        };
+      },
+      compactSession: async (input) => {
+        compactSummary = input.summary;
+        return input.session;
+      },
+    });
+    const supervisor = supervisorFor(store, host);
+
+    for (let index = 0; index < 5; index += 1) await supervisor.reconcile("github:123");
+    const result = await supervisor.reconcile("github:123");
+
+    assert.equal(resumeAttempts, 2);
+    assert.match(compactSummary, /expected_artifact_kind/);
+    assert.equal(result.runtime_context_json.managed_tasks?.diagnose.status, "accepted");
+    assert.equal(result.runtime_context_json.agent_runs?.["run:diagnose:1"].attempt, 2);
+  });
+});
+
+test("replacement correction preserves the old child run and starts a new child identity", async () => {
+  await withStore(async (store) => {
+    store.createIssue(issueSnapshot());
+    let rootTurns = 0;
+    let replacementRunId = "";
+    const host = hostAdapter({
+      runRootTurn: async () => {
+        rootTurns += 1;
+        const decision = rootTurns === 1
+          ? delegateDecision(300)
+          : rootTurns === 2
+            ? correctionDecisionWithMode("replace")
+            : passDecisionForArtifact("managed-task-result:run:diagnose:2:2");
+        return { sessionId: rootHandle.sessionId, decision, startedAt: now, endedAt: now, telemetry: {} };
+      },
+      forkChildren: async (input) => {
+        replacementRunId = input.replacementRunIds?.diagnose ?? "run:diagnose:1";
+        return [{
+          ...rootHandle,
+          sessionId: replacementRunId === "run:diagnose:1" ? "pi-child" : "pi-child-replacement",
+          sessionFile: `/sessions/${replacementRunId}.jsonl`,
+          runId: replacementRunId,
+          taskId: "diagnose",
+          parentSessionId: rootHandle.sessionId,
+        }];
+      },
+      runChildTurn: async (input) => ({
+        sessionId: input.child.sessionId,
+        runId: input.child.runId,
+        result: taskResultFor("diagnose", input.child.runId),
+        startedAt: now,
+        endedAt: now,
+        telemetry: {},
+      }),
+    });
+    const supervisor = supervisorFor(store, host);
+
+    for (let index = 0; index < 5; index += 1) await supervisor.reconcile("github:123");
+    const corrected = store.getIssue("github:123");
+    assert.equal(corrected.runtime_context_json.agent_runs?.["run:diagnose:1"].status, "lost");
+    assert.equal(corrected.runtime_context_json.managed_tasks?.diagnose.status, "ready");
+    const replaced = await supervisor.reconcile("github:123");
+    assert.equal(replacementRunId, "run:diagnose:2");
+    assert.equal(replaced.runtime_context_json.agent_runs?.["run:diagnose:1"].result_artifact_id, "managed-task-result:run:diagnose:1:1");
+    assert.equal(replaced.runtime_context_json.agent_runs?.["run:diagnose:2"].attempt, 2);
+    assert.equal(replaced.runtime_context_json.agent_runs?.["run:diagnose:2"].status, "queued");
+
+    const accepted = await supervisor.reconcile("github:123");
+    assert.equal(accepted.runtime_context_json.managed_tasks?.diagnose.status, "accepted");
+    assert.equal(accepted.runtime_context_json.managed_pending_corrections?.["run:diagnose:1"], undefined);
+  });
+});
+
+test("corrected implementation pass resumes the original verification root with prior evidence", async () => {
+  await withStore(async (store) => {
+    const verificationWorkflow: WorkflowDefinition = {
+      ...workflow,
+      roles: {
+        ...workflow.roles,
+        verification_root: {
+          ...workflow.roles.implementation_root,
+          agent: "pi",
+          delegation: {
+            ...workflow.roles.implementation_root.delegation!,
+            required_outcomes: ["verification"],
+          },
+        },
+      },
+      stages: {
+        implementation: { lifecycle_state: "running", role: "implementation_root", on_pass: "verification" },
+        verification: { lifecycle_state: "verifying", role: "verification_root", on_pass: "done" },
+        done: { lifecycle_state: "verified", role: "verification_root" },
+      },
+    };
+    const snapshot = issueSnapshot();
+    snapshot.runtime_context_json.stage_sessions = {
+      implementation: {
+        stage_session_id: "stage:github:123:implementation:1",
+        stage: "implementation",
+        role_name: "implementation_root",
+        root_session_id: "pi-impl-root",
+        root_session_file: "/sessions/pi-impl-root.jsonl",
+        workflow_id: "software-development",
+        workflow_version: "3.0",
+        workflow_digest: workflowDigest,
+        root_role_digest: rootRoleDigest,
+        status: "assessing",
+        generation: 1,
+        decision_id: "decision-correction",
+        decision_round: 2,
+        correction_round: 1,
+        task_ids: ["diagnose"],
+      },
+      verification: {
+        stage_session_id: "stage:github:123:verification:1",
+        stage: "verification",
+        role_name: "verification_root",
+        root_session_id: "pi-verify-root",
+        root_session_file: "/sessions/pi-verify-root.jsonl",
+        workflow_id: "software-development",
+        workflow_version: "3.0",
+        workflow_digest: workflowDigest,
+        root_role_digest: rootRoleDigest,
+        status: "suspended",
+        generation: 1,
+        decision_round: 1,
+        correction_round: 0,
+        verification_round: 1,
+        task_ids: [],
+        resume_requested: false,
+        root_session_status: "unknown",
+      },
+    };
+    snapshot.current_session_id = "pi-impl-root";
+    snapshot.runtime_context_json.owner_lease = {
+      lease_id: "impl-lease",
+      root_session_id: "pi-impl-root",
+      role: "implementation_root",
+      generation: 1,
+      heartbeat_seq: 0,
+      last_heartbeat_at: now,
+      expires_at: "2026-07-12T10:10:00.000Z",
+    };
+    snapshot.runtime_context_json.managed_correction_feedback = {
+      failure_owner: "implementation",
+      feedback: ["Fix the failing integration path."],
+      evidence_refs: ["verify:test:42"],
+      verification_stage_session_id: "stage:github:123:verification:1",
+      verification_round: 1,
+    };
+    snapshot.runtime_context_json.managed_tasks = {
+      diagnose: { ...planningTask("diagnose", [], "accepted", "scout"), accepted_result_artifact_id: "managed-task-result:run:diagnose:1:2" },
+    };
+    snapshot.runtime_context_json.agent_runs = {
+      "run:diagnose:1": {
+        run_id: "run:diagnose:1",
+        idempotency_key: "managed-run:run:diagnose:1",
+        stage_session_id: "stage:github:123:implementation:1",
+        task_id: "diagnose",
+        profile: "scout",
+        workflow_digest: workflowDigest,
+        profile_digest: profileDigest,
+        parent_run_id: "pi-impl-root",
+        session_id: "pi-child",
+        session_file: "/sessions/pi-child.jsonl",
+        status: "succeeded",
+        attempt: 2,
+        correction_round: 1,
+        result_artifact_id: "managed-task-result:run:diagnose:1:2",
+        started_at: now,
+        ended_at: now,
+      },
+    };
+    store.createIssue(snapshot);
+    let resumedVerificationRoot = "";
+    let resumedVerificationPrompt = "";
+    const host = hostAdapter({
+      runRootTurn: async () => ({
+        sessionId: "pi-impl-root",
+        decision: passDecisionForArtifact("managed-task-result:run:diagnose:1:2"),
+        startedAt: now,
+        endedAt: now,
+        telemetry: {},
+      }),
+      inspectTree: async () => ({ root: { ...rootHandle, sessionId: "pi-verify-root", sessionFile: "/sessions/pi-verify-root.jsonl", sessionStatus: "resumable" }, children: [], observedAt: now }),
+      resumeSession: async (input) => {
+        resumedVerificationRoot = input.session.sessionId;
+        resumedVerificationPrompt = input.prompt;
+        return {
+          sessionId: "pi-verify-root",
+          decision: verificationDelegateDecision(),
+          startedAt: now,
+          endedAt: now,
+          telemetry: {},
+        };
+      },
+    });
+    const supervisor = new ManagedStageSupervisor({
+      ...supervisorInput(store, host),
+      workflow: verificationWorkflow,
+      rootRoleDigests: { implementation_root: rootRoleDigest, verification_root: rootRoleDigest },
+    });
+
+    const implementationPassed = await supervisor.reconcile("github:123");
+    assert.equal(implementationPassed.runtime_context_json.stage_cursor, "verification", JSON.stringify(store.listHistory("github:123").slice(-8)));
+    assert.equal(implementationPassed.runtime_context_json.stage_sessions?.verification.resume_requested, true);
+
+    await supervisor.reconcile("github:123");
+    const verificationStarted = await supervisor.reconcile("github:123");
+
+    assert.equal(resumedVerificationRoot, "pi-verify-root");
+    assert.match(resumedVerificationPrompt, /Fix the failing integration path/);
+    assert.match(resumedVerificationPrompt, /verify:test:42/);
+    assert.equal(verificationStarted.runtime_context_json.stage_sessions?.verification.root_session_id, "pi-verify-root");
+    assert.equal(verificationStarted.runtime_context_json.stage_sessions?.verification.status, "waiting_children");
   });
 });
 
@@ -644,6 +1051,79 @@ function passDecision(): RootDecision {
       artifact_kind: "implementation_result",
       status: "ready_for_verification",
       summary: "Implementation is ready",
+      evidence_refs: [artifactId],
+    },
+  };
+}
+
+function correctionDecision(): RootDecision {
+  return correctionDecisionWithMode("resume");
+}
+
+function correctionDecisionWithMode(mode: "resume" | "replace"): RootDecision {
+  return {
+    schema_version: "1.0",
+    artifact_kind: "root_decision",
+    issue_number: 123,
+    stage: "implementation",
+    stage_session_id: "stage:github:123:implementation:1",
+    observed_at: now,
+    decision_id: "decision-correction",
+    decision_round: 2,
+    kind: "correct",
+    assessment_id: "verification-failure-1",
+    actions: [{
+      task_id: "diagnose",
+      target_run_id: "run:diagnose:1",
+      mode,
+      reason: "verification_feedback",
+      required_corrections: ["Fix the failing integration path."],
+      evidence_refs: ["verify:test:42"],
+    }],
+  };
+}
+
+function verificationDelegateDecision(): RootDecision {
+  return {
+    schema_version: "1.0",
+    artifact_kind: "root_decision",
+    issue_number: 123,
+    stage: "verification",
+    stage_session_id: "stage:github:123:verification:1",
+    observed_at: now,
+    decision_id: "verification-decision-2",
+    decision_round: 2,
+    kind: "delegate",
+    tasks: [{
+      task_id: "verify-tests",
+      title: "Run verification tests",
+      objective: "Run the real verification commands",
+      profile: "tester",
+      required: true,
+      depends_on: [],
+      read_scope: ["src", "tests"],
+      write_scope: [],
+      timeout_seconds: 300,
+      expected_result: "task_result",
+    }],
+  };
+}
+
+function passDecisionForArtifact(artifactId: string): RootDecision {
+  const decision = passDecision();
+  if (decision.kind !== "pass") throw new Error("pass decision expected");
+  return {
+    ...decision,
+    decision_id: "decision-pass-after-correction",
+    decision_round: 3,
+    assessment: {
+      ...decision.assessment,
+      assessment_id: "assessment-after-correction",
+      requirements: [{ id: "implementation", status: "pass", evidence_refs: [artifactId] }],
+      task_results_reviewed: ["diagnose"],
+    },
+    stage_artifact: {
+      ...decision.stage_artifact,
       evidence_refs: [artifactId],
     },
   };

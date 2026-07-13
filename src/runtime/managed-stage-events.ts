@@ -59,6 +59,7 @@ export type ManagedStageRuntimeEvent =
       type: "managed_child_spawned";
       task_id: string;
       run_id: string;
+      replaces_run_id?: string;
       parent_run_id: string;
       session_id: string;
       session_file: string;
@@ -111,15 +112,17 @@ export function applyManagedStageEvent(context: ManagedStageEventContext, event:
     case "managed_stage_root_resumed":
       updateRoot(context, event.stage_session_id, event, ["suspended"], (session) => {
         session.status = "running_root_turn";
-        session.resume_requested = true;
+        session.resume_requested = false;
         context.snapshot.current_session_id = session.root_session_id;
-      }, undefined, (session) => session.status === "running_root_turn" && session.resume_requested === true);
+      }, undefined, (session) => session.status === "running_root_turn" && session.resume_requested === false, false);
       return;
     case "managed_stage_root_suspended":
       updateRoot(context, event.stage_session_id, event, activeRootStatuses, (session) => {
         session.status = "suspended";
         session.root_session_status = event.root_session_status;
-      }, undefined, (session) => session.status === "suspended" && session.root_session_status === event.root_session_status);
+        delete context.snapshot.current_session_id;
+        delete context.snapshot.runtime_context_json.owner_lease;
+      }, undefined, (session) => session.status === "suspended" && session.root_session_status === event.root_session_status, false);
       return;
     case "managed_stage_root_replaced":
       {
@@ -141,7 +144,7 @@ export function applyManagedStageEvent(context: ManagedStageEventContext, event:
         session.status = "running_root_turn";
         session.generation = event.replacement_root_generation;
         context.snapshot.current_session_id = event.replacement_root_session_id;
-        }, rootHistoryPayload(event, { reason }));
+        }, rootHistoryPayload(event, { reason }), undefined, false);
       }
       return;
     case "managed_root_decision":
@@ -194,10 +197,38 @@ export function applyManagedStageEvent(context: ManagedStageEventContext, event:
           if (!task || !run || task.stage_session_id !== session.stage_session_id || run.stage_session_id !== session.stage_session_id || run.task_id !== task.task_id) {
             return "managed_stage_identity_mismatch";
           }
+          if (!isActiveChildRun(run.status) && run.status !== "succeeded" && run.status !== "failed" && run.status !== "blocked" && run.status !== "lost") return "managed_stage_invalid_child_state";
         }
         session.correction_round += 1;
         session.correction_fingerprint = correctionFingerprint;
         session.status = "waiting_children";
+        const pendingCorrections = recordValue(context.snapshot.runtime_context_json.managed_pending_corrections);
+        for (const action of event.actions) {
+          const task = context.snapshot.runtime_context_json.managed_tasks?.[action.task_id];
+          const run = context.snapshot.runtime_context_json.agent_runs?.[action.target_run_id];
+          if (!task || !run) continue;
+          run.correction_round = session.correction_round;
+          if (action.mode === "resume") {
+            task.status = "queued";
+            run.status = "queued";
+            run.attempt += 1;
+            if (run.result_artifact_id) {
+              run.superseded_result_artifact_ids = [
+                ...(run.superseded_result_artifact_ids ?? []),
+                run.result_artifact_id,
+              ].slice(-32);
+            }
+            delete run.result_artifact_id;
+            delete run.result_fingerprint;
+            delete run.ended_at;
+          } else {
+            task.status = "ready";
+            run.status = "lost";
+            run.terminal_reason = "managed_correction_replace";
+          }
+          pendingCorrections[run.run_id] = structuredClone(action) as unknown as Record<string, unknown>;
+        }
+        context.snapshot.runtime_context_json.managed_pending_corrections = pendingCorrections;
         }, rootHistoryPayload(event, { correction_fingerprint: correctionFingerprint }), (session) => session.status === "waiting_children" && session.correction_fingerprint === correctionFingerprint);
       }
       return;
@@ -228,7 +259,7 @@ export function applyManagedStageEvent(context: ManagedStageEventContext, event:
       updateRoot(context, event.stage_session_id, event, reconcilableRootStatuses, (session) => {
         session.root_session_status = event.root_session_status;
         if (event.root_session_status === "missing" || event.root_session_status === "corrupt") session.status = "lost";
-      }, undefined, (session) => session.root_session_status === event.root_session_status && (event.root_session_status !== "missing" && event.root_session_status !== "corrupt" || session.status === "lost"));
+      }, undefined, (session) => session.root_session_status === event.root_session_status && (event.root_session_status !== "missing" && event.root_session_status !== "corrupt" || session.status === "lost"), false);
   }
 }
 
@@ -468,21 +499,26 @@ function markTaskReady(context: ManagedStageEventContext, event: Extract<Managed
 function spawnChild(context: ManagedStageEventContext, event: Extract<ManagedStageRuntimeEvent, { type: "managed_child_spawned" }>): void {
   const task = context.snapshot.runtime_context_json.managed_tasks?.[event.task_id];
   const session = task && sessionForId(context, task.stage_session_id);
+  const replacedRun = event.replaces_run_id ? context.snapshot.runtime_context_json.agent_runs?.[event.replaces_run_id] : undefined;
   if (!task || !session || !matchesCurrentChildSession(context, session)) {
     reject(context, "managed_stage_identity_mismatch", "Managed child does not match the ready task, root, or pinned revision.");
     return;
   }
   const existingRun = context.snapshot.runtime_context_json.agent_runs?.[event.run_id];
   if (existingRun) {
-    if (sameSpawnIdentity(existingRun, task, session, event)) return;
+    if (sameSpawnIdentity(existingRun, task, session, event, replacedRun)) return;
     reject(context, "managed_stage_identity_mismatch", "Managed run id already exists.");
+    return;
+  }
+  if (event.replaces_run_id && (!replacedRun || replacedRun.run_id === event.run_id || replacedRun.task_id !== task.task_id || replacedRun.stage_session_id !== session.stage_session_id || replacedRun.status !== "lost")) {
+    reject(context, "managed_stage_invalid_child_state", "Managed child replacement does not match the lost run.");
     return;
   }
   if (task.status !== "ready" || session.root_session_id !== event.parent_run_id || session.workflow_digest !== event.workflow_digest || task.profile_digest !== event.profile_digest || !digest(event.workflow_digest) || !digest(event.profile_digest)) {
     reject(context, "managed_stage_invalid_child_state", "Managed child cannot spawn from the current task state.");
     return;
   }
-  context.appendHistory(event.type, compact(event, ["task_id", "run_id", "parent_run_id", "session_id", "workflow_digest", "profile_digest"]));
+  context.appendHistory(event.type, compact(event, ["task_id", "run_id", "replaces_run_id", "parent_run_id", "session_id", "workflow_digest", "profile_digest"]));
   const run: ManagedAgentRun = {
     run_id: event.run_id,
     idempotency_key: `managed-run:${event.run_id}`,
@@ -495,12 +531,17 @@ function spawnChild(context: ManagedStageEventContext, event: Extract<ManagedSta
     session_id: event.session_id,
     session_file: event.session_file,
     status: "queued",
-    attempt: 1,
+    attempt: replacedRun ? replacedRun.attempt + 1 : 1,
     correction_round: session.correction_round,
     started_at: event.at,
   };
   context.snapshot.runtime_context_json.agent_runs = { ...context.snapshot.runtime_context_json.agent_runs, [run.run_id]: run };
   task.status = "queued";
+  if (event.replaces_run_id) {
+    const pendingCorrections = recordValue(context.snapshot.runtime_context_json.managed_pending_corrections);
+    delete pendingCorrections[event.replaces_run_id];
+    context.snapshot.runtime_context_json.managed_pending_corrections = pendingCorrections;
+  }
 }
 
 function observeChild(context: ManagedStageEventContext, event: Extract<ManagedStageRuntimeEvent, { type: "managed_child_observed" }>): void {
@@ -622,6 +663,9 @@ function acceptTaskResult(
   }
   task.status = "accepted";
   task.accepted_result_artifact_id = event.artifact_id;
+  const pendingCorrections = recordValue(context.snapshot.runtime_context_json.managed_pending_corrections);
+  delete pendingCorrections[run.run_id];
+  context.snapshot.runtime_context_json.managed_pending_corrections = pendingCorrections;
   context.appendHistory("task_result_accepted", compact(event, ["stage_session_id", "task_id", "run_id", "artifact_id"]));
 }
 
@@ -692,6 +736,15 @@ function completeManagedStage(
   session.status = "completed";
   context.snapshot.runtime_context_json.stage_cursor = target;
   context.snapshot.lifecycle_state = targetStage.lifecycle_state as IssueSnapshot["lifecycle_state"];
+  if (event.transition === "advance" && session.stage === "verification") {
+    delete context.snapshot.runtime_context_json.managed_correction_feedback;
+    delete context.snapshot.runtime_context_json.managed_pending_corrections;
+  }
+  const targetSession = context.snapshot.runtime_context_json.stage_sessions?.[target];
+  if (targetSession?.status === "suspended") {
+    targetSession.resume_requested = true;
+    targetSession.root_session_status = "unknown";
+  }
   delete context.snapshot.current_session_id;
   delete context.snapshot.runtime_context_json.owner_lease;
   context.appendHistory(event.type, {
@@ -709,10 +762,11 @@ function updateRoot(
   mutate: (session: ManagedStageSession) => string | undefined,
   historyPayload = rootHistoryPayload(event),
   isExactReplay?: (session: ManagedStageSession) => boolean,
+  requireCurrent = true,
 ): void {
   const eventFingerprint = fingerprintMutableEvent(event.type, event);
   const session = sessionForId(context, stageSessionId);
-  if (!session || !matchesActiveRoot(context, session, event)) {
+  if (!session || !(requireCurrent ? matchesActiveRoot(context, session, event) : matchesRootIdentity(context, session, event))) {
     reject(context, "managed_stage_identity_mismatch", "Managed stage session does not belong to this issue.");
     return;
   }
@@ -747,8 +801,16 @@ function matchesActiveRoot(
   session: ManagedStageSession,
   event: { root_session_id: string; root_generation: number },
 ): boolean {
+  return matchesRootIdentity(context, session, event) &&
+    session.root_session_id === context.snapshot.current_session_id;
+}
+
+function matchesRootIdentity(
+  context: ManagedStageEventContext,
+  session: ManagedStageSession,
+  event: { root_session_id: string; root_generation: number },
+): boolean {
   return session.stage === context.snapshot.runtime_context_json.stage_cursor &&
-    session.root_session_id === context.snapshot.current_session_id &&
     session.root_session_id === event.root_session_id &&
     session.generation === event.root_generation &&
     positiveGeneration(event.root_generation);
@@ -756,8 +818,8 @@ function matchesActiveRoot(
 
 function matchesCurrentChildSession(context: ManagedStageEventContext, session: ManagedStageSession): boolean {
   return session.stage === context.snapshot.runtime_context_json.stage_cursor &&
-    session.root_session_id === context.snapshot.current_session_id &&
-    hasRootStatus(session, [...activeRootStatuses, "suspended"]);
+    hasRootStatus(session, [...activeRootStatuses, "suspended"]) &&
+    (session.status === "suspended" || session.root_session_id === context.snapshot.current_session_id);
 }
 
 function isExactRootReplacement(
@@ -837,6 +899,7 @@ function sameSpawnIdentity(
   task: ManagedTask,
   session: ManagedStageSession,
   event: Extract<ManagedStageRuntimeEvent, { type: "managed_child_spawned" }>,
+  replacedRun?: ManagedAgentRun,
 ): boolean {
   return run.idempotency_key === `managed-run:${event.run_id}` &&
     run.stage_session_id === task.stage_session_id &&
@@ -847,7 +910,7 @@ function sameSpawnIdentity(
     run.parent_run_id === event.parent_run_id &&
     run.session_id === event.session_id &&
     run.session_file === event.session_file &&
-    run.attempt === 1 &&
+    run.attempt === (replacedRun ? replacedRun.attempt + 1 : 1) &&
     run.correction_round === session.correction_round &&
     run.started_at === event.at;
 }
@@ -1035,7 +1098,7 @@ function normalizeManagedEvent(event: ManagedStageRuntimeEvent): ManagedStageRun
       case "managed_task_ready":
         return { ...event, at, task_id: normalizeSafeEventString(event.task_id) };
       case "managed_child_spawned":
-        return { ...event, at, task_id: normalizeSafeEventString(event.task_id), run_id: normalizeSafeEventString(event.run_id), parent_run_id: normalizeSafeEventString(event.parent_run_id), session_id: normalizeSafeEventString(event.session_id), session_file: normalizeSafeEventString(event.session_file), workflow_digest: normalizeSafeEventString(event.workflow_digest), profile_digest: normalizeSafeEventString(event.profile_digest) };
+        return { ...event, at, task_id: normalizeSafeEventString(event.task_id), run_id: normalizeSafeEventString(event.run_id), replaces_run_id: event.replaces_run_id === undefined ? undefined : normalizeSafeEventString(event.replaces_run_id), parent_run_id: normalizeSafeEventString(event.parent_run_id), session_id: normalizeSafeEventString(event.session_id), session_file: normalizeSafeEventString(event.session_file), workflow_digest: normalizeSafeEventString(event.workflow_digest), profile_digest: normalizeSafeEventString(event.profile_digest) };
       case "managed_child_observed":
         return { ...event, at, run_id: normalizeSafeEventString(event.run_id) };
       case "managed_child_result":

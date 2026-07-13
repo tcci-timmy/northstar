@@ -11,6 +11,7 @@ export function repairSnapshot(
   let next = structuredClone(snapshot) as IssueSnapshot;
   const history: HistoryEntry[] = [];
 
+  repairManagedStageOwnership(next, history);
   backfillChildRootSessionBindings(next, history);
 
   if (hasConfirmedMerge(next)) {
@@ -54,6 +55,42 @@ export function repairSnapshot(
   }
 
   return { snapshot: next, history };
+}
+
+function repairManagedStageOwnership(snapshot: IssueSnapshot, history: HistoryEntry[]): void {
+  const sessions = snapshot.runtime_context_json.stage_sessions;
+  if (!sessions) return;
+  let changed = false;
+  for (const session of Object.values(sessions)) {
+    if (session.status !== "suspended" && session.status !== "lost") continue;
+    if (session.root_session_id === snapshot.current_session_id) {
+      delete snapshot.current_session_id;
+      changed = true;
+    }
+    if (snapshot.runtime_context_json.owner_lease?.root_session_id === session.root_session_id) {
+      delete snapshot.runtime_context_json.owner_lease;
+      changed = true;
+    }
+    if (session.status === "lost" && (session.root_session_status === "missing" || session.root_session_status === "corrupt")) {
+      if (session.resume_requested !== true) {
+        session.resume_requested = true;
+        changed = true;
+      }
+    }
+  }
+  if (changed) {
+    history.push(adminAction("repair_managed_stage_ownership", {
+      stage_sessions: Object.values(sessions)
+        .filter((session) => session.status === "suspended" || session.status === "lost")
+        .map((session) => ({
+          stage_session_id: session.stage_session_id,
+          status: session.status,
+          root_session_status: session.root_session_status,
+          resume_requested: session.resume_requested === true,
+        }))
+        .slice(0, 32),
+    }));
+  }
 }
 
 export function releaseActiveRuntimeOwnership(

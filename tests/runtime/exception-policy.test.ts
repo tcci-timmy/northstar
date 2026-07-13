@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { resolveExceptionPolicy } from "../../src/runtime/exception-policy.ts";
+import {
+  resolveExceptionPolicy,
+  resolveManagedVerificationReturn,
+} from "../../src/runtime/exception-policy.ts";
 import { newIssueSnapshot } from "../../src/runtime/state-machine.ts";
 import type { WorkflowDefinition } from "../../src/types/workflow.ts";
 
@@ -176,6 +179,80 @@ const workflow: WorkflowDefinition = {
     },
   },
 };
+
+test("implementation-owned verification failure resumes original roots", () => {
+  const snapshot = newIssueSnapshot("github:123", {
+    lifecycle_state: "exception",
+    current_session_id: "pi-verify-root",
+    stage_cursor: "verification",
+    owner_lease: {
+      lease_id: "verify-lease",
+      root_session_id: "pi-verify-root",
+      role: "verification_root",
+      generation: 1,
+      heartbeat_seq: 0,
+      last_heartbeat_at: "2026-07-11T10:00:00.000Z",
+      expires_at: "2026-07-11T10:10:00.000Z",
+    },
+    runtime_context_json: {
+      exception: {
+        id: "exception:verify:1",
+        source_stage: "verification",
+        artifact_kind: "verification_result",
+        status: "failed_retryable",
+        retryable: true,
+        payload: {
+          failure_owner: "implementation",
+          feedback_for_implementation: ["Fix the failing integration path."],
+          evidence_refs: ["verify:test:42", "verify:finding:17"],
+        },
+      },
+      stage_sessions: {
+        implementation: managedStageSession("implementation", "implementation_root", "pi-impl-root", "completed", 2),
+        verification: managedStageSession("verification", "verification_root", "pi-verify-root", "completed", 1),
+      },
+      agent_runs: {
+        "run:implement:1": {
+          run_id: "run:implement:1",
+          task_id: "implement",
+          stage_session_id: "stage:github:123:implementation:1",
+          parent_run_id: "pi-impl-root",
+          session_id: "pi-impl-child",
+          session_file: "/sessions/pi-impl-child.jsonl",
+          status: "succeeded",
+          attempt: 1,
+          started_at: "2026-07-11T09:00:00.000Z",
+          last_seen_at: "2026-07-11T09:30:00.000Z",
+        },
+      },
+    },
+  });
+
+  const result = resolveManagedVerificationReturn(snapshot, {
+    failureOwner: "implementation",
+    maxRecoveryAttempts: 3,
+    now: "2026-07-11T10:00:00.000Z",
+  });
+
+  assert.equal(result.snapshot.lifecycle_state, "ready");
+  assert.equal(result.snapshot.runtime_context_json.stage_cursor, "implementation");
+  assert.equal(result.snapshot.current_session_id, undefined);
+  assert.equal(result.snapshot.runtime_context_json.owner_lease, undefined);
+  assert.equal(result.snapshot.runtime_context_json.stage_sessions?.implementation.status, "suspended");
+  assert.equal(result.snapshot.runtime_context_json.stage_sessions?.implementation.resume_requested, true);
+  assert.equal(result.snapshot.runtime_context_json.stage_sessions?.implementation.root_session_id, "pi-impl-root");
+  assert.equal(result.snapshot.runtime_context_json.stage_sessions?.verification.status, "suspended");
+  assert.equal(result.snapshot.runtime_context_json.stage_sessions?.verification.resume_requested, false);
+  assert.equal(result.snapshot.runtime_context_json.stage_sessions?.verification.root_session_id, "pi-verify-root");
+  assert.equal(result.snapshot.runtime_context_json.agent_runs?.["run:implement:1"].session_id, "pi-impl-child");
+  assert.deepEqual(result.snapshot.runtime_context_json.managed_correction_feedback, {
+    failure_owner: "implementation",
+    feedback: ["Fix the failing integration path."],
+    evidence_refs: ["verify:test:42", "verify:finding:17"],
+    verification_stage_session_id: "stage:github:123:verification:1",
+    verification_round: 1,
+  });
+});
 
 test("exception resolver returns verification retryable failures to implementation", () => {
   const snapshot = newIssueSnapshot("github:7", {
@@ -692,3 +769,29 @@ test("exception resolver tolerates non-object carry-forward payload", () => {
   assert.equal(result.snapshot.runtime_context_json.child_runs?.length ?? 0, 0);
   assert.deepEqual(result.snapshot.runtime_context_json.exception_carry_forward, {});
 });
+
+function managedStageSession(
+  stage: string,
+  roleName: string,
+  rootSessionId: string,
+  status: "completed",
+  decisionRound: number,
+) {
+  return {
+    stage_session_id: `stage:github:123:${stage}:1`,
+    stage,
+    role_name: roleName,
+    root_session_id: rootSessionId,
+    root_session_file: `/sessions/${rootSessionId}.jsonl`,
+    workflow_id: "software-development",
+    workflow_version: "3.0",
+    workflow_digest: "a".repeat(64),
+    root_role_digest: "b".repeat(64),
+    status,
+    generation: 1,
+    decision_round: decisionRound,
+    correction_round: 0,
+    verification_round: stage === "verification" ? 1 : undefined,
+    task_ids: stage === "implementation" ? ["implement"] : ["test-verification"],
+  };
+}

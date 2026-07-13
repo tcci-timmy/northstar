@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type {
   AbortManagedTreeInput,
   ActivateManagedRootInput,
+  CompactManagedSessionInput,
   CreateManagedRootInput,
   ForkManagedChildrenInput,
   InspectManagedTreeInput,
@@ -49,6 +50,8 @@ interface PiSession {
 interface PiSessionManager {
   getSessionId(): string;
   getSessionFile(): string | undefined;
+  getLeafId?(): string | null;
+  branchWithSummary?(branchFromId: string | null, summary: string, details?: unknown, fromHook?: boolean): string;
 }
 
 interface ManagedResourceLoader {
@@ -275,7 +278,7 @@ export class PiManagedAgentAdapter implements ManagedAgentHostAdapter {
       });
       const provisionalHandle: ManagedHostChildHandle = {
         ...managerSessionHandle(manager),
-        runId: `run:${task.task_id}:1`,
+        runId: input.replacementRunIds?.[task.task_id] ?? `run:${task.task_id}:1`,
         taskId: task.task_id,
         parentSessionId: input.root.sessionId,
       };
@@ -388,6 +391,28 @@ export class PiManagedAgentAdapter implements ManagedAgentHostAdapter {
       child.task.timeout_seconds * 1_000,
       () => result,
     );
+  }
+
+  async compactSession(input: CompactManagedSessionInput): Promise<ManagedHostSessionHandle> {
+    await this.ensureRegistryLoaded();
+    const rootSessionId = "runId" in input.session ? input.session.parentSessionId : input.session.sessionId;
+    const root = this.requireRoot(rootSessionId);
+    const sdk = await this.loadSdk();
+    const cwd = "runId" in input.session
+      ? this.requireChild(input.session.sessionId).task.workspace_path ?? this.workingDirectory
+      : root.input.workingDirectory;
+    const manager = sdk.SessionManager.open(input.session.sessionFile, undefined, cwd);
+    if (!manager.branchWithSummary) throw new Error("PI_MANAGED_CONTEXT_COMPACTION_UNSUPPORTED");
+    const leafId = manager.getLeafId?.() ?? null;
+    manager.branchWithSummary(leafId, input.summary.slice(0, 8_000), {
+      northstar: "managed_session_compaction",
+      idempotency_key: input.idempotencyKey,
+    });
+    return {
+      ...input.session,
+      sessionStatus: "resumable",
+      executionStatus: "idle",
+    };
   }
 
   async inspectTree(input: InspectManagedTreeInput): Promise<ManagedHostTreeObservation> {

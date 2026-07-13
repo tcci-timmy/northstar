@@ -121,6 +121,8 @@ export interface RuntimeContext {
   release?: Record<string, unknown>;
   exception?: RuntimeExceptionContext;
   exception_carry_forward?: Record<string, unknown>;
+  managed_correction_feedback?: Record<string, unknown>;
+  managed_pending_corrections?: Record<string, Record<string, unknown>>;
   [key: string]: unknown;
 }
 

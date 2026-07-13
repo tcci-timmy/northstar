@@ -132,6 +132,7 @@ export interface ExceptionPolicyActionDefinition {
   type: ExceptionActionType;
   target_stage?: string;
   carry_forward?: string[];
+  session?: "resume" | "replace";
 }
 
 export interface ExceptionPolicyRuleDefinition {
@@ -816,7 +817,21 @@ function normalizeExceptionAction(
     ...(action.carry_forward === undefined
       ? {}
       : { carry_forward: stringArrayValue(action.carry_forward, `${path}.carry_forward`) }),
+    ...(action.session === undefined
+      ? {}
+      : { session: sessionActionValue(action.session, `${path}.session`) }),
   };
+}
+
+function sessionActionValue(value: unknown, path: string): "resume" | "replace" {
+  if (value !== "resume" && value !== "replace") {
+    throw workflowValidationError(
+      "WORKFLOW_EXCEPTION_POLICY_INVALID_ACTION",
+      path,
+      `${path} must be resume or replace`,
+    );
+  }
+  return value;
 }
 
 function normalizeExceptionOnExhausted(

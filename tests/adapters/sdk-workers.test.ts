@@ -894,10 +894,12 @@ test("pi managed adapter rehydrates idempotent roots and children from its durab
   const sessionManagers: Array<{ cwd: string }> = [];
   const forkedSessions: Array<{ sourcePath: string; targetCwd: string; parentSession?: string }> = [];
   const createOptions: Record<string, unknown>[] = [];
+  const compactions: Array<{ branchFromId: string | null; summary: string; details: unknown }> = [];
   const sdk = fakePiSdk({
     sessionManagers,
     forkedSessions,
     createOptions,
+    compactions,
     finalText: "",
     model: { id: "gpt-5", provider: "openai" },
   }) as ReturnType<typeof fakePiSdk> & {
@@ -966,6 +968,21 @@ test("pi managed adapter rehydrates idempotent roots and children from its durab
   assert.equal(sessionManagers.length, 1);
   assert.equal(forkedSessions.length, 1);
   assert.equal(createOptions.length, 2);
+
+  const compacted = await restarted.compactSession!({
+    session: replayedChildren[0],
+    summary: "bounded correction handoff",
+    idempotencyKey: "managed-child-compact:run:diagnose:1:2",
+  });
+  assert.equal(compacted.sessionId, replayedChildren[0]?.sessionId);
+  assert.deepEqual(compactions, [{
+    branchFromId: "pi-leaf",
+    summary: "bounded correction handoff",
+    details: {
+      northstar: "managed_session_compaction",
+      idempotency_key: "managed-child-compact:run:diagnose:1:2",
+    },
+  }]);
 });
 
 test("pi sdk worker loads available role skills into prompted task", async () => {
@@ -1704,6 +1721,7 @@ function fakePiSdk(input: {
   rootSessionFile?: string;
   onRootSessionCreated?: () => void;
   event?: unknown;
+  compactions?: Array<{ branchFromId: string | null; summary: string; details: unknown }>;
 }) {
   const rootSessionFile = input.rootSessionFile ?? createPiSessionFile("pi-root-session");
   return {
@@ -1728,6 +1746,13 @@ function fakePiSdk(input: {
           cwd: cwdOverride,
           id: "pi-open-session",
           sessionFile: path,
+          getLeafId() {
+            return "pi-leaf";
+          },
+          branchWithSummary(branchFromId: string | null, summary: string, details: unknown) {
+            input.compactions?.push({ branchFromId, summary, details });
+            return "pi-compacted-leaf";
+          },
           getSessionId() {
             return "pi-open-session";
           },
