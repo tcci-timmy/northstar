@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
   buildSoftwareDevAgentPrompt,
   buildSoftwareDevAgentTask,
+  buildSoftwareDevManagedChildPrompt,
+  buildSoftwareDevManagedRootPrompt,
   parseSoftwareDevAgentResult,
 } from "../../src/orchestrator/software-dev-contract.ts";
 import { describeProductionComposition } from "../../src/orchestrator/production-factory.ts";
@@ -19,6 +21,60 @@ test("workflow v2 keeps the existing software-dev worker path", () => {
     execution: "software_dev_worker",
     host: "codex",
   });
+});
+
+test("managed prompts require evidence from the authoritative current revision", () => {
+  const executionContext = {
+    issue: { id: "github:431", number: 431, title: "Qualify current revision", source_url: "https://github.com/owner/repo/issues/431" },
+    repository: { name: "owner/repo", url: "https://github.com/owner/repo", base_branch: "trunk" },
+    workspace: {
+      project_root_path: "/workspace/repo",
+      stage_execution_directory: "/workspace/repo/.northstar/runtime/stage-roots/stage-github-431-quality-gate-1",
+      expected_branch: "northstar/431",
+      issue_worktree_path_hint: "/workspace/repo/.northstar/runtime/worktrees/issue-431-qualify-current-revision",
+    },
+    authorized_profiles: [
+      { name: "auditor", tools: ["read", "bash"], workspace_mode: "read_only" as const },
+    ],
+    selected_profile: { name: "auditor", tools: ["read", "bash"], workspace_mode: "read_only" as const },
+    permissions: { release_mutations_allowed: false, release_operations_owner: "publisher" },
+  };
+  const rootPrompt = buildSoftwareDevManagedRootPrompt({
+    acceptanceCriteria: ["Verify the delivered behavior."],
+    allowedProfiles: ["tester"],
+    runtimeLimits: {
+      rootTimeoutSeconds: 300,
+      childTimeoutSeconds: 120,
+      maxTasks: 2,
+      maxParallel: 1,
+      maxDepth: 1,
+      decisionRetryAttempts: 2,
+    },
+    candidateArtifactKinds: ["verification_result"],
+    executionContext,
+  });
+  const childPrompt = buildSoftwareDevManagedChildPrompt({
+    taskId: "verify-current-target",
+    stage: "quality-gate",
+    profile: "tester",
+    objective: "Run the required checks against the delivered revision.",
+    readScope: ["repository"],
+    writeScope: [],
+    timeoutSeconds: 120,
+    acceptanceCriteria: ["Required checks pass on the delivered revision."],
+    executionContext,
+  });
+
+  assert.match(rootPrompt, /authoritative current revision at execution time/);
+  assert.match(rootPrompt, /stale local checkout.*cannot support a pass/i);
+  assert.match(childPrompt, /resolve its authoritative current revision immediately before running checks/);
+  assert.match(childPrompt, /Do not report succeeded from a stale local checkout/);
+  assert.match(childPrompt, /disposable checkout outside the managed workspace/);
+  assert.match(rootPrompt, /"release_mutations_allowed": false/);
+  assert.match(rootPrompt, /profile without bash cannot perform command-line, git, or live remote checks/i);
+  assert.match(childPrompt, /Never infer the issue branch or pull request from the process current directory/);
+  assert.match(childPrompt, /"expected_branch": "northstar\/431"/);
+  assert.match(childPrompt, /must not merge it, closing the issue|does not authorize merging it/);
 });
 
 test("builds implementation task envelope with agent-owned git boundary", () => {

@@ -95,12 +95,11 @@ export function validateParallelWriteScopes(tasks: ManagedTask[]): void {
   const writers = tasks
     .filter((task) => task.write_scope.length > 0)
     .sort((left, right) => left.task_id.localeCompare(right.task_id));
+  const violations: string[] = [];
 
   for (let leftIndex = 0; leftIndex < writers.length; leftIndex += 1) {
     const left = writers[leftIndex];
-    if (left.workspace_mode === "read_only") {
-      throw new Error(`MANAGED_TASK_WRITE_SCOPE_MODE: ${left.task_id} is read_only`);
-    }
+    if (left.workspace_mode === "read_only") violations.push(`MANAGED_TASK_WRITE_SCOPE_MODE: ${left.task_id} is read_only`);
     for (let rightIndex = leftIndex + 1; rightIndex < writers.length; rightIndex += 1) {
       const right = writers[rightIndex];
       const leftWorkspace = workspaceKey(left);
@@ -109,7 +108,7 @@ export function validateParallelWriteScopes(tasks: ManagedTask[]): void {
       for (const leftPath of left.write_scope) {
         for (const rightPath of right.write_scope) {
           if (pathsOverlap(leftPath, rightPath)) {
-            throw new Error(
+            violations.push(
               `MANAGED_TASK_WRITE_SCOPE_CONFLICT: ${left.task_id}:${leftPath} overlaps ${right.task_id}:${rightPath}`,
             );
           }
@@ -117,6 +116,7 @@ export function validateParallelWriteScopes(tasks: ManagedTask[]): void {
       }
     }
   }
+  if (violations.length > 0) throw new Error(violations.join("; "));
 }
 
 export function evaluateManagedStageBarrier(input: ManagedStageBarrierInput): ManagedStageBarrierResult {
@@ -256,7 +256,6 @@ function unknownEvidence(evidenceRefs: string[], evidenceIds: ReadonlySet<string
 
 function workspaceKey(task: ManagedTask): string | undefined {
   if (task.workspace_path !== undefined) return task.workspace_path;
-  if (task.workspace_mode === "isolated_worktree") return undefined;
   return "<shared-workspace>";
 }
 

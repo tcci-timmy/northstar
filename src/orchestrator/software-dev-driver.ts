@@ -7,6 +7,7 @@ import {
   buildSoftwareDevAgentTask,
   buildSoftwareDevManagedChildPrompt,
   buildSoftwareDevManagedRootPrompt,
+  softwareDevIssueSlug,
   parseSoftwareDevAgentResult,
   type ManagedRootPromptInput,
   type SoftwareDevAgentTaskInput,
@@ -357,7 +358,7 @@ export class SoftwareDevDomainDriver implements DomainDriver {
   }
 
   private workspaceFor(input: DomainDriverContext): StagePreparation {
-    const slug = issueSlug(input.issue.number, input.issue.title);
+    const slug = softwareDevIssueSlug(input.issue.number, input.issue.title);
     return {
       branch: stringField(input.runtimeContext.branch) ?? `northstar/${input.issue.number}`,
       worktreePath: stringField(input.runtimeContext.worktree_path) ?? `agent-owned://${this.kind}/${this.runId}/${slug}`,
@@ -826,16 +827,6 @@ function workspaceTaskMetadata(workspaceUri: string, branch: string, hints: Soft
   };
 }
 
-function issueSlug(issueNumber: number, title: string): string {
-  const titleSlug = title
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 48);
-  return titleSlug ? `issue-${issueNumber}-${titleSlug}` : `issue-${issueNumber}`;
-}
-
 function issueTaskMetadata(input: DomainDriverContext) {
   return {
     number: input.issue.number,
@@ -1088,7 +1079,7 @@ function artifactContractInstructions(expectedArtifactFields: string[], input: {
   const prNumber = input.artifactMetadata?.prNumber ?? prNumberFromRuntimeContext(input.context.runtimeContext) ?? 1;
   const mergeSha = input.artifactMetadata?.mergeSha ?? "0000000000000000000000000000000000000000";
   const baseBranch = input.artifactMetadata?.baseBranch ?? "main";
-  const issueWorktreePath = `.northstar/runtime/worktrees/${issueSlug(issueNumber, input.context.issue.title)}`;
+  const issueWorktreePath = `.northstar/runtime/worktrees/${softwareDevIssueSlug(issueNumber, input.context.issue.title)}`;
 
   if (expectedArtifactFields.includes("browser_evidence")) {
     return [

@@ -76,6 +76,7 @@ test("managed stage events persist revision-pinned roots, tasks, and runs", () =
   assert.match(String(creation_fingerprint), /^[a-f0-9]{64}$/);
   assert.match(String(decision_fingerprint), /^[a-f0-9]{64}$/);
   assert.equal(context.managed_tasks?.diagnose.profile_digest, scoutProfileDigest);
+  assert.equal(context.managed_tasks?.diagnose.workspace_path, "/workspace/runtime/stage-123-implementation-1");
   assert.equal(context.managed_tasks?.diagnose.status, "result_received");
   assert.equal(context.agent_runs?.["run:diagnose:1"].workflow_digest, workflowDigest);
   assert.equal(context.agent_runs?.["run:diagnose:1"].profile_digest, scoutProfileDigest);
@@ -92,6 +93,15 @@ test("managed stage events persist revision-pinned roots, tasks, and runs", () =
   assert.equal(result.effects.length, 0);
 });
 
+test("delegated tasks require an absolute runtime-authored workspace binding", () => {
+  const events = managedEvents();
+  events[1] = { ...events[1], task_workspace_path: "relative/ambient-checkout" };
+  const result = applyRuntimeEvents(snapshot(), workflow, events.slice(0, 2), managedRuntimeOptions);
+
+  assert.equal(result.snapshot.runtime_context_json.managed_tasks, undefined);
+  assert.deepEqual(result.operatorMessages.map((message) => message.code), ["managed_stage_invalid_decision"]);
+});
+
 test("managed stage events reject cross-session and revision digest mismatches", () => {
   const started = applyRuntimeEvents(snapshot(), workflow, [managedEvents()[0]]);
   const result = applyRuntimeEvents(started.snapshot, workflow, [{
@@ -102,6 +112,7 @@ test("managed stage events reject cross-session and revision digest mismatches",
     workflow_digest: workflowDigest,
     root_role_digest: rootRoleDigest,
     profile_digests: { scout: scoutProfileDigest },
+    task_workspace_path: "/workspace/runtime/stage-999-implementation-1",
     decision: rootDecision(),
     at: now,
   }], managedRuntimeOptions);
@@ -1078,6 +1089,7 @@ function managedEvents() {
       workflow_digest: workflowDigest,
       root_role_digest: rootRoleDigest,
       profile_digests: { scout: scoutProfileDigest },
+      task_workspace_path: "/workspace/runtime/stage-123-implementation-1",
       decision: rootDecision(),
       at: now,
     },

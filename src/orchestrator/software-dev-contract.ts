@@ -2,6 +2,7 @@ import {
   validateArtifactPayload,
   type NormalizedArtifact,
 } from "../runtime/artifacts.ts";
+import type { WorkspaceMode } from "../types/managed-agent.ts";
 
 export type SoftwareDevTaskKind = "implementation" | "verification" | "release";
 export type SoftwareDevArtifactKind = "implementation_result" | "verification_result" | "release_result";
@@ -19,6 +20,41 @@ export interface ManagedRootPromptInput {
   };
   priorEvidence?: readonly string[];
   candidateArtifactKinds: readonly SoftwareDevArtifactKind[];
+  executionContext?: ManagedSoftwareDevExecutionContext;
+}
+
+export interface ManagedSoftwareDevExecutionContext {
+  issue: {
+    id: string;
+    number: number;
+    title?: string;
+    source_url?: string;
+  };
+  repository: {
+    name: string;
+    url: string;
+    base_branch: string;
+  };
+  workspace: {
+    project_root_path: string;
+    stage_execution_directory: string;
+    expected_branch: string;
+    issue_worktree_path_hint: string;
+  };
+  authorized_profiles: Array<{
+    name: string;
+    tools: string[];
+    workspace_mode: WorkspaceMode;
+  }>;
+  selected_profile?: {
+    name: string;
+    tools: string[];
+    workspace_mode: WorkspaceMode;
+  };
+  permissions: {
+    release_mutations_allowed: boolean;
+    release_operations_owner?: string;
+  };
 }
 
 export interface ManagedRootEnvelope {
@@ -27,6 +63,7 @@ export interface ManagedRootEnvelope {
   allowed_profiles: string[];
   runtime_limits: ManagedRootPromptInput["runtimeLimits"];
   compact_prior_evidence: string[];
+  locked_execution_context?: ManagedSoftwareDevExecutionContext;
   expected_root_decision: {
     artifact_kind: "root_decision";
     allowed_kinds: ["delegate", "correct", "pass", "blocked"];
@@ -156,6 +193,7 @@ export function buildSoftwareDevManagedRootPrompt(input: ManagedRootPromptInput)
     allowed_profiles: boundedStrings(input.allowedProfiles),
     runtime_limits: { ...input.runtimeLimits },
     compact_prior_evidence: boundedStrings(input.priorEvidence ?? []).slice(0, 12),
+    ...(input.executionContext ? { locked_execution_context: structuredClone(input.executionContext) } : {}),
     expected_root_decision: {
       artifact_kind: "root_decision",
       allowed_kinds: ["delegate", "correct", "pass", "blocked"],
@@ -169,6 +207,10 @@ export function buildSoftwareDevManagedRootPrompt(input: ManagedRootPromptInput)
     "The following envelope is locked. Use only the listed profiles and runtime limits.",
     "Return the structured root_decision tool output; never use free-form final text as a decision.",
     "For pass, include assessment evidence plus a candidate stage artifact of an allowed kind.",
+    "For any mutable external target, delegate checks that resolve its authoritative current revision at execution time and validate that exact revision.",
+    "A stale local checkout or prior revision evidence cannot support a pass decision.",
+    "Choose profiles from their locked tools and workspace modes. A profile without bash cannot perform command-line, git, or live remote checks.",
+    "Plan only the current stage. When release_mutations_allowed is false, do not delegate merge, issue closure, base-branch sync, branch deletion, or release cleanup; those outcomes remain owned by the declared release role.",
     "Managed root envelope:",
     JSON.stringify(envelope, null, 2),
   ].join("\n");
@@ -184,11 +226,17 @@ export function buildSoftwareDevManagedChildPrompt(input: {
   timeoutSeconds: number;
   acceptanceCriteria: readonly string[];
   priorEvidence?: readonly string[];
+  executionContext?: ManagedSoftwareDevExecutionContext;
 }): string {
   return [
     "You are a managed child in a Northstar software-development workflow.",
     "The task envelope is locked. Stay within the declared objective, scopes, and timeout.",
     "Return the structured task_result tool output; do not use free-form final text as a result.",
+    "If the objective validates a mutable target such as a branch, pull request, commit, deployment, or package, resolve its authoritative current revision immediately before running checks and validate that exact revision.",
+    "Do not report succeeded from a stale local checkout or prior revision evidence. For read-only work, use a disposable checkout outside the managed workspace when necessary and remove it before returning.",
+    "The locked execution context is runtime-authored. Never infer the issue branch or pull request from the process current directory or another task's checkout.",
+    "stage_execution_directory is an identity-isolated command directory, not the issue checkout. Git edits must use expected_branch and issue_worktree_path_hint from the locked context.",
+    "When release_mutations_allowed is false, creating or reusing a pull request does not authorize merging it, closing the issue, syncing the base branch, deleting branches, or release cleanup.",
     JSON.stringify({
       envelope_version: "1.0",
       task_id: input.taskId,
@@ -200,9 +248,20 @@ export function buildSoftwareDevManagedChildPrompt(input: {
       timeout_seconds: input.timeoutSeconds,
       locked_acceptance_criteria: boundedStrings(input.acceptanceCriteria),
       compact_prior_evidence: boundedStrings(input.priorEvidence ?? []).slice(0, 8),
+      ...(input.executionContext ? { locked_execution_context: structuredClone(input.executionContext) } : {}),
       expected_output: { artifact_kind: "task_result", format: "json_object_only" },
     }, null, 2),
   ].join("\n");
+}
+
+export function softwareDevIssueSlug(issueNumber: number, title: string): string {
+  const titleSlug = title
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return titleSlug ? `issue-${issueNumber}-${titleSlug}` : `issue-${issueNumber}`;
 }
 
 function boundedStrings(values: readonly string[]): string[] {

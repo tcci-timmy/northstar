@@ -61,11 +61,11 @@ test("parallel writes allow the same path in isolated workspaces", () => {
   ]));
 });
 
-test("parallel writes treat missing isolated workspace paths as distinct", () => {
-  assert.doesNotThrow(() => validateParallelWriteScopes([
+test("parallel writes conservatively share the host workspace when isolated paths are missing", () => {
+  assert.throws(() => validateParallelWriteScopes([
     task("a", [], "ready", ["src/todo.ts"]),
     task("b", [], "ready", ["src/todo.ts"]),
-  ]));
+  ]), /MANAGED_TASK_WRITE_SCOPE_CONFLICT/);
 });
 
 test("parallel writes keep missing non-isolated workspace paths shared", () => {

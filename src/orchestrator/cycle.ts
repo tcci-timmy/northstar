@@ -1057,7 +1057,7 @@ export function createProductionOrchestrator(options: {
     async quarantineIssue(input: { issueId: string; reason: string }) {
       let snapshot = options.store.getIssue(input.issueId);
       const stage = currentStageName(snapshot, workflow);
-      if (isManagedStage(workflow, stage) && snapshot.runtime_context_json.stage_sessions?.[stage]) {
+      if (isManagedStage(workflow, stage) && snapshot.current_session_id && snapshot.runtime_context_json.stage_sessions?.[stage]) {
         await requiredManagedSupervisor(options.managedSupervisor).cancel(input.issueId, input.reason);
         snapshot = options.store.getIssue(input.issueId);
       }
@@ -2927,7 +2927,10 @@ function isReconcileIssueResult(value: unknown): value is ReconcileIssueResult {
 
 function isManagedStage(workflow: WorkflowDefinition, stageName: string): boolean {
   const stage = workflow.stages[stageName];
-  return stage !== undefined && workflow.roles[stage.role]?.run_mode === "managed_root";
+  return stage !== undefined &&
+    stage.lifecycle_state !== "verified" &&
+    stage.lifecycle_state !== "completed" &&
+    workflow.roles[stage.role]?.run_mode === "managed_root";
 }
 
 function requiredManagedSupervisor(supervisor: ManagedStageController | undefined): ManagedStageController {

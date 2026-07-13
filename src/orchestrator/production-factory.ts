@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { resolve } from "node:path";
 import type { RuntimeConfig } from "../config/schema.ts";
 import { SqliteControlPlaneStore } from "../runtime/store.ts";
 import type { HostAdapter } from "../types/host.ts";
@@ -6,11 +7,14 @@ import type { ProductionHostName } from "../adapters/host/capabilities.ts";
 import type { ManagedAgentHostAdapter } from "../adapters/host/managed-agent.ts";
 import { loadWorkflow } from "../types/workflow.ts";
 import type { WorkflowDefinition } from "../types/workflow.ts";
+import type { IssueSnapshot } from "../types/control-plane.ts";
+import type { ManagedTask } from "../types/managed-agent.ts";
 import { createProductionOrchestrator, type ProductionIssueSource, type ProductionObservability, type ProductionProgressReporter } from "./cycle.ts";
 import type { DomainDriverRegistry } from "./domain-registry.ts";
 import { createProductionDependencies, resolveProductionStorePath, type ProductionDependencyMetrics } from "./production-dependencies.ts";
 import { ManagedStageSupervisor } from "./managed-stage-supervisor.ts";
 import { buildSoftwareDevManagedChildPrompt, buildSoftwareDevManagedRootPrompt } from "./software-dev-driver.ts";
+import { softwareDevIssueSlug, type ManagedSoftwareDevExecutionContext } from "./software-dev-contract.ts";
 import { resolveProductionWorkflowPath } from "./workflow-path.ts";
 
 export interface ProductionFactoryMetrics {
@@ -158,7 +162,7 @@ function createManagedStageSupervisor(input: {
     rootRoleDigests: digests.rootRoleDigests,
     profileDigests: digests.profileDigests,
     workingDirectory: input.config.project.root,
-    rootPrompt: (_stage, role) => buildSoftwareDevManagedRootPrompt({
+    rootPrompt: (_stage, role, snapshot, stageWorkspacePath) => buildSoftwareDevManagedRootPrompt({
       acceptanceCriteria: ["Satisfy the locked issue acceptance criteria supplied in the stage context."],
       allowedProfiles: [...(role.delegation?.allowed_profiles ?? [])].sort(),
       runtimeLimits: {
@@ -170,12 +174,19 @@ function createManagedStageSupervisor(input: {
         decisionRetryAttempts: input.config.runtime.managedAgents.decisionRetryAttempts,
       },
       candidateArtifactKinds: role.artifact === undefined ? [] : [role.artifact],
+      executionContext: managedSoftwareDevExecutionContext({
+        config: input.config,
+        workflow: input.workflow,
+        snapshot,
+        role,
+        stageWorkspacePath,
+      }),
     }),
     rootCorrectionPrompt: [
       "Correct the prior root_decision using only the persisted validation reasons.",
       "Submit exactly one northstar_stage_decision tool result matching the root_decision schema.",
     ].join("\n"),
-    childPrompt: (task) => buildSoftwareDevManagedChildPrompt({
+    childPrompt: (task, snapshot) => buildSoftwareDevManagedChildPrompt({
       taskId: task.task_id,
       stage: task.stage,
       profile: task.profile,
@@ -184,8 +195,9 @@ function createManagedStageSupervisor(input: {
       writeScope: task.write_scope,
       timeoutSeconds: task.timeout_seconds,
       acceptanceCriteria: ["Complete the assigned objective and provide bounded evidence references."],
+      executionContext: managedSoftwareDevExecutionContextForTask(input.config, input.workflow, snapshot, task),
     }),
-    childCorrectionPrompt: (task) => buildSoftwareDevManagedChildPrompt({
+    childCorrectionPrompt: (task, snapshot) => buildSoftwareDevManagedChildPrompt({
       taskId: task.task_id,
       stage: task.stage,
       profile: task.profile,
@@ -194,9 +206,101 @@ function createManagedStageSupervisor(input: {
       writeScope: task.write_scope,
       timeoutSeconds: task.timeout_seconds,
       acceptanceCriteria: ["Correct the rejected task_result and provide bounded evidence references."],
+      executionContext: managedSoftwareDevExecutionContextForTask(input.config, input.workflow, snapshot, task),
     }),
     decisionRetryAttempts: input.config.runtime.managedAgents.decisionRetryAttempts,
   });
+}
+
+function managedSoftwareDevExecutionContextForTask(
+  config: RuntimeConfig,
+  workflow: WorkflowDefinition,
+  snapshot: IssueSnapshot,
+  task: ManagedTask,
+): ManagedSoftwareDevExecutionContext {
+  const stage = workflow.stages[task.stage];
+  const role = stage && workflow.roles[stage.role];
+  if (!role) throw new Error(`Managed task stage ${task.stage} has no role`);
+  if (!task.workspace_path) throw new Error(`Managed task ${task.task_id} has no runtime workspace binding`);
+  return managedSoftwareDevExecutionContext({
+    config,
+    workflow,
+    snapshot,
+    role,
+    stageWorkspacePath: task.workspace_path,
+    selectedProfile: task.profile,
+  });
+}
+
+function managedSoftwareDevExecutionContext(input: {
+  config: RuntimeConfig;
+  workflow: WorkflowDefinition;
+  snapshot: IssueSnapshot;
+  role: WorkflowDefinition["roles"][string];
+  stageWorkspacePath: string;
+  selectedProfile?: string;
+}): ManagedSoftwareDevExecutionContext {
+  const packet = recordValue(input.snapshot.runtime_context_json.issue_packet);
+  const issueNumber = integerValue(packet.issue_number) ?? integerValue(input.snapshot.issue_id.split(":").at(-1));
+  if (issueNumber === undefined) throw new Error(`Issue ${input.snapshot.issue_id} has no numeric issue number`);
+  const title = stringValue(packet.title) ?? "";
+  const expectedBranch = stringValue(packet.branch) ?? `northstar/${issueNumber}`;
+  const baseBranch = stringValue(packet.base_branch) ?? input.config.git.baseBranch;
+  const authorizedProfiles = [...(input.role.delegation?.allowed_profiles ?? [])]
+    .sort()
+    .map((name) => profileCapability(input.workflow, name));
+  const releaseOwner = Object.entries(input.workflow.roles)
+    .find(([, role]) => role.artifact === "release_result")?.[0];
+  return {
+    issue: {
+      id: input.snapshot.issue_id,
+      number: issueNumber,
+      ...(title ? { title } : {}),
+      ...(stringValue(packet.source_url) ? { source_url: stringValue(packet.source_url) } : {}),
+    },
+    repository: {
+      name: input.config.github.repo,
+      url: `https://github.com/${input.config.github.repo}`,
+      base_branch: baseBranch,
+    },
+    workspace: {
+      project_root_path: input.config.project.root,
+      stage_execution_directory: input.stageWorkspacePath,
+      expected_branch: expectedBranch,
+      issue_worktree_path_hint: resolve(
+        input.config.project.root,
+        input.config.git.worktreesDir,
+        softwareDevIssueSlug(issueNumber, title),
+      ),
+    },
+    authorized_profiles: authorizedProfiles,
+    ...(input.selectedProfile ? { selected_profile: profileCapability(input.workflow, input.selectedProfile) } : {}),
+    permissions: {
+      release_mutations_allowed: input.role.artifact === "release_result",
+      ...(releaseOwner ? { release_operations_owner: releaseOwner } : {}),
+    },
+  };
+}
+
+function profileCapability(workflow: WorkflowDefinition, name: string) {
+  const profile = workflow.agent_profiles?.[name];
+  if (!profile) throw new Error(`Managed profile ${name} not found`);
+  return { name, tools: [...profile.tools].sort(), workspace_mode: profile.workspace_mode };
+}
+
+function recordValue(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function integerValue(value: unknown): number | undefined {
+  const parsed = typeof value === "number" ? value : typeof value === "string" ? Number(value) : Number.NaN;
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 function managedWorkflowDigests(workflow: WorkflowDefinition): {

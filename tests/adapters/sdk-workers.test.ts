@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -925,7 +925,14 @@ test("pi managed adapter rehydrates idempotent roots and children from its durab
   };
 
   const firstAdapter = new PiManagedAgentAdapter({ workingDirectory, loader: async () => sdk });
-  const first = await firstAdapter.createRoot(input);
+  const reserved = await firstAdapter.prepareRoot(input);
+  const pendingReplay = await firstAdapter.prepareRoot(input);
+  assert.deepEqual(pendingReplay, reserved);
+  await assert.rejects(
+    firstAdapter.prepareRoot({ ...input, prompt: "conflicting root prompt" }),
+    /PI_MANAGED_IDEMPOTENCY_CONFLICT: create_root/,
+  );
+  const first = await firstAdapter.activateRoot({ root: reserved, idempotencyKey: input.idempotencyKey });
   const forkInput = {
     root: first,
     tasks: [{
@@ -983,6 +990,49 @@ test("pi managed adapter rehydrates idempotent roots and children from its durab
       idempotency_key: "managed-child-compact:run:diagnose:1:2",
     },
   }]);
+});
+
+test("pi managed adapter rebuilds an idempotent root whose durable session file disappeared", async () => {
+  const workingDirectory = mkdtempSync(join(tmpdir(), "northstar-pi-managed-missing-root-"));
+  const sessionManagers: Array<{ cwd: string }> = [];
+  const createOptions: Record<string, unknown>[] = [];
+  const sdk = fakePiSdk({
+    sessionManagers,
+    createOptions,
+    finalText: "",
+    model: { id: "gpt-5", provider: "openai" },
+  }) as ReturnType<typeof fakePiSdk> & {
+    SettingsManager: { inMemory(): Record<string, unknown> };
+    DefaultResourceLoader: new() => { reload(): Promise<void> };
+  };
+  sdk.SettingsManager = { inMemory: () => ({}) };
+  sdk.DefaultResourceLoader = class {
+    async reload() {}
+  };
+  const input = {
+    issueId: "github:missing-root",
+    issueNumber: 321,
+    stage: "implementation",
+    stageSessionId: "stage:github:missing-root:implementation:1",
+    roleName: "implementation_root",
+    model: "openai/gpt-5",
+    tools: [],
+    loadSkills: [],
+    workingDirectory,
+    prompt: "bounded root prompt",
+    idempotencyKey: "managed-root:github:missing-root:implementation:1",
+  };
+
+  const firstAdapter = new PiManagedAgentAdapter({ workingDirectory, loader: async () => sdk });
+  const first = await firstAdapter.createRoot(input);
+  rmSync(first.sessionFile);
+
+  const restarted = new PiManagedAgentAdapter({ workingDirectory, loader: async () => sdk });
+  const rebuilt = await restarted.createRoot(input);
+
+  assert.equal(rebuilt.sessionStatus, "resumable");
+  assert.equal(sessionManagers.length, 2);
+  assert.equal(createOptions.length, 2);
 });
 
 test("pi sdk worker loads available role skills into prompted task", async () => {

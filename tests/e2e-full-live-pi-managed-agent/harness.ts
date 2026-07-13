@@ -231,21 +231,52 @@ export class ManagedPiLiveHarness {
 
   private async injectTestRegression(branch: string): Promise<string> {
     const clone = await mkdtemp(join(tmpdir(), "northstar-live-correction-"));
+    const injectedTestCommand = "node -e \"process.exit(1)\"";
     try {
-      await this.spawnCommand("git", ["clone", "--branch", branch, "--single-branch", `https://github.com/${this.env.repo}.git`, clone], 10 * 60_000);
+      await this.runRequiredCommand("git", ["clone", "--branch", branch, "--single-branch", `https://github.com/${this.env.repo}.git`, clone], 10 * 60_000);
       const packagePath = join(clone, "package.json");
       const packageJson = JSON.parse(await readFile(packagePath, "utf8")) as { scripts?: Record<string, unknown> };
       const originalTestCommand = packageJson.scripts?.test;
       if (typeof originalTestCommand !== "string" || originalTestCommand.length === 0) throw new Error("Live correction branch package.json is missing scripts.test");
-      packageJson.scripts = { ...packageJson.scripts, test: "node -e \"process.exit(1)\"" };
+      packageJson.scripts = { ...packageJson.scripts, test: injectedTestCommand };
       await writeFile(packagePath, `${JSON.stringify(packageJson, null, 2)}\n`, "utf8");
-      await this.spawnCommand("git", ["-C", clone, "add", "package.json"], 60_000);
-      await this.spawnCommand("git", ["-C", clone, "-c", "user.name=Northstar Live E2E", "-c", "user.email=northstar-live-e2e@users.noreply.github.com", "commit", "-m", "test: inject verifier regression"], 60_000);
-      await this.spawnCommand("git", ["-C", clone, "push", "origin", branch], 10 * 60_000);
+      await this.runRequiredCommand("git", ["-C", clone, "add", "package.json"], 60_000);
+      await this.runRequiredCommand("git", ["-C", clone, "-c", "user.name=Northstar Live E2E", "-c", "user.email=northstar-live-e2e@users.noreply.github.com", "commit", "-m", "test: inject verifier regression"], 60_000);
+      const injectedCommit = (await this.runRequiredCommand("git", ["-C", clone, "rev-parse", "HEAD"], 60_000)).trim();
+      await this.runRequiredCommand("git", ["-C", clone, "push", "origin", branch], 10 * 60_000);
+
+      const remoteRef = (await this.runRequiredCommand("git", ["ls-remote", `https://github.com/${this.env.repo}.git`, `refs/heads/${branch}`], 60_000)).trim();
+      const remoteHead = remoteRef.split(/\s+/)[0];
+      if (remoteHead !== injectedCommit) {
+        throw new Error(`Live correction push was not authoritative: expected ${injectedCommit}, observed ${remoteHead || "missing"}`);
+      }
+      const remotePackage = JSON.parse(await this.runGh([
+        "api",
+        `repos/${this.env.repo}/contents/package.json`,
+        "--method",
+        "GET",
+        "-f",
+        `ref=${branch}`,
+      ])) as { content?: unknown; encoding?: unknown };
+      if (remotePackage.encoding !== "base64" || typeof remotePackage.content !== "string") {
+        throw new Error("Live correction remote package.json did not return base64 content");
+      }
+      const observedPackage = JSON.parse(Buffer.from(remotePackage.content, "base64").toString("utf8")) as { scripts?: Record<string, unknown> };
+      if (observedPackage.scripts?.test !== injectedTestCommand) {
+        throw new Error("Live correction regression was not observable on the authoritative remote revision");
+      }
       return originalTestCommand;
     } finally {
       await rm(clone, { recursive: true, force: true });
     }
+  }
+
+  private async runRequiredCommand(command: string, args: string[], timeoutMs: number): Promise<string> {
+    const result = await this.spawnCommand(command, args, timeoutMs);
+    if (result.exitCode !== 0) {
+      throw new Error(`${command} failed (${result.exitCode}): ${result.output.slice(-4_000)}`);
+    }
+    return result.output;
   }
 
   private async spawnNode(args: string[], timeoutMs: number): Promise<{ exitCode: number | null; output: string }> {

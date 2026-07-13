@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isAbsolute } from "node:path";
 import type { IssueSnapshot } from "../types/control-plane.ts";
 import {
   managedHostCapabilityNames,
@@ -51,6 +52,7 @@ export type ManagedStageRuntimeEvent =
       workflow_digest: string;
       root_role_digest: string;
       profile_digests: Record<string, string>;
+      task_workspace_path: string;
       decision: RootDecision;
       at: string;
     }
@@ -292,7 +294,8 @@ function requestManagedStageCancellation(
 function createRoot(context: ManagedStageEventContext, event: Extract<ManagedStageRuntimeEvent, { type: "managed_stage_root_created" }>): void {
   const stage = context.workflow.stages[event.stage];
   const role = stage && context.workflow.roles[stage.role];
-  if (!stage || !role || role.run_mode !== "managed_root" || context.snapshot.runtime_context_json.stage_cursor !== event.stage || !matchesIssue(context.snapshot, event.stage_session_id, event.stage, event.root_generation) || !positiveGeneration(event.root_generation)) {
+  const currentStage = context.snapshot.runtime_context_json.stage_cursor;
+  if (!stage || !role || role.run_mode !== "managed_root" || (currentStage !== undefined && currentStage !== event.stage) || !matchesIssue(context.snapshot, event.stage_session_id, event.stage, event.root_generation) || !positiveGeneration(event.root_generation)) {
     reject(context, "managed_stage_identity_mismatch", "Managed root does not belong to this issue stage.");
     return;
   }
@@ -312,6 +315,7 @@ function createRoot(context: ManagedStageEventContext, event: Extract<ManagedSta
     return;
   }
   context.appendHistory(event.type, compact(event, ["stage", "stage_session_id", "root_session_id", "root_generation", "workflow_id", "workflow_version", "workflow_digest", "root_role_digest"]));
+  context.snapshot.runtime_context_json.stage_cursor = event.stage;
   const session: ManagedStageSession = {
     stage_session_id: event.stage_session_id,
     stage: event.stage,
@@ -401,7 +405,7 @@ function recordRootDecision(context: ManagedStageEventContext, event: Extract<Ma
   const role = context.workflow.roles[session.role_name];
   const profiles = context.workflow.agent_profiles ?? {};
   const runtimeChildTimeout = context.managedChildTimeoutSeconds;
-  if (!role?.delegation || !positiveInteger(role.timeout_seconds) || !positiveInteger(runtimeChildTimeout) || decision.tasks.length > role.delegation.max_tasks) {
+  if (!role?.delegation || !positiveInteger(role.timeout_seconds) || !positiveInteger(runtimeChildTimeout) || decision.tasks.length > role.delegation.max_tasks || !isAbsolute(event.task_workspace_path)) {
     reject(context, "managed_stage_invalid_decision", "Managed decision exceeds delegation policy.");
     return;
   }
@@ -440,6 +444,7 @@ function recordRootDecision(context: ManagedStageEventContext, event: Extract<Ma
       read_scope: [...definition.read_scope],
       write_scope: [...definition.write_scope],
       workspace_mode: profile.workspace_mode,
+      workspace_path: event.task_workspace_path,
       expected_result: "task_result",
       max_attempts: role.delegation.max_correction_rounds + 1,
       max_correction_rounds: role.delegation.max_correction_rounds,
@@ -452,8 +457,9 @@ function recordRootDecision(context: ManagedStageEventContext, event: Extract<Ma
     const combinedTasks = { ...Object.fromEntries(sessionTasks.map((task) => [task.task_id, task])), ...tasks };
     validateManagedTaskDag(combinedTasks, role.delegation);
     validateParallelWriteScopes(Object.values(combinedTasks));
-  } catch {
-    reject(context, "managed_stage_invalid_decision", "Managed task graph violates its delegation policy.");
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    reject(context, "managed_stage_invalid_decision", `Managed task graph violates its delegation policy: ${reason}`);
     return;
   }
   context.appendHistory(event.type, {
@@ -1094,7 +1100,7 @@ function normalizeManagedEvent(event: ManagedStageRuntimeEvent): ManagedStageRun
       case "managed_stage_root_replaced":
         return { ...event, at, stage_session_id: normalizeSafeEventString(event.stage_session_id), root_session_id: normalizeSafeEventString(event.root_session_id), replacement_root_session_id: normalizeSafeEventString(event.replacement_root_session_id), replacement_session_file: normalizeSafeEventString(event.replacement_session_file), reason: normalizeSafeEventString(event.reason) };
       case "managed_root_decision":
-        return { ...event, at, stage_session_id: normalizeSafeEventString(event.stage_session_id), root_session_id: normalizeSafeEventString(event.root_session_id), workflow_digest: normalizeSafeEventString(event.workflow_digest), root_role_digest: normalizeSafeEventString(event.root_role_digest), profile_digests: normalizeProfileDigestMap(event.profile_digests) };
+        return { ...event, at, stage_session_id: normalizeSafeEventString(event.stage_session_id), root_session_id: normalizeSafeEventString(event.root_session_id), workflow_digest: normalizeSafeEventString(event.workflow_digest), root_role_digest: normalizeSafeEventString(event.root_role_digest), profile_digests: normalizeProfileDigestMap(event.profile_digests), task_workspace_path: normalizeSafeEventString(event.task_workspace_path) };
       case "managed_task_ready":
         return { ...event, at, task_id: normalizeSafeEventString(event.task_id) };
       case "managed_child_spawned":

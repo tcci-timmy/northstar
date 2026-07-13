@@ -16,7 +16,9 @@ export class SqliteControlPlaneStore {
 
   static open(path: string): SqliteControlPlaneStore {
     mkdirSync(dirname(path), { recursive: true });
-    return new SqliteControlPlaneStore(new DatabaseSync(path));
+    const db = new DatabaseSync(path);
+    db.exec("PRAGMA busy_timeout = 5000");
+    return new SqliteControlPlaneStore(db);
   }
 
   close(): void {

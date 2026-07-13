@@ -150,7 +150,13 @@ export class PiManagedAgentAdapter implements ManagedAgentHostAdapter {
     const replay = [...this.roots.values()].find((record) => record.input.idempotencyKey === input.idempotencyKey);
     if (replay) {
       if (canonicalJson(replay.input) !== canonicalJson(input)) throw new Error("PI_MANAGED_IDEMPOTENCY_CONFLICT: create_root");
-      return { ...replay.handle };
+      if (this.pendingRootManagers.has(replay.handle.sessionId)) return { ...replay.handle };
+      const sdk = await this.loadSdk();
+      const inspected = await this.inspectHandle(sdk, replay.handle);
+      if (inspected.sessionStatus === "resumable") return inspected;
+      this.roots.delete(replay.handle.sessionId);
+      this.pendingRootManagers.delete(replay.handle.sessionId);
+      await this.persistRegistry();
     }
     const sdk = await this.loadSdk();
     const manager = sdk.SessionManager.create(input.workingDirectory);

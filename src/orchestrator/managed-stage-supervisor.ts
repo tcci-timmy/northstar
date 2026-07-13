@@ -7,6 +7,7 @@ import type {
   ManagedTaskResultObservation,
 } from "../adapters/host/managed-agent.ts";
 import { applyRoleSkillsToPrompt } from "../adapters/host/skill-loader.ts";
+import { resolveWorkspaceDirectory } from "../adapters/host/workspace-directory.ts";
 import { validateArtifactPayload } from "../runtime/artifacts.ts";
 import { evaluateManagedStageBarrier, readyManagedTaskIds } from "../runtime/managed-stage-policy.ts";
 import { applyRuntimeEvents, createOwnerLease, type RuntimeEvent } from "../runtime/state-machine.ts";
@@ -50,12 +51,13 @@ export function nextManagedStageCommand(input: {
 }): ManagedStageCommand {
   const session = input.snapshot.runtime_context_json.stage_sessions?.[input.stage];
   if (!session) {
+    const rootEpoch = managedRootEpoch(input.snapshot);
     return {
       type: "create_root",
       issueId: input.snapshot.issue_id,
       stage: input.stage,
       roleName: input.role.roleName,
-      idempotencyKey: `managed-root:${input.snapshot.issue_id}:${input.stage}:1`,
+      idempotencyKey: `managed-root:${input.snapshot.issue_id}:${input.stage}:${rootEpoch}`,
     };
   }
 
@@ -171,6 +173,20 @@ export function nextManagedStageCommand(input: {
     };
   }
 
+  const blockedDependency = tasks.some((task) => (
+    !isTerminalTask(task.status) && task.depends_on.some((dependencyId) => {
+      const dependency = tasks.find((candidate) => candidate.task_id === dependencyId);
+      return dependency !== undefined && ["blocked", "failed", "cancelled", "lost"].includes(dependency.status);
+    })
+  ));
+  if (blockedDependency) {
+    return {
+      type: "run_root_turn",
+      stageSessionId: session.stage_session_id,
+      idempotencyKey: `managed-root-turn:${session.stage_session_id}:${session.decision_round + 1}`,
+    };
+  }
+
   if (tasks.length > 0 && tasks.every((task) => isTerminalTask(task.status))) {
     return {
       type: "run_root_turn",
@@ -193,10 +209,10 @@ export class ManagedStageSupervisor {
   private readonly rootRoleDigests: Record<string, string>;
   private readonly profileDigests: Record<string, string>;
   private readonly workingDirectory: string;
-  private readonly rootPrompt: (stage: string, role: RoleDefinition) => string;
+  private readonly rootPrompt: (stage: string, role: RoleDefinition, snapshot: IssueSnapshot, stageWorkspacePath: string) => string;
   private readonly rootCorrectionPrompt: string;
-  private readonly childPrompt: (task: ManagedTask) => string;
-  private readonly childCorrectionPrompt: (task: ManagedTask) => string;
+  private readonly childPrompt: (task: ManagedTask, snapshot: IssueSnapshot) => string;
+  private readonly childCorrectionPrompt: (task: ManagedTask, snapshot: IssueSnapshot) => string;
   private readonly decisionRetryAttempts: number;
   private pendingRootCreations = 0;
 
@@ -212,10 +228,10 @@ export class ManagedStageSupervisor {
     rootRoleDigests: Record<string, string>;
     profileDigests: Record<string, string>;
     workingDirectory: string;
-    rootPrompt: string | ((stage: string, role: RoleDefinition) => string);
+    rootPrompt: string | ((stage: string, role: RoleDefinition, snapshot: IssueSnapshot, stageWorkspacePath: string) => string);
     rootCorrectionPrompt: string;
-    childPrompt: (task: ManagedTask) => string;
-    childCorrectionPrompt: (task: ManagedTask) => string;
+    childPrompt: (task: ManagedTask, snapshot: IssueSnapshot) => string;
+    childCorrectionPrompt: (task: ManagedTask, snapshot: IssueSnapshot) => string;
     decisionRetryAttempts: number;
   }) {
     positiveInteger(input.managedChildTimeoutSeconds, "managedChildTimeoutSeconds");
@@ -256,9 +272,12 @@ export class ManagedStageSupervisor {
 
   async reconcile(issueId: string): Promise<IssueSnapshot> {
     const snapshot = this.store.getIssue(issueId);
-    const stage = snapshot.runtime_context_json.stage_cursor;
+    // Intake creates a ready snapshot before the first runtime event establishes the cursor.
+    // Treat that snapshot as being at the workflow's first stage so managed work can start.
+    const stage = snapshot.runtime_context_json.stage_cursor ?? Object.keys(this.workflow.stages)[0];
     if (!stage) return snapshot;
     const stageDefinition = this.workflow.stages[stage];
+    if (stageDefinition?.lifecycle_state === "verified" || stageDefinition?.lifecycle_state === "completed") return snapshot;
     const role = stageDefinition && this.workflow.roles[stageDefinition.role];
     if (!stageDefinition || !role || role.run_mode !== "managed_root" || !role.delegation) return snapshot;
     const activeRuns = runsForSession(snapshot, snapshot.runtime_context_json.stage_sessions?.[stage]?.stage_session_id ?? "")
@@ -406,9 +425,11 @@ export class ManagedStageSupervisor {
     command: Extract<ManagedStageCommand, { type: "create_root" }>,
   ): Promise<IssueSnapshot> {
     const issueNumber = issueNumberOf(snapshot);
-    const stageSessionId = `stage:${snapshot.issue_id}:${stage}:1`;
+    const rootGeneration = managedRootEpoch(snapshot);
+    const stageSessionId = `stage:${snapshot.issue_id}:${stage}:${rootGeneration}`;
+    const stageWorkspacePath = await this.stageWorkspacePath(stageSessionId);
     const rootPrompt = applyRoleSkillsToPrompt(
-      rootPromptForSnapshot(this.rootPrompt(stage, role), snapshot, stage, role),
+      rootPromptForSnapshot(this.rootPrompt(stage, role, snapshot, stageWorkspacePath), snapshot, stage, role, this.workflow, stageWorkspacePath),
       role.load_skills,
     ).prompt;
     const createInput = {
@@ -420,7 +441,7 @@ export class ManagedStageSupervisor {
       model: role.model ?? role.agent,
       tools: [],
       loadSkills: [],
-      workingDirectory: this.workingDirectory,
+      workingDirectory: stageWorkspacePath,
       prompt: rootPrompt,
       idempotencyKey: command.idempotencyKey,
     };
@@ -433,9 +454,10 @@ export class ManagedStageSupervisor {
       {
         type: "claim_owner_lease",
         lease: createOwnerLease({
-          lease_id: `managed-lease:${stageSessionId}:1`,
+          lease_id: `managed-lease:${stageSessionId}:${rootGeneration}`,
           root_session_id: handle.sessionId,
           role: command.roleName,
+          generation: rootGeneration,
           now: at,
           ttl_seconds: this.leaseTimeoutSeconds,
         }),
@@ -445,7 +467,7 @@ export class ManagedStageSupervisor {
         stage,
         stage_session_id: stageSessionId,
         root_session_id: handle.sessionId,
-        root_generation: 1,
+        root_generation: rootGeneration,
         session_file: handle.sessionFile,
         workflow_id: this.workflow.id,
         workflow_version: this.workflow.version,
@@ -506,6 +528,7 @@ export class ManagedStageSupervisor {
     }
     const role = this.workflow.roles[session.role_name];
     if (!role) throw new Error(`Managed root role ${session.role_name} not found`);
+    const stageWorkspacePath = await this.stageWorkspacePath(session.stage_session_id);
     const observation = correction
       ? await this.resumeWithCompaction({
           session: rootHandle(session),
@@ -514,13 +537,23 @@ export class ManagedStageSupervisor {
             snapshot,
             session,
             readSupervisorState(snapshot),
+            this.workflow,
+            role,
+            stageWorkspacePath,
           ),
           expectedArtifactKind: "root_decision",
           idempotencyKey: command.idempotencyKey,
         }, role.session_policy?.compact_before_replace === true, JSON.stringify(managedCorrectionFeedback(snapshot)))
       : await this.host.runRootTurn({
           root: rootHandle(session),
-          prompt: rootPromptForSnapshot(this.rootPrompt(stage, role), snapshot, stage, role),
+          prompt: rootPromptForSnapshot(
+            this.rootPrompt(stage, role, snapshot, stageWorkspacePath),
+            snapshot,
+            stage,
+            role,
+            this.workflow,
+            stageWorkspacePath,
+          ),
           expectedDecisionRound: session.decision_round + 1,
           idempotencyKey: command.idempotencyKey,
         });
@@ -539,6 +572,7 @@ export class ManagedStageSupervisor {
       workflow_digest: this.workflowDigest,
       root_role_digest: session.root_role_digest,
       profile_digests: profiles,
+      task_workspace_path: stageWorkspacePath,
       decision: rootObservation.decision,
       at: rootObservation.endedAt,
     }];
@@ -573,12 +607,10 @@ export class ManagedStageSupervisor {
     }
     const result = this.apply(snapshot, events);
     if (result.operatorMessages.length > 0) {
-      return this.rejectRootDecision(snapshot, session, rootRejectionFromMessages(result.operatorMessages.map((message) => message.code)));
+      return this.rejectRootDecision(snapshot, session, rootRejectionFromMessages(result.operatorMessages.map((message) => `${message.code}:${message.message}`)));
     }
     if (rootObservation.decision.kind === "pass") {
-      const acceptedEvidence = new Set(tasksForSession(result.snapshot, session.stage_session_id)
-        .map((task) => task.accepted_result_artifact_id)
-        .filter((value): value is string => value !== undefined));
+      const acceptedEvidence = acceptedEvidenceForSession(result.snapshot, session.stage_session_id);
       const barrier = evaluateManagedStageBarrier({
         tasks: Object.fromEntries(tasksForSession(result.snapshot, session.stage_session_id).map((task) => [task.task_id, task])),
         runs: Object.fromEntries(runsForSession(result.snapshot, session.stage_session_id).map((run) => [run.run_id, run])),
@@ -633,8 +665,16 @@ export class ManagedStageSupervisor {
     command: Extract<ManagedStageCommand, { type: "replace_root" }>,
   ): Promise<IssueSnapshot> {
     const session = requiredSession(snapshot, stage, command.stageSessionId);
+    const stageWorkspacePath = await this.stageWorkspacePath(session.stage_session_id);
     const prompt = applyRoleSkillsToPrompt(boundedPrompt([
-      rootPromptForSnapshot(this.rootPrompt(stage, role), snapshot, stage, role),
+      rootPromptForSnapshot(
+        this.rootPrompt(stage, role, snapshot, stageWorkspacePath),
+        snapshot,
+        stage,
+        role,
+        this.workflow,
+        stageWorkspacePath,
+      ),
       "Bounded replacement handoff:",
       JSON.stringify(managedCorrectionFeedback(snapshot)),
     ].join("\n\n")), role.load_skills).prompt;
@@ -647,7 +687,7 @@ export class ManagedStageSupervisor {
       model: role.model ?? role.agent,
       tools: [],
       loadSkills: [],
-      workingDirectory: this.workingDirectory,
+      workingDirectory: stageWorkspacePath,
       prompt,
       idempotencyKey: command.idempotencyKey,
     });
@@ -748,7 +788,7 @@ export class ManagedStageSupervisor {
       const child = childHandle(run);
       return await this.host.runChildTurn({
         child,
-        prompt: boundedPrompt(this.childPrompt(task)),
+        prompt: boundedPrompt(this.childPrompt(task, current)),
         idempotencyKey: `${command.idempotencyKey}:${run.run_id}`,
       });
     }));
@@ -780,13 +820,13 @@ export class ManagedStageSupervisor {
     const child = childHandle(run);
     const prompt = boundedPrompt(correction
       ? childCorrectionPromptFor(
-          this.childCorrectionPrompt(task),
+          this.childCorrectionPrompt(task, snapshot),
           snapshot,
           run,
           task,
           readSupervisorState(snapshot),
         )
-      : this.childPrompt(task));
+      : this.childPrompt(task, snapshot));
     const observation = correction
       ? await this.resumeWithCompaction(
           { session: child, prompt, expectedArtifactKind: "task_result", idempotencyKey: command.idempotencyKey },
@@ -969,6 +1009,10 @@ export class ManagedStageSupervisor {
     this.store.appendHistoryBatchAndUpdateSnapshot(issueId, result.history, result.snapshot);
     return result.snapshot;
   }
+
+  private stageWorkspacePath(stageSessionId: string): Promise<string> {
+    return resolveWorkspaceDirectory(`agent-owned://managed-stage/${stageSessionId}`, this.workingDirectory);
+  }
 }
 
 function tasksForSession(snapshot: IssueSnapshot, stageSessionId: string): ManagedTask[] {
@@ -994,6 +1038,11 @@ function hasActiveManagedRoot(snapshot: IssueSnapshot): boolean {
     session.status === "assessing" ||
     session.status === "cancelling"
   ));
+}
+
+function managedRootEpoch(snapshot: IssueSnapshot): number {
+  const epoch = snapshot.runtime_context_json.managed_root_epoch;
+  return Number.isInteger(epoch) && epoch > 0 ? epoch : 1;
 }
 
 function readSupervisorState(snapshot: IssueSnapshot): ManagedSupervisorState {
@@ -1194,12 +1243,22 @@ function classifyTaskObservation(
   return undefined;
 }
 
-function rootRejectionFromMessages(codes: string[]): string {
-  return codes.some((code) => code.includes("identity") || code.includes("revision"))
+function rootRejectionFromMessages(codes: string[]): string[] {
+  const text = codes.join(" ");
+  const actionableCodes = [...text.matchAll(/\b(?:MANAGED|UNKNOWN|REQUIRED|ROOT_DECISION)_[A-Z0-9_]+\b/g)]
+    .map((match) => match[0])
+    .filter((code) => code !== "MANAGED_STAGE_INVALID_DECISION")
+    .filter((code, index, all) => all.indexOf(code) === index);
+  if (actionableCodes.length > 0) return actionableCodes;
+  const reasons: string[] = [];
+  if (/MANAGED_TASK_WRITE_SCOPE_CONFLICT/i.test(text)) reasons.push("MANAGED_TASK_WRITE_SCOPE_CONFLICT");
+  if (/MANAGED_TASK_WRITE_SCOPE_MODE/i.test(text)) reasons.push("MANAGED_TASK_WRITE_SCOPE_MODE");
+  if (reasons.length > 0) return reasons;
+  return [codes.some((code) => code.includes("identity") || code.includes("revision"))
     ? "managed_root_decision_identity_invalid"
     : codes.some((code) => code.includes("invalid_decision"))
       ? "managed_root_decision_semantic_invalid"
-      : "managed_root_decision_schema_invalid";
+      : "managed_root_decision_schema_invalid"];
 }
 
 function taskRejectionFromMessages(codes: string[]): string {
@@ -1236,6 +1295,8 @@ function rootPromptForSnapshot(
   snapshot: IssueSnapshot,
   stage: string,
   role: RoleDefinition,
+  workflow: WorkflowDefinition,
+  stageWorkspacePath: string,
 ): string {
   const packet = isRecord(snapshot.runtime_context_json.issue_packet)
     ? snapshot.runtime_context_json.issue_packet
@@ -1263,21 +1324,42 @@ function rootPromptForSnapshot(
         : [],
     }))
     .slice(-32);
+  const observedResults = Object.values(managedTaskResults)
+    .filter(isRecord)
+    .map((result) => ({
+      artifact_id: boundedPromptField(result.artifact_id, 1_000),
+      task_id: boundedPromptField(result.task_id, 500),
+      profile: boundedPromptField(result.profile, 500),
+      status: boundedPromptField(result.status, 128),
+      summary: boundedPromptField(result.summary, 2_000),
+      evidence_refs: Array.isArray(result.evidence_refs)
+        ? result.evidence_refs.filter((value): value is string => typeof value === "string").slice(0, 32)
+        : [],
+    }))
+    .slice(-32);
   const context = {
     issue_id: snapshot.issue_id,
     issue_number: issueNumberOf(snapshot),
     stage,
     role: role.agent,
+    stage_execution_directory: stageWorkspacePath,
     title: boundedPromptField(packet.title, 1_000),
     acceptance_criteria: boundedPromptField(packet.raw_text ?? packet.body, 8_000),
     source_url: boundedPromptField(packet.source_url ?? packet.sourceUrl, 1_000),
     prior_evidence_refs: acceptedEvidence,
     accepted_task_results: acceptedResults,
+    observed_task_results: observedResults,
     ...(Object.keys(managedCorrectionFeedback(snapshot)).length > 0
       ? { managed_correction_feedback: managedCorrectionFeedback(snapshot) }
       : {}),
   };
-  return boundedPrompt([basePrompt, "Locked stage context:", JSON.stringify(context)].join("\n\n"));
+  return boundedPrompt([
+    basePrompt,
+    "Profile capability constraints:",
+    rootProfileCapabilityGuidance(workflow, role),
+    "Locked stage context:",
+    JSON.stringify(context),
+  ].join("\n\n"));
 }
 
 function rootCorrectionPromptFor(
@@ -1285,6 +1367,9 @@ function rootCorrectionPromptFor(
   snapshot: IssueSnapshot,
   session: ManagedStageSession,
   state: ManagedSupervisorState,
+  workflow: WorkflowDefinition,
+  role: RoleDefinition,
+  stageWorkspacePath: string,
 ): string {
   const context = {
     rejection_reason_codes: state.rootDecisionRejections[session.stage_session_id] ?? ["managed_root_decision_rejected"],
@@ -1297,10 +1382,79 @@ function rootCorrectionPromptFor(
       stage: session.stage,
       stage_session_id: session.stage_session_id,
       decision_round: session.decision_round + 1,
+      stage_execution_directory: stageWorkspacePath,
     },
     managed_correction_feedback: managedCorrectionFeedback(snapshot),
   };
-  return boundedPrompt([basePrompt, "Persisted rejection context:", JSON.stringify(context), "Verification feedback packet:", JSON.stringify(managedCorrectionFeedback(snapshot))].join("\n\n"));
+  return boundedPrompt([
+    basePrompt,
+    "Profile capability constraints:",
+    rootProfileCapabilityGuidance(workflow, role),
+    "Persisted rejection context:",
+    JSON.stringify(context),
+    "Correction constraints:",
+    rootCorrectionGuidance(context.rejection_reason_codes),
+    "Verification feedback packet:",
+    JSON.stringify(managedCorrectionFeedback(snapshot)),
+  ].join("\n\n"));
+}
+
+function rootProfileCapabilityGuidance(workflow: WorkflowDefinition, role: RoleDefinition): string {
+  const profiles = workflow.agent_profiles ?? {};
+  const authorizedProfiles = [...(role.delegation?.allowed_profiles ?? [])]
+    .sort()
+    .map((name) => {
+      const profile = profiles[name];
+      return profile ? { name, tools: [...profile.tools].sort(), workspace_mode: profile.workspace_mode } : { name, tools: [], workspace_mode: "read_only" };
+    });
+  const releaseOwner = Object.entries(workflow.roles)
+    .find(([, candidate]) => candidate.artifact === "release_result")?.[0];
+  const releaseMutationsAllowed = role.artifact === "release_result";
+  return [
+    `Authorized profile capabilities: ${JSON.stringify(authorizedProfiles)}`,
+    "A task objective does not grant capabilities beyond its selected profile. Command-line, git, and live remote checks require a profile whose locked tools include bash; file edits require edit plus a non-read-only workspace mode.",
+    "Every read_only task must declare an empty write_scope. A profile without the necessary tool must not be selected merely because its name sounds suitable.",
+    `Stage release mutation permission: ${JSON.stringify({ release_mutations_allowed: releaseMutationsAllowed, release_operations_owner: releaseOwner })}`,
+    "When release_mutations_allowed is false, managed tasks may prepare and create or reuse a pull request when their profile permits it, but must not merge it, close the issue, sync the base branch, delete branches, or perform release cleanup.",
+    "Issue-level acceptance criteria may include later release outcomes. Assess only the current stage artifact and defer those mutations to the declared release owner.",
+    "The locked delegation maxDepth=1 means no task may depend on a task that itself has dependencies. Do not model verify-then-release as a two-level dependency chain; complete the current dependency-ready tasks first, then let a later root turn add the next task batch.",
+    "For a pass assessment, task_results_reviewed must contain exact persisted task_id values, never artifact IDs. Put accepted task-result artifact IDs and other concrete proof IDs in the requirement and stage_artifact evidence_refs arrays.",
+    "Use only exact evidence_refs persisted by accepted child results or the accepted task-result artifact IDs; do not invent assessment IDs, stage-session IDs, or command labels that are not present in persisted child evidence.",
+    "Assess only the current stage's task graph. A verification or release root must first delegate and complete its own stage-local tasks; prior-stage task IDs cannot appear in this stage's task_results_reviewed and prior-stage proof belongs in prior_evidence_refs.",
+  ].join("\n");
+}
+
+function acceptedEvidenceForSession(snapshot: IssueSnapshot, stageSessionId: string): Set<string> {
+  const evidence = new Set<string>();
+  const taskResults = isRecord(snapshot.runtime_context_json.managed_task_results)
+    ? snapshot.runtime_context_json.managed_task_results
+    : {};
+  for (const task of tasksForSession(snapshot, stageSessionId)) {
+    if (task.status !== "accepted") continue;
+    if (task.accepted_result_artifact_id !== undefined) evidence.add(task.accepted_result_artifact_id);
+    const result = taskResults[task.task_id];
+    if (!isRecord(result) || !Array.isArray(result.evidence_refs)) continue;
+    for (const evidenceRef of result.evidence_refs) {
+      if (typeof evidenceRef === "string" && evidenceRef.length > 0) evidence.add(evidenceRef);
+    }
+  }
+  return evidence;
+}
+
+function rootCorrectionGuidance(reasonCodes: string[]): string {
+  const guidance: string[] = [];
+  if (reasonCodes.includes("MANAGED_TASK_WRITE_SCOPE_MODE")) {
+    guidance.push("Tasks using a read_only profile such as scout or tester must have an empty write_scope; assign every writing task to a profile authorized to edit.");
+  }
+  if (reasonCodes.includes("MANAGED_TASK_WRITE_SCOPE_CONFLICT")) {
+    guidance.push("Delegated writers share the host workspace unless an isolated workspace is explicitly available; split overlapping write_scope paths before retrying parallel work.");
+  }
+  if (reasonCodes.includes("MANAGED_TASK_MAX_DEPTH")) {
+    guidance.push("Keep the dependency DAG within the role's maxDepth=1: a task may depend on a root-level prerequisite, but do not create a dependency chain with depth 2 or greater.");
+  }
+  return guidance.length > 0
+    ? guidance.join("\n")
+    : "Rebuild the decision from the persisted rejection codes and keep every task within the locked delegation policy.";
 }
 
 function childCorrectionPromptFor(

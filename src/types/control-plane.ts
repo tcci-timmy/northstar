@@ -112,6 +112,7 @@ export interface RuntimeExceptionContext {
 
 export interface RuntimeContext {
   owner_lease?: OwnerLease;
+  managed_root_epoch?: number;
   stage_cursor?: string;
   child_runs?: ChildRun[];
   stage_sessions?: Record<string, ManagedStageSession>;

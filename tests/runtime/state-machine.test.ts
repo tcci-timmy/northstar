@@ -312,6 +312,14 @@ test("operator resume to ready clears quarantined runtime fences", () => {
       exception: { id: "exc-1" },
       exception_carry_forward: { reason: "temporary" },
       runtime_recovery: { reason_code: "host_liveness_lost" },
+      managed_supervisor: { rootDecisionRetries: { stage: 2 } },
+      managed_root_epoch: 4,
+      stage_sessions: { implementation: { stage_session_id: "stage:resume-clear:implementation:1" } },
+      managed_tasks: { task: { task_id: "task" } },
+      agent_runs: { run: { run_id: "run" } },
+      managed_task_results: { task: { task_id: "task", status: "blocked" } },
+      managed_stage_artifacts: { implementation: { artifact_kind: "implementation_result" } },
+      managed_stage_assessments: { implementation: { assessment_id: "assessment" } },
     },
   });
 
@@ -332,6 +340,14 @@ test("operator resume to ready clears quarantined runtime fences", () => {
   assert.equal(result.snapshot.runtime_context_json.exception_carry_forward, undefined);
   assert.equal(result.snapshot.runtime_context_json.runtime_recovery, undefined);
   assert.equal(result.snapshot.runtime_context_json.child_runs, undefined);
+  assert.equal(result.snapshot.runtime_context_json.managed_supervisor, undefined);
+  assert.equal(result.snapshot.runtime_context_json.managed_root_epoch, 5);
+    assert.equal(result.snapshot.runtime_context_json.stage_sessions, undefined);
+    assert.equal(result.snapshot.runtime_context_json.managed_tasks, undefined);
+    assert.equal(result.snapshot.runtime_context_json.agent_runs, undefined);
+    assert.equal(result.snapshot.runtime_context_json.managed_task_results, undefined);
+    assert.equal(result.snapshot.runtime_context_json.managed_stage_artifacts, undefined);
+    assert.equal(result.snapshot.runtime_context_json.managed_stage_assessments, undefined);
   const resumeHistory = result.history.find((entry) => entry.event_type === "operator_resume");
   assert.equal(resumeHistory?.payload.reason, "runtime bug fixed");
   assert.equal(resumeHistory?.payload.target, "running");

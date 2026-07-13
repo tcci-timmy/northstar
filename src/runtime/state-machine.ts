@@ -1189,6 +1189,21 @@ function operatorResumeToReady(
   delete result.snapshot.runtime_context_json.exception_carry_forward;
   delete result.snapshot.runtime_context_json.runtime_recovery;
   delete result.snapshot.runtime_context_json.child_runs;
+  delete result.snapshot.runtime_context_json.managed_supervisor;
+  result.snapshot.runtime_context_json.managed_root_epoch = (
+    Number.isInteger(result.snapshot.runtime_context_json.managed_root_epoch)
+      && (result.snapshot.runtime_context_json.managed_root_epoch as number) > 0
+      ? result.snapshot.runtime_context_json.managed_root_epoch as number
+      : 1
+  ) + 1;
+  delete result.snapshot.runtime_context_json.stage_sessions;
+  delete result.snapshot.runtime_context_json.managed_tasks;
+  delete result.snapshot.runtime_context_json.agent_runs;
+  delete result.snapshot.runtime_context_json.managed_task_results;
+  delete result.snapshot.runtime_context_json.managed_stage_artifacts;
+  delete result.snapshot.runtime_context_json.managed_stage_assessments;
+  delete result.snapshot.runtime_context_json.managed_correction_feedback;
+  delete result.snapshot.runtime_context_json.managed_pending_corrections;
   if (targetStage) {
     result.snapshot.runtime_context_json.stage_cursor = targetStage;
   }

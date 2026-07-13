@@ -49,6 +49,47 @@ test("supervisor plans one root turn for a stage without a root", () => {
   });
 });
 
+test("reconcile starts the first workflow stage when intake has not set a cursor", async () => {
+  await withStore(async (store) => {
+    store.createIssue(newIssueSnapshot("github:123", {
+      lifecycle_state: "ready",
+      runtime_context_json: { issue_packet: { issue_number: 123 } },
+    }));
+
+    const result = await supervisorFor(store, hostAdapter()).reconcile("github:123");
+
+    assert.equal(result.runtime_context_json.stage_cursor, "implementation");
+    assert.equal(result.runtime_context_json.stage_sessions?.implementation.root_session_id, "pi-root");
+    assert.deepEqual(store.listHistory("github:123").map((entry) => entry.event_type), [
+      "managed_command_planned",
+      "owner_lease_acquired",
+      "managed_stage_root_created",
+    ]);
+  });
+});
+
+test("a resumed root epoch creates a new stage identity and generation", async () => {
+  await withStore(async (store) => {
+    store.createIssue(newIssueSnapshot("github:123", {
+      lifecycle_state: "ready",
+      runtime_context_json: { managed_root_epoch: 2, issue_packet: { issue_number: 123 } },
+    }));
+    let stageSessionId = "";
+    const supervisor = supervisorFor(store, hostAdapter({
+      prepareRoot: async (input) => {
+        stageSessionId = input.stageSessionId;
+        return rootHandle;
+      },
+    }));
+
+    const result = await supervisor.reconcile("github:123");
+
+    assert.equal(stageSessionId, "stage:github:123:implementation:2");
+    assert.equal(result.runtime_context_json.stage_sessions?.implementation.generation, 2);
+    assert.equal(result.runtime_context_json.owner_lease?.generation, 2);
+  });
+});
+
 test("supervisor plans only dependency-ready children within capacity", () => {
   const snapshot = newIssueSnapshot("github:123", {
     lifecycle_state: "running",
@@ -86,6 +127,46 @@ test("supervisor plans only dependency-ready children within capacity", () => {
   assert.equal(command.type, "fork_children");
   if (command.type !== "fork_children") return;
   assert.deepEqual(command.taskIds, ["diagnose", "test-plan"]);
+});
+
+test("a blocked prerequisite gives the root a chance to correct before deadlocking", () => {
+  const snapshot = newIssueSnapshot("github:123", {
+    lifecycle_state: "running",
+    stage_cursor: "implementation",
+    current_session_id: "pi-root",
+    runtime_context_json: {
+      stage_cursor: "implementation",
+      stage_sessions: {
+        implementation: {
+          stage_session_id: "stage:github:123:implementation:1",
+          stage: "implementation",
+          role_name: "implementation_root",
+          root_session_id: "pi-root",
+          root_session_file: "/sessions/pi-root.jsonl",
+          workflow_id: "software-development",
+          workflow_version: "3.0",
+          workflow_digest: workflowDigest,
+          root_role_digest: rootRoleDigest,
+          status: "waiting_children",
+          generation: 1,
+          decision_round: 1,
+          correction_round: 0,
+          task_ids: ["blocked", "dependent"],
+        },
+      },
+      managed_tasks: {
+        blocked: planningTask("blocked", [], "blocked", "implementer"),
+        dependent: planningTask("dependent", ["blocked"], "planned", "implementer"),
+      },
+      agent_runs: {},
+    },
+  });
+
+  assert.deepEqual(nextManagedStageCommand({ snapshot, stage: "implementation", role: rolePolicy, availableChildSlots: 2 }), {
+    type: "run_root_turn",
+    stageSessionId: "stage:github:123:implementation:1",
+    idempotencyKey: "managed-root-turn:stage:github:123:implementation:1:2",
+  });
 });
 
 test("resume-first recovery inspects, resumes, or replaces from durable session status", () => {
@@ -225,6 +306,32 @@ test("concurrent root creation reserves global capacity before the host effect c
   });
 });
 
+test("runtime assigns distinct stage directories instead of inheriting an ambient repository checkout", async () => {
+  await withStore(async (store) => {
+    store.createIssue(issueSnapshot());
+    const secondIssue = issueSnapshot();
+    secondIssue.issue_id = "github:124";
+    secondIssue.runtime_context_json.issue_packet = { issue_number: 124 };
+    store.createIssue(secondIssue);
+    const workingDirectories = new Map<string, string>();
+    const host = hostAdapter({
+      prepareRoot: async (input) => {
+        workingDirectories.set(input.issueId, input.workingDirectory);
+        return { ...rootHandle, sessionId: `root-${input.issueNumber}`, sessionFile: `/sessions/root-${input.issueNumber}.jsonl` };
+      },
+    });
+    const supervisor = supervisorFor(store, host);
+
+    await supervisor.reconcile("github:123");
+    await supervisor.reconcile("github:124");
+
+    assert.equal(workingDirectories.get("github:123"), "/workspace/project/.northstar/runtime/stage-roots/stage-github-123-implementation-1");
+    assert.equal(workingDirectories.get("github:124"), "/workspace/project/.northstar/runtime/stage-roots/stage-github-124-implementation-1");
+    assert.notEqual(workingDirectories.get("github:123"), workingDirectories.get("github:124"));
+    assert.notEqual(workingDirectories.get("github:123"), "/workspace/project");
+  });
+});
+
 test("reconcile commits root planning before the host effect and persists trusted revision ids afterward", async () => {
   await withStore(async (store) => {
     store.createIssue(issueSnapshot());
@@ -246,8 +353,17 @@ test("reconcile commits root planning before the host effect and persists truste
     const result = await supervisor.reconcile("github:123");
 
     assert.match(createInput?.prompt ?? "", /bounded root prompt/);
+    assert.match(createInput?.prompt ?? "", /Authorized profile capabilities/);
+    assert.match(createInput?.prompt ?? "", /"name":"tester","tools":\["read","test"\],"workspace_mode":"read_only"/);
+    assert.match(createInput?.prompt ?? "", /"release_mutations_allowed":false/);
+    assert.match(createInput?.prompt ?? "", /must not merge it, close the issue/);
+    assert.match(createInput?.prompt ?? "", /verify-then-release/);
+    assert.match(createInput?.prompt ?? "", /task_results_reviewed must contain exact persisted task_id/);
+    assert.match(createInput?.prompt ?? "", /accepted child results/);
+    assert.match(createInput?.prompt ?? "", /current stage's task graph/);
     assert.deepEqual(createInput?.loadSkills, []);
     assert.equal(createInput?.stageSessionId, "stage:github:123:implementation:1");
+    assert.equal(createInput?.workingDirectory, "/workspace/project/.northstar/runtime/stage-roots/stage-github-123-implementation-1");
     assert.equal(result.lifecycle_state, "running");
     assert.equal(result.runtime_context_json.owner_lease?.root_session_id, "pi-root");
     assert.equal(result.runtime_context_json.owner_lease?.role, "implementation_root");
@@ -293,6 +409,10 @@ test("reconcile passes the managed timeout and profile revisions into a valid ro
 
     assert.equal(result.runtime_context_json.managed_tasks?.diagnose.timeout_seconds, 300);
     assert.equal(result.runtime_context_json.managed_tasks?.diagnose.profile_digest, profileDigest);
+    assert.equal(
+      result.runtime_context_json.managed_tasks?.diagnose.workspace_path,
+      "/workspace/project/.northstar/runtime/stage-roots/stage-github-123-implementation-1",
+    );
     assert.equal(result.runtime_context_json.stage_sessions?.implementation.decision_round, 1);
   });
 });
@@ -330,6 +450,35 @@ test("invalid terminating observations persist a stable rejection and retry with
     await supervisor.reconcile("github:123");
     assert.match(correctionPrompt, /managed_root_decision_identity_invalid/);
     assert.match(correctionPrompt, /root_decision schema/);
+  });
+});
+
+test("managed policy rejection preserves actionable correction codes", async () => {
+  await withStore(async (store) => {
+    store.createIssue(issueSnapshot());
+    let correctionPrompt = "";
+    const host = hostAdapter({
+      runRootTurn: async () => ({
+        sessionId: rootHandle.sessionId,
+        decision: depthInvalidDelegateDecision(),
+        startedAt: now,
+        endedAt: now,
+        telemetry: {},
+      }),
+      resumeSession: async (input) => {
+        correctionPrompt = input.prompt;
+        return { sessionId: rootHandle.sessionId, decision: delegateDecision(300), startedAt: now, endedAt: now, telemetry: {} };
+      },
+    });
+    const supervisor = supervisorFor(store, host);
+    await supervisor.reconcile("github:123");
+
+    const rejected = await supervisor.reconcile("github:123");
+
+    assert.equal(supervisorState(rejected).rootDecisionRejections["stage:github:123:implementation:1"]?.[0], "MANAGED_TASK_MAX_DEPTH");
+    await supervisor.reconcile("github:123");
+    assert.match(correctionPrompt, /MANAGED_TASK_MAX_DEPTH/);
+    assert.match(correctionPrompt, /maxDepth=1/);
   });
 });
 
@@ -1007,6 +1156,35 @@ function delegateDecision(timeoutSeconds: number): RootDecision {
       timeout_seconds: timeoutSeconds,
       expected_result: "task_result",
     }],
+  };
+}
+
+function depthInvalidDelegateDecision(): RootDecision {
+  const first = delegateDecision(300);
+  if (first.kind !== "delegate") throw new Error("delegate decision expected");
+  return {
+    ...first,
+    tasks: [
+      ...first.tasks,
+      {
+        ...first.tasks[0],
+        task_id: "implement",
+        title: "Implement",
+        objective: "Implement the change",
+        profile: "implementer",
+        required: true,
+        depends_on: ["diagnose"],
+      },
+      {
+        ...first.tasks[0],
+        task_id: "test",
+        title: "Test",
+        objective: "Verify the change",
+        profile: "tester",
+        required: false,
+        depends_on: ["implement"],
+      },
+    ],
   };
 }
 
