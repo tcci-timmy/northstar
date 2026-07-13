@@ -26,7 +26,7 @@ export function parseRenderConfigArgs(args) {
       continue;
     }
 
-    if (!["--cwd", "--github-repo", "--base-branch"].includes(arg)) {
+    if (!["--cwd", "--github-repo", "--base-branch", "--host-adapter", "--workflow-version", "--pi-model"].includes(arg)) {
       throw new Error(`Unknown argument: ${arg}`);
     }
 
@@ -41,6 +41,12 @@ export function parseRenderConfigArgs(args) {
       parsed.githubRepo = value;
     } else if (arg === "--base-branch") {
       parsed.baseBranch = value;
+    } else if (arg === "--host-adapter") {
+      parsed.hostAdapter = value;
+    } else if (arg === "--workflow-version") {
+      parsed.workflowVersion = value;
+    } else if (arg === "--pi-model") {
+      parsed.piModel = value;
     }
     index += 1;
   }

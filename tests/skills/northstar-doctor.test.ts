@@ -86,7 +86,12 @@ const workflowV3NonPiConsumerConfig = validConsumerConfig
   .replace('  version: "1.0"', '  version: "3.0"');
 const workflowV3PiConsumerConfig = validConsumerConfig
   .replace('  host_adapter: codex', "  host_adapter: pi")
-  .replace('  version: "1.0"', '  version: "3.0"');
+  .replace('  version: "1.0"', '  version: "3.0"')
+  .replace('  session_scope: stage_root', [
+    "  session_scope: stage_root",
+    "  managed_agents:",
+    "    enabled: true",
+  ].join("\n"));
 
 const consumerConfigMissingHardeningFields = [
   'schema_version: "1.1"',

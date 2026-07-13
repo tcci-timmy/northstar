@@ -32,6 +32,8 @@ test("northstar config renderer creates draft content and does not write by defa
     assert.match(draft.content, /repo: owner\/repo/);
     assert.match(draft.content, /base_branch: trunk/);
     assert.match(draft.content, /auto_release: true/);
+    assert.match(draft.content, /host_adapter: pi/);
+    assert.match(draft.content, /managed_agents:\n    enabled: true/);
     assert.match(draft.content, /watch_lock_stale_seconds: 120/);
     assert.match(draft.content, /max_recovery_attempts: 2/);
     assert.match(draft.content, /completed_worktrees: archive/);
@@ -48,8 +50,11 @@ test("northstar config renderer creates draft content and does not write by defa
     assert.equal(draft.skill_bootstrap_config_draft_created, 1);
     assert.equal(draft.workflowPath, workflowPath);
     assert.match(draft.workflowContent, /id: issue_to_pr_release/);
-    assert.match(draft.workflowContent, /version: "2\.0"/);
-    assert.match(draft.workflowContent, /implementation_agent/);
+    assert.match(draft.workflowContent, /version: "3\.0"/);
+    assert.match(draft.workflowContent, /implementation_root/);
+    assert.match(draft.workflowContent, /required_host_capabilities:/);
+    assert.match(draft.workflowContent, /- parallel_children/);
+    assert.match(draft.workflowContent, /model: pi\/gpt-5/);
     assert.equal(draft.skill_bootstrap_workflow_draft_created, 1);
     assert.equal(draft.skill_bootstrap_requires_confirmation, 1);
     await assert.rejects(() => access(configPath), { code: "ENOENT" });
@@ -124,6 +129,34 @@ test("northstar config renderer requires a supplied or discoverable GitHub repo"
       /NORTHSTAR_CONFIG_RENDER_GITHUB_REPO_REQUIRED/,
     );
     await assert.rejects(() => access(configPath), { code: "ENOENT" });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("northstar config renderer accepts explicit Pi workflow inputs and rejects non-Pi managed workflows", async () => {
+  const { renderNorthstarConfigDraft } = await import(configRendererModule);
+  const { parseRenderConfigArgs } = await import(renderConfigModule);
+  const dir = await mkdtemp(join(tmpdir(), "northstar-config-renderer-pi-inputs-"));
+
+  try {
+    const parsed = parseRenderConfigArgs([
+      "--github-repo", "owner/repo",
+      "--host-adapter", "pi",
+      "--workflow-version", "3.0",
+      "--pi-model", "pi/doctor-qualified-model",
+    ]);
+    assert.equal(parsed.hostAdapter, "pi");
+    assert.equal(parsed.workflowVersion, "3.0");
+    assert.equal(parsed.piModel, "pi/doctor-qualified-model");
+    const draft = await renderNorthstarConfigDraft({ projectRoot: dir, ...parsed });
+    assert.match(draft.content, /host_adapter: pi/);
+    assert.match(draft.workflowContent, /model: pi\/doctor-qualified-model/);
+
+    await assert.rejects(
+      () => renderNorthstarConfigDraft({ projectRoot: dir, githubRepo: "owner/repo", hostAdapter: "codex", workflowVersion: "3.0" }),
+      /NORTHSTAR_CONFIG_RENDER_MANAGED_WORKFLOW_REQUIRES_PI/,
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

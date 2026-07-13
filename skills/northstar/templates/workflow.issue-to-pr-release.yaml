@@ -1,37 +1,98 @@
 workflow:
   id: issue_to_pr_release
-  version: "2.0"
+  version: "__WORKFLOW_VERSION__"
   domain: software_development
+  required_host_capabilities:
+    - durable_session
+    - fork_child
+    - resume_session
+    - abort_run
+    - structured_decision
+    - parallel_children
+
+  agent_profiles:
+    scout:
+      model: __PI_MODEL__
+      tools:
+        - read
+        - grep
+        - find
+      workspace_mode: read_only
+    implementer:
+      model: __PI_MODEL__
+      tools:
+        - read
+        - grep
+        - find
+        - edit
+        - bash
+      workspace_mode: isolated_worktree
+    tester:
+      model: __PI_MODEL__
+      tools:
+        - read
+        - grep
+        - find
+        - bash
+      workspace_mode: read_only
 
   roles:
-    implementation_agent:
-      run_mode: background_child
-      agent: build
-      model: gpt-5
+    implementation_root:
+      run_mode: managed_root
+      agent: implementation_root
+      model: __PI_MODEL__
       load_skills:
         - northstar-implementation-artifact-guard
-      prompt_template: "Implement {{issue_title}} from {{issue_body}}. Northstar will provide task JSON and expects {{expected_artifact_fields}}."
+      decision_artifact: root_decision
       artifact: implementation_result
       timeout_seconds: 1800
-      retry_policy:
-        max_attempts: 2
-        backoff_seconds:
-          - 30
-          - 120
+      delegation:
+        strategy: root_planned
+        allowed_profiles:
+          - scout
+          - implementer
+          - tester
+        max_tasks: 8
+        max_parallel: 4
+        max_depth: 1
+        max_correction_rounds: 3
+        required_outcomes:
+          - implementation_complete
+          - tests_passed
+          - root_assessment_passed
+      session_policy:
+        resume: preferred
+        compact_before_replace: true
 
-    verifier_agent:
-      run_mode: background_child
-      agent: review
-      model: gpt-5
+    verification_root:
+      run_mode: managed_root
+      agent: verification_root
+      model: __PI_MODEL__
       load_skills:
         - northstar-verification-artifact-guard
+      decision_artifact: root_decision
       artifact: verification_result
       timeout_seconds: 1800
+      delegation:
+        strategy: root_planned
+        allowed_profiles:
+          - scout
+          - tester
+        max_tasks: 8
+        max_parallel: 4
+        max_depth: 1
+        max_correction_rounds: 3
+        required_outcomes:
+          - verification_complete
+          - root_assessment_passed
+      session_policy:
+        resume: preferred
+        compact_before_replace: true
 
     release_agent:
       run_mode: background_child
       agent: release
-      model: gpt-5
+      model: __PI_MODEL__
       load_skills:
         - northstar-release-artifact-guard
       artifact: release_result
@@ -40,35 +101,41 @@ workflow:
   stages:
     implementation:
       lifecycle_state: running
-      role: implementation_agent
-      on_success: verification
-
+      role: implementation_root
+      on_pass: verification
     verification:
       lifecycle_state: verifying
-      role: verifier_agent
+      role: verification_root
       on_pass: verified
-      on_success: verified
-
+      on_failed_retryable: implementation
+      on_failed_terminal: implementation
     release:
       lifecycle_state: releasing
       role: release_agent
       on_success: completed
+    verified:
+      lifecycle_state: verified
+      role: verification_root
 
   exception_policy:
     max_recovery_attempts_from: runtime.max_recovery_attempts
     rules:
-      - name: implementation_retryable_retries_implementation
+      - name: verification_implementation_owned_resume_original_sessions
         match:
-          source_stage: implementation
-          artifact_kind: implementation_result
+          source_stage: verification
+          artifact_kind: verification_result
           status: failed_retryable
+          failure_owner: implementation
         action:
-          type: retry_stage
+          type: return_to_stage
           target_stage: implementation
+          session: resume
+          carry_forward:
+            - feedback_for_implementation
+            - evidence_refs
         on_exhausted:
           type: quarantine
-
-      - name: verification_release_owned_failure_routes_to_release
+      - name: verification_release_owned_returns_to_release
         match:
           source_stage: verification
           artifact_kind: verification_result
@@ -77,35 +144,49 @@ workflow:
         action:
           type: return_to_stage
           target_stage: release
+          session: resume
           carry_forward:
             - feedback_for_release
         on_exhausted:
           type: quarantine
-
-      - name: verification_retryable_returns_to_implementation
+      - name: managed_child_timeout_retries_same_stage
         match:
-          source_stage: verification
-          artifact_kind: verification_result
-          status: failed_retryable
+          category: managed_child_timeout
         action:
-          type: return_to_stage
-          target_stage: implementation
-          carry_forward:
-            - feedback_for_implementation
+          type: retry_same_stage
+          session: resume
         on_exhausted:
           type: quarantine
-
-      - name: release_retryable_retries_release
+      - name: managed_decision_retry_exhaustion_quarantines
         match:
-          source_stage: release
-          artifact_kind: release_result
-          status: failed_retryable
+          category: managed_decision_retry_exhausted
         action:
-          type: retry_stage
-          target_stage: release
+          type: quarantine
         on_exhausted:
           type: quarantine
-
+      - name: managed_session_missing_replaces_root
+        match:
+          category: managed_session_missing
+        action:
+          type: retry_same_stage
+          session: replace
+        on_exhausted:
+          type: quarantine
+      - name: managed_session_corrupt_replaces_root
+        match:
+          category: managed_session_corrupt
+        action:
+          type: retry_same_stage
+          session: replace
+        on_exhausted:
+          type: quarantine
+      - name: managed_cancellation_quarantines
+        match:
+          category: managed_cancellation
+        action:
+          type: quarantine
+        on_exhausted:
+          type: quarantine
       - name: artifact_validation_retries_same_stage
         match:
           category: artifact_validation
@@ -113,74 +194,20 @@ workflow:
           type: retry_same_stage
         on_exhausted:
           type: quarantine
-
-      - name: runtime_invariant_missing_child_run_retries_stage
-        match:
-          category: runtime_invariant
-          summary: active_issue_missing_child_run
-        action:
-          type: retry_same_stage
-        on_exhausted:
-          type: quarantine
-
-      - name: runtime_invariant_invalid_owner_lease_retries_stage
-        match:
-          category: runtime_invariant
-          summary: active_issue_invalid_owner_lease
-        action:
-          type: retry_same_stage
-        on_exhausted:
-          type: quarantine
-
-      - name: runtime_invariant_host_liveness_loss_retries_stage
-        match:
-          category: runtime_invariant
-          summary: host_liveness_lost
-        action:
-          type: retry_same_stage
-        on_exhausted:
-          type: quarantine
-
-      - name: worker_artifact_rejected_retries_implementation
-        match:
-          category: runtime_invariant
-          summary: worker_artifact_rejected_retryable
-        action:
-          type: retry_same_stage
-        on_exhausted:
-          type: quarantine
-
-      - name: release_artifact_rejected_retries_release
-        match:
-          category: runtime_invariant
-          summary: release_artifact_rejected_retryable
-        action:
-          type: retry_same_stage
-        on_exhausted:
-          type: quarantine
-
-      - name: verifier_artifact_rejected_retries_verifier
-        match:
-          category: runtime_invariant
-          summary: artifact_rejected_retryable
-          source_stage: verification
-        action:
-          type: retry_same_stage
-        on_exhausted:
-          type: quarantine
-
       - name: blocked_requires_operator
         match:
           status: blocked
         action:
           type: quarantine
-
+        on_exhausted:
+          type: quarantine
       - name: terminal_agent_failure_requires_operator
         match:
           status: failed_terminal
         action:
           type: quarantine
-
+        on_exhausted:
+          type: quarantine
     default:
       action:
         type: quarantine

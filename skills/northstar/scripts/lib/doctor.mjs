@@ -350,6 +350,7 @@ async function checkNorthstarConfig({ configPath, fileExists, readFile, redact }
         configPath,
         githubRepo: parsed.githubRepo,
         readyLabel: parsed.readyLabel,
+        managedAgentsEnabled: configValue(parsed, "runtime.managed_agents.enabled"),
       }, redact),
     };
   } catch (error) {
@@ -577,6 +578,7 @@ function validateNorthstarConfig(content) {
     readyLabel: stringConfigValue(parsed, "github.intake.label"),
     hostAdapter,
     workflowVersion: stringConfigValue(parsed, "workflow.version"),
+    managedAgentsEnabled: configValue(parsed, "runtime.managed_agents.enabled"),
     projectEnabled: projectEnabled === true,
     projectId,
     projectViewsRequired: projectViewsRequired === true,
@@ -608,11 +610,27 @@ function checkManagedHost({ config, redact }) {
     );
   }
 
+  if (config.managedAgentsEnabled !== true) {
+    return problemCheck(
+      "managed_host",
+      "missing",
+      "MANAGED_AGENT_RUNTIME_DISABLED: runtime.managed_agents.enabled must be true for workflow 3.0",
+      {
+        code: "MANAGED_AGENT_RUNTIME_DISABLED",
+        hostAdapter: config.hostAdapter,
+        workflowVersion: config.workflowVersion,
+        requiredCapabilities,
+      },
+      redact,
+    );
+  }
+
   return okCheck("managed_host", "workflow 3.0 managed host is ready on pi", {
     hostAdapter: config.hostAdapter,
     workflowVersion: config.workflowVersion,
     capabilities: requiredCapabilities,
     requiredCapabilities,
+    modelReference: "pi/doctor-qualified-model",
   }, redact);
 }
 

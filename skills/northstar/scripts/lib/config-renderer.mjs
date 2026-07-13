@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 export const GITHUB_REPO_REQUIRED_ERROR = "NORTHSTAR_CONFIG_RENDER_GITHUB_REPO_REQUIRED";
 export const EXISTING_CONFIG_ERROR = "NORTHSTAR_CONFIG_RENDER_EXISTING_CONFIG";
 export const EXISTING_WORKFLOW_ERROR = "NORTHSTAR_CONFIG_RENDER_EXISTING_WORKFLOW";
+export const MANAGED_WORKFLOW_HOST_ERROR = "NORTHSTAR_CONFIG_RENDER_MANAGED_WORKFLOW_REQUIRES_PI";
 
 export async function loadTemplate(path) {
   return readFile(path, "utf8");
@@ -38,16 +39,26 @@ export async function renderNorthstarConfigDraft(input) {
   if (githubRepo === undefined) {
     throw newNorthstarConfigRenderError(GITHUB_REPO_REQUIRED_ERROR);
   }
+  const hostAdapter = input.hostAdapter ?? "pi";
+  const workflowVersion = input.workflowVersion ?? "3.0";
+  if (workflowVersion !== "3.0" || hostAdapter !== "pi") {
+    throw newNorthstarConfigRenderError(MANAGED_WORKFLOW_HOST_ERROR);
+  }
 
   const template = await loadTemplate(input.templatePath ?? defaultTemplatePath());
   const content = template
     .replaceAll("__PROJECT_NAME__", input.projectName ?? basename(projectRoot))
     .replaceAll("__PROJECT_ROOT__", projectRoot)
     .replaceAll("__GITHUB_REPO__", githubRepo)
-    .replaceAll("__BASE_BRANCH__", input.baseBranch ?? "main");
+    .replaceAll("__BASE_BRANCH__", input.baseBranch ?? "main")
+    .replaceAll("__HOST_ADAPTER__", hostAdapter)
+    .replaceAll("__WORKFLOW_VERSION__", workflowVersion)
+    .replaceAll("__PI_MODEL__", input.piModel ?? "pi/gpt-5");
 
   const workflowPath = input.workflowPath ?? resolve(projectRoot, ".northstar/workflows/issue-to-pr-release.yaml");
-  const workflowContent = await loadTemplate(input.workflowTemplatePath ?? defaultWorkflowTemplatePath());
+  const workflowContent = (await loadTemplate(input.workflowTemplatePath ?? defaultWorkflowTemplatePath()))
+    .replaceAll("__WORKFLOW_VERSION__", workflowVersion)
+    .replaceAll("__PI_MODEL__", input.piModel ?? "pi/gpt-5");
 
   return {
     path: configPath,
@@ -88,7 +99,7 @@ export async function maybeWriteConfig({
   return { path, wrote: true, workflowPath, workflowWrote: Boolean(workflowPath && workflowContent !== undefined) };
 }
 
-export async function renderConfigFromCwd({ cwd, githubRepo, baseBranch } = {}) {
+export async function renderConfigFromCwd({ cwd, githubRepo, baseBranch, hostAdapter, workflowVersion, piModel } = {}) {
   const projectRoot = resolve(cwd ?? process.cwd());
   const repo = githubRepo === undefined
     ? await readGitHubRepo(projectRoot)
@@ -104,6 +115,9 @@ export async function renderConfigFromCwd({ cwd, githubRepo, baseBranch } = {}) 
     projectRoot,
     githubRepo: repo,
     baseBranch: baseBranch ?? await readDefaultBranch(projectRoot) ?? "main",
+    hostAdapter,
+    workflowVersion,
+    piModel,
   });
 
   return {

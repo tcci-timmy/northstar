@@ -6,7 +6,7 @@ project:
 
 runtime:
   db_path: .northstar/runtime/control-plane.sqlite3
-  host_adapter: codex
+  host_adapter: __HOST_ADAPTER__
   development_capacity: 1
   release_capacity: 1
   heartbeat_interval_seconds: 30
@@ -16,11 +16,22 @@ runtime:
   max_recovery_attempts: 2
   auto_release: true
   session_scope: stage_root
+  managed_agents:
+    enabled: true
+    max_active_roots: 2
+    max_active_children: 8
+    default_max_parallel_per_root: 4
+    default_max_tasks_per_root: 8
+    default_max_subagent_depth: 1
+    default_max_correction_rounds: 3
+    decision_retry_attempts: 2
+    resume_policy: preferred
+    compact_before_replace: true
 
 workflow:
   package: builtin
   id: issue_to_pr_release
-  version: "2.0"
+  version: "__WORKFLOW_VERSION__"
   domain: software_development
   path: .northstar/workflows/issue-to-pr-release.yaml
 
